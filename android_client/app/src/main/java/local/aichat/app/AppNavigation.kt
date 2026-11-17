@@ -1,4 +1,4 @@
-package local.aichat.feature
+package local.aichat.app
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
@@ -7,17 +7,23 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import local.aichat.app.AppViewModel
+import local.aichat.feature.HomePage
+import local.aichat.feature.TabBar
+import local.aichat.feature.accounts.*
+import local.aichat.feature.characters.*
+import local.aichat.feature.chat.ConversationPage
 import local.aichat.ui.*
 import org.json.JSONObject
 
 /** 导航只保存页面标识，资料和消息来自应用状态。 */
 @Composable
-fun AccountApp(model: AppViewModel) {
+internal fun AppNavigation(model: AppViewModel) {
     val state by model.state.collectAsStateWithLifecycle()
     var route by rememberSaveable { mutableStateOf("home") }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var selectedFriend by rememberSaveable { mutableStateOf<String?>(null) }
+    var friendReturn by rememberSaveable { mutableStateOf("home") }
+    var serverReturn by rememberSaveable { mutableStateOf("home") }
     var editorMode by rememberSaveable { mutableStateOf("new_role") }
     var editorId by rememberSaveable { mutableStateOf<String?>(null) }
     var editorSeed by rememberSaveable { mutableStateOf("{}") }
@@ -36,7 +42,9 @@ fun AccountApp(model: AppViewModel) {
         route =
             when (route) {
                 "nickname" -> "profile"
-                "friend" -> "home"
+                "friend" -> friendReturn
+                "server" -> serverReturn
+                "defaults" -> "settings"
                 "editor" ->
                     when (editorMode) {
                         "edit_role" -> "friend"
@@ -55,6 +63,8 @@ fun AccountApp(model: AppViewModel) {
     LaunchedEffect(state.identityKey) {
         route = "home"
         selectedFriend = null
+        friendReturn = "home"
+        serverReturn = "home"
         tab = 0
     }
     LaunchedEffect(friend?.state) {
@@ -78,10 +88,12 @@ fun AccountApp(model: AppViewModel) {
                     )
             },
         ) { padding ->
-            Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+            Column(
+                modifier = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)
+            ) {
                 when {
                     route == "server" ->
-                        ServerPage(state, save = model::selectServer, back = { route = "home" })
+                        ServerPage(state, save = model::selectServer, back = { back() })
                     !state.signedIn ->
                         LoginPage(state, login = model::login, server = { route = "server" })
                     route == "profile" ->
@@ -96,7 +108,10 @@ fun AccountApp(model: AppViewModel) {
                     route == "settings" ->
                         SettingsPage(
                             state,
-                            server = { route = "server" },
+                            server = {
+                                serverReturn = "settings"
+                                route = "server"
+                            },
                             logout = model::logout,
                             back = { route = "home" },
                             defaults = { route = "defaults" },
@@ -150,6 +165,7 @@ fun AccountApp(model: AppViewModel) {
                                     if (editorMode.endsWith("preset")) route = "presets"
                                     else {
                                         selectedFriend = id
+                                        if (editorMode == "new_role") friendReturn = "home"
                                         route = "friend"
                                     }
                                 }
@@ -168,7 +184,7 @@ fun AccountApp(model: AppViewModel) {
                             state,
                             friend,
                             model,
-                            back = { route = "home" },
+                            back = { back() },
                             chat = { route = "chat" },
                             edit = { edit("edit_role", friend.id, friend.config, friend.remark) },
                         )
@@ -178,7 +194,10 @@ fun AccountApp(model: AppViewModel) {
                             friend,
                             model,
                             back = { route = "home" },
-                            profile = { route = "friend" },
+                            profile = {
+                                friendReturn = "chat"
+                                route = "friend"
+                            },
                         )
                     else ->
                         HomePage(
@@ -190,6 +209,7 @@ fun AccountApp(model: AppViewModel) {
                             presets = { route = "presets" },
                             open = { id, chatting ->
                                 selectedFriend = id
+                                friendReturn = "home"
                                 route = if (chatting) "chat" else "friend"
                             },
                         )

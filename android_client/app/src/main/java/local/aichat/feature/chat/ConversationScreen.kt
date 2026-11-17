@@ -1,4 +1,4 @@
-package local.aichat.feature
+package local.aichat.feature.chat
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -23,32 +23,23 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.time.Duration
-import java.time.LocalDate
 import java.time.OffsetDateTime
 import java.time.ZoneId
-import java.time.format.DateTimeFormatter
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.data.ChatMessage
 import local.aichat.data.Friend
 import local.aichat.ui.*
 
-/** 以设备的本地日期区分当天和跨日的消息。 */
-internal fun messageTime(value: String, includeTime: Boolean = false): String {
-    val local = OffsetDateTime.parse(value).atZoneSameInstant(ZoneId.systemDefault())
-    val today = LocalDate.now()
-    return when {
-        local.toLocalDate() == today -> local.format(DateTimeFormatter.ofPattern("HH:mm"))
-        includeTime -> local.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
-        local.toLocalDate() == today.minusDays(1) -> "昨天"
-        else -> local.format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
-    }
+private fun startsMessageGroup(message: ChatMessage, older: ChatMessage?): Boolean {
+    if (older == null) return true
+    val current = OffsetDateTime.parse(message.createdAt)
+    val previous = OffsetDateTime.parse(older.createdAt)
+    val zone = ZoneId.systemDefault()
+    return current.atZoneSameInstant(zone).toLocalDate() !=
+        previous.atZoneSameInstant(zone).toLocalDate() ||
+        Duration.between(previous, current).toMinutes() >= 5
 }
-
-internal fun shortDate(value: String): String =
-    OffsetDateTime.parse(value)
-        .atZoneSameInstant(ZoneId.systemDefault())
-        .format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
 
 @Composable
 internal fun ConversationPage(
@@ -67,24 +58,25 @@ internal fun ConversationPage(
     val outbox = state.chat.outbox.filter { it.conversationId == conversationId }
     val displayed = (messages + outbox).reversed()
     val list = rememberLazyListState()
-    val bottomVisible by remember { derivedStateOf { list.firstVisibleItemIndex == 0 } }
+    val bottomVisible by remember { derivedStateOf { !list.canScrollBackward } }
     val summary = state.chat.conversations.firstOrNull { it.id == conversationId }
     val latest = messages.lastOrNull()?.seq ?: 0L
     LaunchedEffect(displayed.firstOrNull()?.id) {
-        if (list.firstVisibleItemIndex < 3) list.scrollToItem(0)
+        if (displayed.isNotEmpty() && (bottomVisible || list.firstVisibleItemIndex == 1))
+            list.scrollToItem(0)
     }
-    LaunchedEffect(latest, bottomVisible, summary?.readSeq) {
-        if (bottomVisible && latest > (summary?.readSeq ?: 0))
+    LaunchedEffect(latest, bottomVisible, summary?.readSeq, state.connected) {
+        if (state.connected && bottomVisible && latest > (summary?.readSeq ?: 0))
             model.markRead(conversationId, latest)
     }
     Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = back) {
             Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
         }
-        Column(Modifier.weight(1f)) {
+        Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
                 friend.displayName,
-                fontSize = 18.sp,
+                style = MaterialTheme.typography.titleMedium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -96,9 +88,10 @@ internal fun ConversationPage(
                 )
         }
         IconButton(onClick = profile) {
-            Icon(Icons.Outlined.PersonOutline, contentDescription = "好友资料")
+            Icon(Icons.Outlined.MoreHoriz, contentDescription = "好友资料")
         }
     }
+    HorizontalDivider(thickness = 0.5.dp)
     Column(Modifier.fillMaxSize().imePadding()) {
         if (friend.state == "inactive") {
             Row(
@@ -118,20 +111,14 @@ internal fun ConversationPage(
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             reverseLayout = true,
+            verticalArrangement = Arrangement.Top,
             state = list,
-            contentPadding = PaddingValues(vertical = 16.dp),
+            contentPadding = PaddingValues(top = 8.dp, bottom = 14.dp),
         ) {
             itemsIndexed(displayed, key = { _, message -> message.id }) { index, message ->
                 val older = displayed.getOrNull(index + 1)
-                val timestamp =
-                    older == null ||
-                        Duration.between(
-                                OffsetDateTime.parse(older.createdAt),
-                                OffsetDateTime.parse(message.createdAt),
-                            )
-                            .toMinutes() >= 5
                 Column {
-                    if (timestamp) {
+                    if (startsMessageGroup(message, older)) {
                         Box(
                             Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 6.dp),
                             contentAlignment = Alignment.Center,
@@ -193,7 +180,7 @@ private fun MessageComposer(text: String, change: (String) -> Unit, send: () -> 
     HorizontalDivider(thickness = 0.5.dp)
     Row(
         Modifier.fillMaxWidth()
-            .background(Color(0xFFF7F7F7))
+            .background(ToolbarGray)
             .padding(horizontal = 12.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.Bottom,
@@ -257,8 +244,16 @@ private fun MessageRow(state: AppState, friend: Friend, message: ChatMessage, re
         Box(
             Modifier.weight(1f, fill = false)
                 .widthIn(max = 264.dp)
-                .background(if (own) Color(0xFF95EC69) else Color.White, RoundedCornerShape(5.dp))
-                .padding(horizontal = 14.dp, vertical = 11.dp)
+                .background(
+                    if (own) OutgoingBubble else Color.White,
+                    RoundedCornerShape(
+                        topStart = if (own) 10.dp else 4.dp,
+                        topEnd = if (own) 4.dp else 10.dp,
+                        bottomEnd = 10.dp,
+                        bottomStart = 10.dp,
+                    ),
+                )
+                .padding(horizontal = 12.dp, vertical = 9.dp)
         ) {
             Text(message.text, fontSize = 16.sp)
         }

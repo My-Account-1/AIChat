@@ -1,0 +1,23 @@
+package local.aichat.ui
+
+import java.time.LocalDate
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+/** 以设备的本地日期区分当天和跨日的消息。 */
+internal fun messageTime(value: String, includeTime: Boolean = false): String {
+    val local = OffsetDateTime.parse(value).atZoneSameInstant(ZoneId.systemDefault())
+    val today = LocalDate.now()
+    return when {
+        local.toLocalDate() == today -> local.format(DateTimeFormatter.ofPattern("HH:mm"))
+        includeTime -> local.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+        local.toLocalDate() == today.minusDays(1) -> "昨天"
+        else -> local.format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
+    }
+}
+
+internal fun shortDate(value: String): String =
+    OffsetDateTime.parse(value)
+        .atZoneSameInstant(ZoneId.systemDefault())
+        .format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))

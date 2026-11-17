@@ -7,6 +7,8 @@ import androidx.compose.ui.graphics.Color
 
 val ChatGreen = Color(0xFF07A856)
 val PageGray = Color(0xFFEDEDED)
+val ToolbarGray = Color(0xFFF7F7F7)
+val OutgoingBubble = Color(0xFFB9EBA7)
 
 @Composable
 fun ChatTheme(content: @Composable () -> Unit) {

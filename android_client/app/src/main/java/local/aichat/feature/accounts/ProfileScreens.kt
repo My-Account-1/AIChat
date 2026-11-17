@@ -1,4 +1,4 @@
-package local.aichat.feature
+package local.aichat.feature.accounts
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts

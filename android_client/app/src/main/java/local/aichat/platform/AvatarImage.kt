@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Base64
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import kotlin.math.max
 
 /** 头像按小图同步，避免原始照片进入资料事件。 */
@@ -18,8 +19,9 @@ fun compressedAvatar(resolver: ContentResolver, uri: Uri): String {
             inSampleSize = max(bounds.outWidth, bounds.outHeight).div(256).coerceAtLeast(1)
         }
     val bitmap =
-        resolver.openInputStream(uri).use { BitmapFactory.decodeStream(it, null, options) }!!
-    val ratio = 256f / max(bitmap.width, bitmap.height)
+        resolver.openInputStream(uri).use { BitmapFactory.decodeStream(it, null, options) }
+            ?: throw IOException("图片读取失败")
+    val ratio = (256f / max(bitmap.width, bitmap.height)).coerceAtMost(1f)
     val scaled =
         Bitmap.createScaledBitmap(
             bitmap,

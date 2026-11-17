@@ -5,6 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.*
@@ -13,6 +15,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -30,31 +33,38 @@ internal fun TabBar(tab: Int, select: (Int) -> Unit, totalUnread: Int = 0) {
             Icons.Outlined.Explore,
             Icons.Outlined.PersonOutline,
         )
-    NavigationBar(containerColor = Color(0xFFF7F7F7), tonalElevation = 0.dp) {
-        labels.forEachIndexed { index, label ->
-            val unread = if (index == 0) totalUnread else 0
-            NavigationBarItem(
-                selected = tab == index,
-                onClick = { select(index) },
-                icon = {
-                    BadgedBox(
-                        badge = {
-                            if (unread > 0) Badge { Text(if (unread > 99) "99+" else "$unread") }
-                        }
+    Surface(color = ToolbarGray) {
+        Column(Modifier.navigationBarsPadding()) {
+            HorizontalDivider(thickness = 0.5.dp)
+            Row(Modifier.fillMaxWidth().selectableGroup()) {
+                labels.forEachIndexed { index, label ->
+                    val unread = if (index == 0) totalUnread else 0
+                    val tint = if (tab == index) ChatGreen else MaterialTheme.colorScheme.onSurface
+                    Column(
+                        modifier =
+                            Modifier.weight(1f)
+                                .selectable(
+                                    selected = tab == index,
+                                    role = Role.Tab,
+                                    onClick = { select(index) },
+                                )
+                                .heightIn(min = 54.dp)
+                                .padding(vertical = 5.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
                     ) {
-                        Icon(icons[index], contentDescription = null)
+                        BadgedBox(
+                            badge = {
+                                if (unread > 0)
+                                    Badge { Text(if (unread > 99) "99+" else "$unread") }
+                            }
+                        ) {
+                            Icon(icons[index], contentDescription = null, tint = tint)
+                        }
+                        Text(label, color = tint, fontSize = 11.sp)
                     }
-                },
-                label = { Text(label, fontSize = 11.sp) },
-                colors =
-                    NavigationBarItemDefaults.colors(
-                        selectedIconColor = ChatGreen,
-                        selectedTextColor = ChatGreen,
-                        indicatorColor = Color.Transparent,
-                        unselectedIconColor = Color(0xFF262626),
-                        unselectedTextColor = Color(0xFF262626),
-                    ),
-            )
+                }
+            }
         }
     }
 }
@@ -93,7 +103,7 @@ internal fun HomePage(
                             modifier =
                                 Modifier.fillMaxWidth()
                                     .clickable { open(friend.id, true) }
-                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                    .padding(horizontal = 16.dp, vertical = 11.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             BadgedBox(
@@ -125,7 +135,7 @@ internal fun HomePage(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
-                                Spacer(Modifier.height(7.dp))
+                                Spacer(Modifier.height(3.dp))
                                 val draft = state.chat.drafts[conversation.id].orEmpty()
                                 val failed =
                                     state.chat.outbox.any {

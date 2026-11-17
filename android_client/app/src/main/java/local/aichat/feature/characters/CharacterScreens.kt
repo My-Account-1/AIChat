@@ -1,4 +1,4 @@
-package local.aichat.feature
+package local.aichat.feature.characters
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -183,7 +183,7 @@ internal fun CharacterEditor(
     var readUrl by
         rememberSaveable(mode, seed) { mutableStateOf(initial.optBoolean("read_url_enabled")) }
     var avatar by
-        rememberSaveable(mode, seed) {
+        remember(mode, seed) {
             mutableStateOf(if (initial.isNull("avatar")) null else initial.optString("avatar"))
         }
     var imageError by remember { mutableStateOf(false) }
@@ -255,9 +255,11 @@ internal fun CharacterEditor(
             modifier = Modifier.fillMaxWidth(),
         )
         ModelPicker("准备模型", prepare, available, !state.busy) {
-            prepare = it
-            search = false
-            readUrl = false
+            if (prepare != it) {
+                prepare = it
+                search = false
+                readUrl = false
+            }
         }
         ModelPicker("回复模型", reply, available, !state.busy) { reply = it }
         if ("search" in capabilities) SwitchRow("联网搜索", search, !state.busy) { search = it }
@@ -315,7 +317,6 @@ internal fun FriendPage(
     var confirmation by remember { mutableStateOf<JSONObject?>(null) }
     var remaining by remember { mutableIntStateOf(0) }
     LaunchedEffect(confirmation) {
-        remaining = kotlin.math.ceil(confirmation?.optDouble("wait_seconds") ?: 0.0).toInt()
         while (remaining > 0) {
             delay(1000)
             remaining--
@@ -352,7 +353,12 @@ internal fun FriendPage(
         Box(Modifier.padding(horizontal = 24.dp)) { PrimaryButton("发消息", state.busy, true, chat) }
         Spacer(Modifier.height(18.dp))
         TextButton(
-            onClick = { model.requestRevocation(friend.id) { confirmation = it } },
+            onClick = {
+                model.requestRevocation(friend.id) {
+                    remaining = kotlin.math.ceil(it.getDouble("wait_seconds")).toInt()
+                    confirmation = it
+                }
+            },
             enabled = !state.busy,
             modifier = Modifier.fillMaxWidth(),
         ) {

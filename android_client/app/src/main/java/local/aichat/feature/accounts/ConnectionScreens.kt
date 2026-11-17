@@ -1,4 +1,4 @@
-package local.aichat.feature
+package local.aichat.feature.accounts
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
