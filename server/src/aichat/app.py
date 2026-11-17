@@ -8,7 +8,8 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 from aichat.adapters.chat_completions import CompletionGateway
-from aichat.api import accounts, characters, chats, realtime
+from aichat.adapters.dashscope import DashScope
+from aichat.api import accounts, characters, chats, memory, realtime
 from aichat.api.dependencies import Services
 from aichat.config import Settings
 from aichat.modules.accounts import AccountError, Accounts
@@ -17,12 +18,17 @@ from aichat.modules.chat.conversations import ChatStore
 from aichat.modules.chat.execution import ReplyWorker
 from aichat.modules.chat.replies import ReplyEngine
 from aichat.modules.chat.tasks import ReplyStore
+from aichat.modules.memory.index import MemoryIndex
+from aichat.modules.memory.search import Memory
 from aichat.modules.sync import LiveSignals, SyncLog
 from aichat.storage.database import Database
 
 
 def create_app(
-    *, settings: Settings | None = None, completion_client: httpx.AsyncClient | None = None
+    *,
+    settings: Settings | None = None,
+    completion_client: httpx.AsyncClient | None = None,
+    retrieval_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
     """单 worker 共享调度与实时信号，持久性由数据库承担。"""
     actual = settings or Settings.load()
@@ -32,20 +38,33 @@ def create_app(
     store = ReplyStore(chat = chat, options = actual.chat)
     signals = LiveSignals()
     client = completion_client or httpx.AsyncClient(timeout = actual.chat.request_timeout_seconds)
+    retrieval_http = retrieval_client or httpx.AsyncClient()
+    semantic = (
+        DashScope(config = actual.memory.semantic, client = retrieval_http)
+        if actual.memory.semantic is not None
+        else None
+    )
+    index = MemoryIndex(database = database, options = actual.memory, semantic = semantic)
+    index.initialize()
+    memories = Memory(database = database, options = actual.memory, semantic = semantic)
     engine = ReplyEngine(
-        gateway = CompletionGateway(database = database, client = client), settings = actual
+        gateway = CompletionGateway(database = database, client = client),
+        settings = actual,
+        memory = memories,
     )
     worker = ReplyWorker(store = store, engine = engine, settings = actual, signals = signals)
 
     @asynccontextmanager
     async def lifespan(app):
-        task = asyncio.create_task(coro = worker.serve())
+        tasks = [asyncio.create_task(coro = method()) for method in (worker.serve, index.serve)]
         try:
             yield
         finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions = True)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions = True)
             await client.aclose()
+            await retrieval_http.aclose()
             database.engine.dispose()
 
     app = FastAPI(title = 'AIChat', version = '0.2.0', lifespan = lifespan)
@@ -54,6 +73,7 @@ def create_app(
         accounts = account_module,
         characters = Characters(database = database, settings = actual, chat = chat),
         chat = chat,
+        memory = memories,
         sync = SyncLog(database = database, page_size = actual.server.sync_page_size),
         signals = signals,
         server_id = database.server_id,
@@ -63,6 +83,12 @@ def create_app(
     async def account_error(request, error: AccountError):
         return JSONResponse(status_code = error.status, content = {'detail': error.message})
 
-    for router in (accounts.router, characters.router, chats.router, realtime.router):
+    for router in (
+        accounts.router,
+        characters.router,
+        chats.router,
+        memory.router,
+        realtime.router,
+    ):
         app.include_router(router = router)
     return app

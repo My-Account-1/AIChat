@@ -86,6 +86,37 @@ class ChatOptions(BaseModel):
     revocation_wait_seconds: float = Field(default = 3, ge = 0)
 
 
+class SemanticSearch(BaseModel):
+    """阿里模型服务的独立连接与向量空间。"""
+
+    base_url: str = 'https://dashscope.aliyuncs.com/api/v1/services'
+    api_key_env: str = 'DASHSCOPE_API_KEY'
+    embedding_model: str = 'qwen3.7-text-embedding'
+    dimension: int = Field(default = 2560, ge = 1)
+    rerank_model: str = 'qwen3.7-text-rerank'
+    batch_size: int = Field(default = 8, ge = 1, le = 10)
+    timeout_seconds: float = Field(default = 6, gt = 0)
+
+
+class MemoryOptions(BaseModel):
+    """控制片段边界、索引步幅与查询成本。"""
+
+    semantic: SemanticSearch | None = None
+    chunk_tokens: int = Field(default = 400, ge = 40, le = 2000)
+    overlap_messages: int = Field(default = 2, ge = 0, le = 8)
+    gap_seconds: int = Field(default = 1200, ge = 1)
+    index_batch_size: int = Field(default = 32, ge = 1, le = 128)
+    settle_seconds: float = Field(default = 2, ge = 0)
+    poll_seconds: float = Field(default = 0.8, gt = 0)
+    retry_seconds: float = Field(default = 30, gt = 0)
+    candidates: int = Field(default = 16, ge = 1, le = 50)
+    rerank_candidates: int = Field(default = 12, ge = 1, le = 32)
+    semantic_min_similarity: float = Field(default = 0.30, ge = -1, le = 1)
+    rerank_min_score: float = Field(default = 0.20, ge = 0, le = 1)
+    context_budget: int = Field(default = 1200, ge = 0, le = 8000)
+    neighbors: int = Field(default = 1, ge = 0, le = 5)
+
+
 class Settings(BaseModel):
     """从配置文件加载，数据目录相对于该配置文件解析。"""
 
@@ -93,6 +124,7 @@ class Settings(BaseModel):
     catalog: Catalog = Catalog()
     models: list[ModelService] = []
     chat: ChatOptions = ChatOptions()
+    memory: MemoryOptions = MemoryOptions()
     env_file: Path | None = None
 
     @model_validator(mode = 'after')

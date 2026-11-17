@@ -4,10 +4,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+import sqlite_vec
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 
 from aichat.storage.tables import Base, ServerIdentity
+from aichat.storage import memory
 
 
 class Database:
@@ -24,6 +26,11 @@ class Database:
         @event.listens_for(target = self.engine, identifier = 'connect')
         def configure_connection(connection, record):
             connection.isolation_level = None
+            connection.enable_load_extension(True)
+            try:
+                sqlite_vec.load(conn = connection)
+            finally:
+                connection.enable_load_extension(False)
             cursor = connection.cursor()
             cursor.execute('PRAGMA foreign_keys = ON')
             cursor.execute('PRAGMA journal_mode = WAL')
@@ -38,6 +45,10 @@ class Database:
             )
 
         Base.metadata.create_all(bind = self.engine)
+        with self.engine.begin() as connection:
+            connection.exec_driver_sql(
+                'CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(tokens, tokenize = "unicode61")'
+            )
         with self.session(write = True) as session:
             identity = session.get(entity = ServerIdentity, ident = 'server_id')
             if identity is None:

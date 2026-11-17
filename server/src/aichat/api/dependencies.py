@@ -10,6 +10,7 @@ from aichat.config import Settings
 from aichat.modules.accounts import Accounts
 from aichat.modules.characters import Characters
 from aichat.modules.chat.conversations import ChatStore
+from aichat.modules.memory.search import Memory
 from aichat.modules.sync import LiveSignals, SyncLog
 
 
@@ -21,6 +22,7 @@ class Services:
     accounts: Accounts
     characters: Characters
     chat: ChatStore
+    memory: Memory
     sync: SyncLog
     signals: LiveSignals
     server_id: str

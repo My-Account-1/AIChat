@@ -29,6 +29,7 @@ class RoleConfig(BaseModel):
     reply_model: str
     search_enabled: bool = False
     read_url_enabled: bool = False
+    memory_budget: int | None = Field(default = None, ge = 0, le = 8000)
 
     @field_validator('avatar')
     @classmethod
@@ -55,6 +56,8 @@ class SendText(BaseModel):
 
     id: str = Field(min_length = 36, max_length = 36)
     text: str = Field(min_length = 1, max_length = 8000)
+    mentioned_ids: set[UUID] = Field(default_factory = set, max_length = 2)
+    reference_id: UUID | None = None
 
     @field_validator('id')
     @classmethod

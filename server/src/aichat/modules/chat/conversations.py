@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from aichat.modules.accounts import AccountError
 from aichat.storage.database import Database
+from aichat.storage.memory import MessageMention, MessageReference
 from aichat.modules.sync import emit
 from aichat.storage.tables import (
     Account,
@@ -97,6 +98,7 @@ class ChatStore:
             'last_at': last.created_at if last else role.added_at,
             'reply_error': conversation.reply_error,
         }
+
     def emit_conversation(self, *, session: Session, conversation_id: str) -> dict:
         conversation = session.get(entity = Conversation, ident = conversation_id)
         value = self._summary(session = session, conversation = conversation)
@@ -151,17 +153,22 @@ class ChatStore:
             )
         self.emit_conversation(session = session, conversation_id = role.conversation_id)
 
-    def send(self, *, account_id: str, conversation_id: str, message_id: str, text: str) -> dict:
+    def send(
+        self,
+        *,
+        account_id: str,
+        conversation_id: str,
+        message_id: str,
+        text: str,
+        mentioned_ids: frozenset[str] = frozenset(),
+        reference_id: str | None = None,
+    ) -> dict:
         """同一消息 ID 重试返回已发布事实，不再触发第二个输入。"""
         with self.database.session(write = True) as session:
             conversation = self.conversation(
                 session = session, conversation_id = conversation_id, account_id = account_id
             )
-            existing = session.scalar(
-                statement = select(Message).where(
-                    Message.id == message_id
-                )
-            )
+            existing = session.scalar(statement = select(Message).where(Message.id == message_id))
             if existing is not None:
                 if (
                     existing.account_id != account_id
@@ -170,9 +177,35 @@ class ChatStore:
                     or existing.text != text
                 ):
                     raise AccountError(message = '消息重试内容不一致', status = 409)
+                original_mentions = set(
+                    session.scalars(
+                        statement = select(MessageMention.target_id).where(
+                            MessageMention.message_id == message_id
+                        )
+                    )
+                )
+                original_reference = session.scalar(
+                    statement = select(MessageReference.target_id).where(
+                        MessageReference.message_id == message_id
+                    )
+                )
+                if original_mentions != mentioned_ids or original_reference != reference_id:
+                    raise AccountError(message = '消息重试关联不一致', status = 409)
                 return message_payload(existing)
             if session.get(entity = Role, ident = conversation.role_id).state != 'active':
                 raise AccountError(message = '当前联系已停用', status = 409)
+            if mentioned_ids - {account_id, conversation.role_id}:
+                raise AccountError(message = '提及的身份不在此会话')
+            if (
+                reference_id
+                and session.scalar(
+                    statement = select(Message.id).where(
+                        Message.id == reference_id, Message.conversation_id == conversation_id
+                    )
+                )
+                is None
+            ):
+                raise AccountError(message = '引用的消息不在此会话')
             name = session.get(entity = Account, ident = account_id).nickname
             message = Message(
                 id = message_id,
@@ -187,6 +220,16 @@ class ChatStore:
             )
             session.add(instance = message)
             session.flush()
+            session.add_all(
+                instances = [
+                    MessageMention(message_id = message.id, target_id = target)
+                    for target in sorted(mentioned_ids)
+                ]
+            )
+            if reference_id:
+                session.add(
+                    instance = MessageReference(message_id = message.id, target_id = reference_id)
+                )
             value = message_payload(message)
             emit(
                 session = session,

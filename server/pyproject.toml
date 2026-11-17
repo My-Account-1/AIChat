@@ -9,6 +9,8 @@ dependencies = [
     'httpx==0.28.1',
     'python-dotenv==1.2.4',
     "sqlalchemy>=2.0.44,<2.1",
+    "sqlite-vec==0.1.9",
+    "jieba==0.42.1",
 ]
 
 [project.scripts]

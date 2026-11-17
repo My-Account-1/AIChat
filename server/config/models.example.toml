@@ -20,6 +20,20 @@ bubble_min_seconds = 0.3
 bubble_max_seconds = 3.5
 revocation_wait_seconds = 3
 
+[memory]
+context_budget = 1200
+chunk_tokens = 400
+gap_seconds = 1200
+overlap_messages = 2
+
+# 填写实际阿里端点并添加 DASHSCOPE_API_KEY 后启用语义检索。
+# [memory.semantic]
+# base_url = 'https://dashscope.aliyuncs.com/api/v1/services'
+# api_key_env = 'DASHSCOPE_API_KEY'
+# embedding_model = 'qwen3.7-text-embedding'
+# dimension = 2560
+# rerank_model = 'qwen3.7-text-rerank'
+
 [[models]]
 id = 'deepseek-flash'
 name = 'DeepSeek Flash'

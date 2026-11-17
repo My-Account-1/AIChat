@@ -18,6 +18,7 @@ def main() -> None:
     parser.add_argument('--config', type = Path, default = Path('config/default.toml'))
     commands = parser.add_subparsers(dest = 'command', required = True)
     commands.add_parser(name = 'serve')
+    commands.add_parser(name = 'rebuild-memory')
     create = commands.add_parser(name = 'create-account')
     create.add_argument('--username', required = True)
     create.add_argument('--nickname', required = True)
@@ -38,6 +39,14 @@ def main() -> None:
             nickname = nickname,
         )
         print(account_id)
+    elif arguments.command == 'rebuild-memory':
+        from aichat.modules.memory.index import MemoryIndex
+
+        database = Database(directory = settings.server.data_dir)
+        index = MemoryIndex(database = database, options = settings.memory, semantic = None)
+        index.initialize(rebuild = True)
+        print('Memory index cleared. Start the server to rebuild it.')
+        database.engine.dispose()
     else:
         from aichat.app import create_app
 
