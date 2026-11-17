@@ -46,5 +46,7 @@ class Settings(BaseModel):
     def load(cls, *, path: Path | None = None) -> 'Settings':
         config_path = path or Path(os.environ.get('AICHAT_CONFIG', 'config/default.toml'))
         settings = cls.model_validate(obj = tomllib.loads(config_path.read_text(encoding = 'utf-8')))
-        settings.server.data_dir = (config_path.resolve().parent / settings.server.data_dir).resolve()
+        settings.server.data_dir = (
+            config_path.resolve().parent / settings.server.data_dir
+        ).resolve()
         return settings

@@ -7,7 +7,7 @@ from pathlib import Path
 import uvicorn
 
 from aichat.accounts import Accounts
-from aichat.app import LoginRequest
+from aichat.app import LoginRequest, ProfilePatch
 from aichat.config import Settings
 from aichat.storage import Database
 
@@ -28,13 +28,19 @@ def main() -> None:
         if password != getpass(prompt = 'Confirm password: '):
             parser.error(message = 'Passwords do not match')
         LoginRequest(username = arguments.username, password = password, device_id = 'administrator')
+        nickname = ProfilePatch(nickname = arguments.nickname).nickname
         account_id = Accounts(
             database = Database(directory = settings.server.data_dir),
             options = settings.server,
-        ).create(username = arguments.username, password = password, nickname = arguments.nickname)
+        ).create(
+            username = arguments.username,
+            password = password,
+            nickname = nickname,
+        )
         print(account_id)
     else:
         from aichat.app import create_app
+
         uvicorn.run(
             app = create_app(settings = settings),
             host = settings.server.host,

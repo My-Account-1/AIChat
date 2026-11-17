@@ -99,13 +99,13 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
 
     @app.get('/v1/me')
     def me(account_id: Annotated[str, Depends(current_account)]):
-        from aichat.accounts import profile
-        with database.connect() as connection:
-            return profile(connection.execute('SELECT * FROM accounts WHERE id = ?', (account_id,)).fetchone())
+        return accounts.get(account_id = account_id)
 
     @app.patch('/v1/me')
     async def update_me(body: ProfilePatch, account_id: Annotated[str, Depends(current_account)]):
-        value = await run_in_threadpool(accounts.update, account_id = account_id, changes = body.model_dump(exclude_unset = True))
+        value = await run_in_threadpool(
+            accounts.update, account_id = account_id, changes = body.model_dump(exclude_unset = True)
+        )
         signals.notify(account_id = account_id)
         return value
 
@@ -114,7 +114,9 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
         return actual.catalog
 
     @app.get('/v1/sync')
-    def read_events(account_id: Annotated[str, Depends(current_account)], after: Annotated[int, Query(ge = 0)] = 0):
+    def read_events(
+        account_id: Annotated[str, Depends(current_account)], after: Annotated[int, Query(ge = 0)] = 0
+    ):
         return sync.read(account_id = account_id, after = after)
 
     @app.websocket('/v1/live')
@@ -134,7 +136,9 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
                     cursor = await run_in_threadpool(sync.latest, account_id = account_id)
                     await websocket.send_json(data = {'type': 'sync', 'cursor': cursor})
                     try:
-                        await asyncio.wait_for(fut = signal.wait(), timeout = actual.server.heartbeat_seconds)
+                        await asyncio.wait_for(
+                            fut = signal.wait(), timeout = actual.server.heartbeat_seconds
+                        )
                     except TimeoutError:
                         pass
         except AccountError:

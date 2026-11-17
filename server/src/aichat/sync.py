@@ -16,7 +16,9 @@ class SyncLog:
 
     def latest(self, *, account_id: str) -> int:
         with self.database.connect() as connection:
-            return connection.execute('SELECT coalesce(max(seq), 0) FROM events WHERE account_id = ?', (account_id,)).fetchone()[0]
+            return connection.execute(
+                'SELECT coalesce(max(seq), 0) FROM events WHERE account_id = ?', (account_id,)
+            ).fetchone()[0]
 
     def read(self, *, account_id: str, after: int) -> dict:
         with self.database.connect() as connection:
@@ -24,7 +26,7 @@ class SyncLog:
                 'SELECT * FROM events WHERE account_id = ? AND seq > ? ORDER BY seq LIMIT ?',
                 (account_id, after, self.page_size + 1),
             ).fetchall()
-        selected = rows[:self.page_size]
+        selected = rows[: self.page_size]
         return {
             'events': [dict(row) | {'payload': json.loads(s = row['payload'])} for row in selected],
             'cursor': selected[-1]['seq'] if selected else after,

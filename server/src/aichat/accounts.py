@@ -35,15 +35,26 @@ def password_hash(*, password: str, salt: bytes | None = None) -> str:
 
 
 def profile(row: sqlite3.Row) -> dict:
-    return {key: row[key] for key in ('id', 'username', 'nickname', 'avatar', 'timezone', 'created_at')}
+    return {
+        key: row[key] for key in ('id', 'username', 'nickname', 'avatar', 'timezone', 'created_at')
+    }
 
 
 def publish_profile(*, connection: sqlite3.Connection, account_id: str) -> dict:
     """在资料事务内写入完整投影，客户端可幂等覆盖。"""
-    value = profile(connection.execute('SELECT * FROM accounts WHERE id = ?', (account_id,)).fetchone())
+    value = profile(
+        connection.execute('SELECT * FROM accounts WHERE id = ?', (account_id,)).fetchone()
+    )
     connection.execute(
         'INSERT INTO events(id, account_id, kind, entity_id, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-        (str(uuid4()), account_id, 'profile.upsert', account_id, json.dumps(obj = value), datetime.now(tz = timezone.utc).isoformat()),
+        (
+            str(uuid4()),
+            account_id,
+            'profile.upsert',
+            account_id,
+            json.dumps(obj = value),
+            datetime.now(tz = timezone.utc).isoformat(),
+        ),
     )
     return value
 
@@ -62,7 +73,14 @@ class Accounts:
             with self.database.connect() as connection:
                 connection.execute(
                     'INSERT INTO accounts(id, username, password_hash, nickname, timezone, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-                    (account_id, username, password_hash(password = password), nickname, 'Asia/Shanghai', datetime.now(tz = timezone.utc).isoformat()),
+                    (
+                        account_id,
+                        username,
+                        password_hash(password = password),
+                        nickname,
+                        'Asia/Shanghai',
+                        datetime.now(tz = timezone.utc).isoformat(),
+                    ),
                 )
                 publish_profile(connection = connection, account_id = account_id)
         except sqlite3.IntegrityError as error:
@@ -74,18 +92,26 @@ class Accounts:
         failure = None
         with self.database.connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
-            row = connection.execute('SELECT * FROM accounts WHERE username = ?', (username,)).fetchone()
+            row = connection.execute(
+                'SELECT * FROM accounts WHERE username = ?', (username,)
+            ).fetchone()
             if row is None:
                 password_hash(password = password)
                 failure = AccountError(message = '账号或密码错误', status = 401)
             elif row['locked_until'] > time.time():
                 failure = AccountError(message = '请稍后再试', status = 429)
             elif not hmac.compare_digest(
-                password_hash(password = password, salt = bytes.fromhex(row['password_hash'].split(':')[0])),
+                password_hash(
+                    password = password, salt = bytes.fromhex(row['password_hash'].split(':')[0])
+                ),
                 row['password_hash'],
             ):
                 failures = row['login_failures'] + 1
-                locked_until = time.time() + self.options.login_cooldown_seconds if failures >= self.options.login_attempts else 0
+                locked_until = (
+                    time.time() + self.options.login_cooldown_seconds
+                    if failures >= self.options.login_attempts
+                    else 0
+                )
                 connection.execute(
                     'UPDATE accounts SET login_failures = ?, locked_until = ? WHERE id = ?',
                     (0 if locked_until else failures, locked_until, row['id']),
@@ -93,11 +119,22 @@ class Accounts:
                 failure = AccountError(message = '账号或密码错误', status = 401)
             else:
                 token = secrets.token_urlsafe(nbytes = 32)
-                connection.execute('UPDATE accounts SET login_failures = 0, locked_until = 0 WHERE id = ?', (row['id'],))
-                connection.execute('DELETE FROM sessions WHERE account_id = ? AND device_id = ?', (row['id'], device_id))
+                connection.execute(
+                    'UPDATE accounts SET login_failures = 0, locked_until = 0 WHERE id = ?',
+                    (row['id'],),
+                )
+                connection.execute(
+                    'DELETE FROM sessions WHERE account_id = ? AND device_id = ?',
+                    (row['id'], device_id),
+                )
                 connection.execute(
                     'INSERT INTO sessions VALUES (?, ?, ?, ?)',
-                    (hashlib.sha256(token.encode()).hexdigest(), row['id'], device_id, time.time() + self.options.session_days * 86400),
+                    (
+                        hashlib.sha256(token.encode()).hexdigest(),
+                        row['id'],
+                        device_id,
+                        time.time() + self.options.session_days * 86400,
+                    ),
                 )
                 result = {'token': token, 'account': profile(row)}
         if failure:
@@ -117,12 +154,24 @@ class Accounts:
 
     def logout(self, *, token: str) -> None:
         with self.database.connect() as connection:
-            connection.execute('DELETE FROM sessions WHERE token_hash = ?', (hashlib.sha256(token.encode()).hexdigest(),))
+            connection.execute(
+                'DELETE FROM sessions WHERE token_hash = ?',
+                (hashlib.sha256(token.encode()).hexdigest(),),
+            )
 
     def update(self, *, account_id: str, changes: dict) -> dict:
         """仅写入此次提交的字段，保留其他设备修改的字段。"""
         with self.database.connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
             for field, value in changes.items():
-                connection.execute(f'UPDATE accounts SET {field} = ? WHERE id = ?', (value, account_id))
+                connection.execute(
+                    f'UPDATE accounts SET {field} = ? WHERE id = ?', (value, account_id)
+                )
             return publish_profile(connection = connection, account_id = account_id)
+
+    def get(self, *, account_id: str) -> dict:
+        """读取当前登录账号的公开资料。"""
+        with self.database.connect() as connection:
+            return profile(
+                connection.execute('SELECT * FROM accounts WHERE id = ?', (account_id,)).fetchone()
+            )
