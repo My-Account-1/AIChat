@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import local.aichat.data.*
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** 页面消费账号状态、聊天投影和当前输入提示。 */
@@ -261,12 +262,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun send(conversationId: String, text: String) {
+    fun send(conversationId: String, text: String, links: MessageLinks = MessageLinks()) {
         val session = accounts.session ?: return
         val id = UUID.randomUUID().toString()
         localWrites.trySend {
             withContext(Dispatchers.IO) {
-                accounts.local.enqueue(session, conversationId, id, text)
+                accounts.local.enqueue(session, conversationId, id, text, links)
             }
             refresh()
             flushMessages()
@@ -327,14 +328,106 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun retryReply(conversationId: String) =
         action(block = { chats.command("/v1/conversations/$conversationId/retry", "POST") })
 
-    suspend fun memoryPage(roleId: String, query: String, before: Long? = null): MemoryPageData =
+    fun createGroup(title: String, roles: Set<String>, saved: (String) -> Unit) {
+        var groupId = ""
+        action(
+            block = {
+                groupId =
+                    chats
+                        .command(
+                            "/v1/groups",
+                            "POST",
+                            JSONObject()
+                                .put("title", title)
+                                .put("role_ids", JSONArray(roles.toList())),
+                        )
+                        .getString("id")
+            },
+            completed = { saved(groupId) },
+        )
+    }
+
+    fun groupMembers(id: String, roles: Set<String>, saved: () -> Unit) =
+        action(
+            block = {
+                chats.command(
+                    "/v1/groups/$id/members",
+                    "PUT",
+                    JSONObject().put("role_ids", JSONArray(roles.toList())),
+                )
+            },
+            completed = saved,
+        )
+
+    fun groupField(id: String, field: String, value: String) =
+        action(block = { chats.command("/v1/groups/$id", "PATCH", JSONObject().put(field, value)) })
+
+    fun groupNickname(id: String, roleId: String, value: String) =
+        action(
+            block = {
+                chats.command(
+                    "/v1/groups/$id/members/$roleId/nickname",
+                    "PUT",
+                    JSONObject().put("nickname", value),
+                )
+            }
+        )
+
+    fun groupActive(id: String, active: Boolean) =
+        action(
+            block = {
+                chats.command(
+                    "/v1/groups/$id/state",
+                    "PUT",
+                    JSONObject().put("state", if (active) "active" else "inactive"),
+                )
+            }
+        )
+
+    fun requestDissolution(id: String, show: (JSONObject) -> Unit) {
+        var result = JSONObject()
+        action(
+            block = {
+                result = accounts.command("/v1/groups/$id/dissolution-confirmation", "POST")
+            },
+            completed = { show(result) },
+        )
+    }
+
+    fun dissolveGroup(id: String, confirmation: String) =
+        action(
+            block = {
+                chats.command(
+                    "/v1/groups/$id/dissolve",
+                    "POST",
+                    JSONObject().put("confirmation_id", confirmation),
+                )
+            }
+        )
+
+    suspend fun memoryPage(
+        roleId: String,
+        query: String,
+        before: Long? = null,
+        conversationId: String? = null,
+    ): MemoryPageData =
         withContext(Dispatchers.IO) {
-            if (query.isBlank()) memory.browse(roleId = roleId, before = before)
-            else memory.search(roleId = roleId, query = query)
+            if (query.isBlank())
+                memory.browse(roleId = roleId, before = before, conversationId = conversationId)
+            else memory.search(roleId = roleId, query = query, conversationId = conversationId)
         }
 
-    suspend fun memoryNearby(roleId: String, messageId: String): List<MemoryRecord> =
-        withContext(Dispatchers.IO) { memory.nearby(roleId = roleId, messageId = messageId) }
+    suspend fun memoryNearby(
+        roleId: String,
+        messageId: String,
+        conversationId: String?,
+    ): List<MemoryRecord> =
+        withContext(Dispatchers.IO) {
+            memory.nearby(roleId = roleId, messageId = messageId, conversationId = conversationId)
+        }
+
+    suspend fun memorySources(roleId: String): List<MemorySource> =
+        withContext(Dispatchers.IO) { memory.sources(roleId = roleId) }
 
     private suspend fun sync(notifiedCursor: Long? = null) {
         val changed =

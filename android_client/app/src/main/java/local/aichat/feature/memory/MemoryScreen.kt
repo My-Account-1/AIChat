@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -24,23 +25,27 @@ import kotlinx.coroutines.launch
 import local.aichat.app.AppViewModel
 import local.aichat.data.Friend
 import local.aichat.data.MemoryRecord
+import local.aichat.data.MemorySource
 import local.aichat.ui.Header
 import local.aichat.ui.SettingRow
 import local.aichat.ui.messageTime
 
-/** 先按时间浏览私聊，选择一条记录后展开同一来源。 */
+/** 按来源和时间浏览角色记忆，选择记录后展开同一来源的上下文。 */
 @Composable
 internal fun MemoryScreen(
     friend: Friend,
     anchorId: String?,
+    conversationId: String?,
     model: AppViewModel,
     back: () -> Unit,
     select: (String?) -> Unit,
+    selectSource: (String?) -> Unit,
     openChat: () -> Unit,
 ) {
-    var text by rememberSaveable(friend.id) { mutableStateOf("") }
-    var query by rememberSaveable(friend.id) { mutableStateOf("") }
-    var records by remember(friend.id) { mutableStateOf(emptyList<MemoryRecord>()) }
+    var text by rememberSaveable(friend.id, conversationId) { mutableStateOf("") }
+    var query by rememberSaveable(friend.id, conversationId) { mutableStateOf("") }
+    var records by remember(friend.id, conversationId) { mutableStateOf(emptyList<MemoryRecord>()) }
+    var sources by remember(friend.id) { mutableStateOf(emptyList<MemorySource>()) }
     var nextBefore by remember(friend.id) { mutableStateOf<Long?>(null) }
     var loading by remember { mutableStateOf(true) }
     var failed by remember { mutableStateOf(false) }
@@ -52,7 +57,13 @@ internal fun MemoryScreen(
         loading = true
         failed = false
         try {
-            val page = model.memoryPage(roleId = friend.id, query = query, before = before)
+            val page =
+                model.memoryPage(
+                    roleId = friend.id,
+                    query = query,
+                    before = before,
+                    conversationId = conversationId,
+                )
             records = if (before == null) page.records else records + page.records
             nextBefore = page.nextBefore
         } catch (_: IOException) {
@@ -68,13 +79,21 @@ internal fun MemoryScreen(
         refresh++
     }
 
-    LaunchedEffect(friend.id, query, refresh) { load(before = null) }
+    LaunchedEffect(friend.id, conversationId, refresh) {
+        try {
+            sources = model.memorySources(friend.id)
+        } catch (_: IOException) {
+            sources = emptyList()
+        }
+    }
+    LaunchedEffect(friend.id, conversationId, query, refresh) { load(before = null) }
     if (anchorId != null) {
         BackHandler { select(null) }
         NearbyPage(
             model = model,
             roleId = friend.id,
             anchorId = anchorId,
+            conversationId = conversationId,
             back = { select(null) },
             openChat = openChat,
         )
@@ -83,6 +102,21 @@ internal fun MemoryScreen(
 
     Header(title = "记忆", back = back)
     Column(Modifier.fillMaxSize().imePadding()) {
+        if (sources.size > 1) {
+            LazyRow(
+                Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(sources, key = { it.id }) { source ->
+                    FilterChip(
+                        selected = (conversationId ?: friend.conversationId) == source.id,
+                        onClick = { selectSource(if (source.group) source.id else null) },
+                        label = { Text(if (source.left) "${source.title} · 已退出" else source.title) },
+                    )
+                }
+            }
+        }
         Row(
             Modifier.fillMaxWidth()
                 .background(MaterialTheme.colorScheme.surface)
@@ -92,7 +126,7 @@ internal fun MemoryScreen(
             OutlinedTextField(
                 value = text,
                 onValueChange = { text = it.take(1500) },
-                label = { Text("搜索私聊记录") },
+                label = { Text(if (conversationId == null) "搜索私聊记录" else "搜索群聊记录") },
                 singleLine = true,
                 modifier = Modifier.weight(1f),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
@@ -103,7 +137,7 @@ internal fun MemoryScreen(
             }
         }
         Text(
-            text = if (query.isBlank()) "私聊" else "搜索结果",
+            text = if (query.isNotBlank()) "搜索结果" else if (conversationId == null) "私聊" else "群聊",
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             style = MaterialTheme.typography.labelLarge,
@@ -113,7 +147,7 @@ internal fun MemoryScreen(
             if (records.isEmpty() && !loading && !failed) {
                 item {
                     Text(
-                        if (query.isBlank()) "还没有私聊记录" else "没有找到相关记录",
+                        if (query.isBlank()) "还没有聊天记录" else "没有找到相关记录",
                         modifier = Modifier.padding(20.dp),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -144,6 +178,7 @@ private fun NearbyPage(
     model: AppViewModel,
     roleId: String,
     anchorId: String,
+    conversationId: String?,
     back: () -> Unit,
     openChat: () -> Unit,
 ) {
@@ -153,7 +188,12 @@ private fun NearbyPage(
     LaunchedEffect(anchorId, retry) {
         failed = false
         try {
-            records = model.memoryNearby(roleId = roleId, messageId = anchorId)
+            records =
+                model.memoryNearby(
+                    roleId = roleId,
+                    messageId = anchorId,
+                    conversationId = conversationId,
+                )
         } catch (_: IOException) {
             failed = true
         }
@@ -192,7 +232,7 @@ private fun RecordRow(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = record.senderName,
+                text = if (record.revoked) "${record.senderName}（已注销）" else record.senderName,
                 modifier = Modifier.weight(1f),
                 style = MaterialTheme.typography.labelLarge,
                 maxLines = 1,

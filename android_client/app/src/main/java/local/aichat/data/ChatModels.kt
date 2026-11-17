@@ -1,5 +1,6 @@
 package local.aichat.data
 
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** 名称配置与用户备注分离，联系停用保留私聊入口。 */
@@ -35,7 +36,7 @@ data class Friend(
 
 data class ChatSummary(
     val id: String,
-    val roleId: String,
+    val roleId: String?,
     val state: String,
     val unread: Int,
     val readSeq: Long,
@@ -48,7 +49,7 @@ data class ChatSummary(
         fun from(value: JSONObject) =
             ChatSummary(
                 id = value.getString("id"),
-                roleId = value.getString("role_id"),
+                roleId = value.optionalString("role_id"),
                 state = value.getString("state"),
                 unread = value.getInt("unread"),
                 readSeq = value.getLong("read_seq"),
@@ -70,6 +71,8 @@ data class ChatMessage(
     val text: String,
     val createdAt: String,
     val status: String = "sent",
+    val senderId: String = "",
+    val links: MessageLinks = MessageLinks(),
 ) {
     companion object {
         fun from(value: JSONObject) =
@@ -81,6 +84,8 @@ data class ChatMessage(
                 senderName = value.getString("sender_name"),
                 text = value.getString("text"),
                 createdAt = value.getString("created_at"),
+                senderId = value.getString("sender_id"),
+                links = MessageLinks.from(value),
             )
     }
 }
@@ -97,4 +102,73 @@ data class ChatData(
     val outbox: List<ChatMessage> = emptyList(),
     val defaults: JSONObject = JSONObject(),
     val catalog: JSONObject = JSONObject(),
+    val groups: List<GroupInfo> = emptyList(),
 )
+
+internal fun JSONObject.optionalString(name: String): String? =
+    if (isNull(name)) null else getString(name)
+
+/** 指向数据保存在待发送记录里，重试沿用原来的身份和引用 ID。 */
+data class MessageLinks(
+    val mentioned: Set<String> = emptySet(),
+    val reference: String? = null,
+    val nudge: String? = null,
+) {
+    fun applyTo(value: JSONObject): JSONObject =
+        value
+            .put("mentioned_ids", JSONArray(mentioned.toList()))
+            .put("reference_id", reference ?: JSONObject.NULL)
+            .put("nudge_target_id", nudge ?: JSONObject.NULL)
+
+    companion object {
+        fun from(value: JSONObject): MessageLinks {
+            val array = value.optJSONArray("mentioned_ids") ?: JSONArray()
+            return MessageLinks(
+                mentioned = (0 until array.length()).map(array::getString).toSet(),
+                reference = value.optionalString("reference_id"),
+                nudge = value.optionalString("nudge_target_id"),
+            )
+        }
+    }
+}
+
+data class GroupMember(val roleId: String, val nickname: String, val active: Boolean)
+
+/** 群会话与私聊共用消息投影，群资料独立同步。 */
+data class GroupInfo(
+    val id: String,
+    val title: String,
+    val state: String,
+    val userNickname: String,
+    val members: List<GroupMember>,
+) {
+    fun groupName(friend: Friend): String =
+        members
+            .firstOrNull { it.roleId == friend.id }
+            ?.nickname
+            .orEmpty()
+            .ifBlank { friend.nickname }
+
+    fun displayName(friend: Friend): String = friend.remark.ifBlank { groupName(friend) }
+
+    companion object {
+        fun from(value: JSONObject): GroupInfo {
+            val members = value.getJSONArray("members")
+            return GroupInfo(
+                id = value.getString("id"),
+                title = value.getString("title"),
+                state = value.getString("state"),
+                userNickname = value.getString("user_nickname"),
+                members =
+                    (0 until members.length()).map { position ->
+                        val member = members.getJSONObject(position)
+                        GroupMember(
+                            member.getString("role_id"),
+                            member.getString("nickname"),
+                            member.getBoolean("active"),
+                        )
+                    },
+            )
+        }
+    }
+}

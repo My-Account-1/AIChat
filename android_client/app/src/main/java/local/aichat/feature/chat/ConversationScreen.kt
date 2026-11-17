@@ -1,8 +1,11 @@
 package local.aichat.feature.chat
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,10 +28,13 @@ import androidx.compose.ui.unit.sp
 import java.time.Duration
 import java.time.OffsetDateTime
 import java.time.ZoneId
+import kotlinx.coroutines.launch
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.data.ChatMessage
 import local.aichat.data.Friend
+import local.aichat.data.GroupInfo
+import local.aichat.data.MessageLinks
 import local.aichat.ui.*
 
 private fun startsMessageGroup(message: ChatMessage, older: ChatMessage?): Boolean {
@@ -41,16 +47,64 @@ private fun startsMessageGroup(message: ChatMessage, older: ChatMessage?): Boole
         Duration.between(previous, current).toMinutes() >= 5
 }
 
+internal sealed interface ConversationTarget {
+    val id: String
+    val title: String
+    val state: String
+
+    data class Direct(val friend: Friend) : ConversationTarget {
+        override val id
+            get() = friend.conversationId
+
+        override val title
+            get() = friend.displayName
+
+        override val state
+            get() = friend.state
+    }
+
+    data class Group(val group: GroupInfo) : ConversationTarget {
+        override val id
+            get() = group.id
+
+        override val title
+            get() = group.title
+
+        override val state
+            get() = group.state
+    }
+}
+
 @Composable
 internal fun ConversationPage(
     state: AppState,
-    friend: Friend,
+    target: ConversationTarget,
     model: AppViewModel,
     back: () -> Unit,
     profile: () -> Unit,
     initialMessageId: String? = null,
+    memberProfile: (String) -> Unit = {},
 ) {
-    val conversationId = friend.conversationId
+    val conversationId = target.id
+    val group = (target as? ConversationTarget.Group)?.group
+    val direct = (target as? ConversationTarget.Direct)?.friend
+    val friends = state.chat.friends.associateBy { it.id }
+    val participants =
+        group?.members.orEmpty().filter { it.active }.mapNotNull { friends[it.roleId] }
+    fun name(id: String, fallback: String): String {
+        val account = state.profile
+        if (account != null && id == account.id)
+            return group?.userNickname.orEmpty().ifBlank { account.nickname }
+        val friend = friends[id] ?: return fallback
+        return group?.displayName(friend) ?: friend.displayName
+    }
+    var quote by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
+    var selectedMentions by
+        rememberSaveable(conversationId) { mutableStateOf(arrayListOf<String>()) }
+    var mentionPicker by remember { mutableStateOf(false) }
+    var actionMessage by remember { mutableStateOf<ChatMessage?>(null) }
+    val scope = rememberCoroutineScope()
+
     var text by
         rememberSaveable(state.identityKey, conversationId) {
             mutableStateOf(state.chat.drafts[conversationId].orEmpty())
@@ -93,12 +147,12 @@ internal fun ConversationPage(
         }
         Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
-                friend.displayName,
+                target.title,
                 style = MaterialTheme.typography.titleMedium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (conversationId in state.typing && friend.state == "active")
+            if (conversationId in state.typing && target.state == "active")
                 Text(
                     "对方正在输入…",
                     fontSize = 11.sp,
@@ -106,22 +160,31 @@ internal fun ConversationPage(
                 )
         }
         IconButton(onClick = profile) {
-            Icon(Icons.Outlined.MoreHoriz, contentDescription = "好友资料")
+            Icon(
+                Icons.Outlined.MoreHoriz,
+                contentDescription = if (group == null) "好友资料" else "群聊信息",
+            )
         }
     }
     HorizontalDivider(thickness = 0.5.dp)
     Column(Modifier.fillMaxSize().imePadding()) {
-        if (friend.state == "inactive") {
+        if (target.state == "inactive") {
             Row(
                 Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "已停用联系",
+                    if (group == null) "已停用联系" else "群聊已停用",
                     Modifier.weight(1f),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                TextButton(onClick = { model.contact(friend.id, true) }, enabled = !state.busy) {
+                TextButton(
+                    onClick = {
+                        if (group != null) model.groupActive(group.id, true)
+                        else if (direct != null) model.contact(direct.id, true)
+                    },
+                    enabled = !state.busy,
+                ) {
                     Text("取消停用")
                 }
             }
@@ -148,10 +211,37 @@ internal fun ConversationPage(
                             )
                         }
                     }
+                    val actor = friends[message.senderId] ?: direct
+                    val sender = name(message.senderId, message.senderName)
+                    val reference = displayed.firstOrNull { it.id == message.links.reference }
                     MessageRow(
                         state = state,
-                        friend = friend,
+                        actor = actor,
+                        sender = sender,
+                        showSender = group != null,
                         message = message,
+                        nudgeName =
+                            message.links.nudge?.let { name(it, message.text.removePrefix("拍了拍")) },
+                        reference =
+                            reference?.let { "${name(it.senderId, it.senderName)}：${it.text}" },
+                        onReference =
+                            reference?.let { source ->
+                                {
+                                    scope.launch {
+                                        list.scrollToItem(
+                                            displayed.indexOfFirst { it.id == source.id }
+                                        )
+                                    }
+                                    Unit
+                                }
+                            },
+                        actions =
+                            if (message.status == "sent" && target.state == "active")
+                                ({ actionMessage = message })
+                            else null,
+                        profile =
+                            if (group != null && actor != null) ({ memberProfile(actor.id) })
+                            else null,
                         retry = { model.retryMessage(message.id) },
                     )
                 }
@@ -170,31 +260,134 @@ internal fun ConversationPage(
                 )
                 TextButton(
                     onClick = { model.retryReply(conversationId) },
-                    enabled = friend.state == "active" && !state.busy,
+                    enabled = target.state == "active" && !state.busy,
                 ) {
                     Text("重试")
                 }
             }
         }
-        if (friend.state == "active") {
+        if (target.state == "active") {
+            quote?.let { id ->
+                val source = messages.firstOrNull { it.id == id }
+                if (source != null) {
+                    Row(
+                        Modifier.fillMaxWidth().background(ToolbarGray).padding(start = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "${name(source.senderId, source.senderName)}：${source.text}",
+                            Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        IconButton(onClick = { quote = null }) {
+                            Icon(Icons.Outlined.Close, contentDescription = "取消引用")
+                        }
+                    }
+                }
+            }
             MessageComposer(
                 text = text,
                 change = {
-                    text = it.take(8000)
+                    val incoming = it.take(8000)
+                    if (group != null && incoming.endsWith("@") && !text.endsWith("@"))
+                        mentionPicker = true
+                    text = incoming
                     model.draft(conversationId, text)
                 },
+                mention = if (participants.isNotEmpty()) ({ mentionPicker = true }) else null,
                 send = {
+                    val links =
+                        MessageLinks(
+                            mentioned =
+                                participants
+                                    .filter {
+                                        it.id in selectedMentions &&
+                                            group != null &&
+                                            text.contains("@${group.groupName(it)}")
+                                    }
+                                    .map { it.id }
+                                    .toSet(),
+                            reference = quote,
+                        )
                     val value = text
                     text = ""
-                    model.send(conversationId, value)
+                    quote = null
+                    selectedMentions = arrayListOf()
+                    model.send(conversationId, value, links)
+                    scope.launch { if (displayed.isNotEmpty()) list.scrollToItem(0) }
                 },
             )
         }
     }
+    if (mentionPicker && group != null) {
+        AlertDialog(
+            onDismissRequest = { mentionPicker = false },
+            title = { Text("提及成员") },
+            text = {
+                LazyColumn(Modifier.heightIn(max = 300.dp)) {
+                    items(participants, key = { it.id }) { member ->
+                        SettingRow(
+                            group.groupName(member),
+                            click = {
+                                text =
+                                    (text.removeSuffix("@") + "@${group.groupName(member)} ").take(
+                                        8000
+                                    )
+                                selectedMentions =
+                                    ArrayList((selectedMentions + member.id).distinct())
+                                model.draft(conversationId, text)
+                                mentionPicker = false
+                            },
+                        )
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { mentionPicker = false }) { Text("取消") } },
+        )
+    }
+    actionMessage?.let { message ->
+        val nudgeTarget =
+            if (message.senderKind == "role") friends[message.senderId] ?: direct else null
+        AlertDialog(
+            onDismissRequest = { actionMessage = null },
+            title = { Text("消息操作") },
+            text = {
+                Column {
+                    SettingRow(
+                        "引用",
+                        click = {
+                            quote = message.id
+                            actionMessage = null
+                        },
+                    )
+                    if (
+                        nudgeTarget != null &&
+                            (group == null || participants.any { it.id == nudgeTarget.id })
+                    ) {
+                        SettingRow(
+                            "拍一拍",
+                            click = {
+                                model.send(conversationId, "", MessageLinks(nudge = nudgeTarget.id))
+                                actionMessage = null
+                            },
+                        )
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { actionMessage = null }) { Text("取消") } },
+        )
+    }
 }
 
 @Composable
-private fun MessageComposer(text: String, change: (String) -> Unit, send: () -> Unit) {
+private fun MessageComposer(
+    text: String,
+    change: (String) -> Unit,
+    send: () -> Unit,
+    mention: (() -> Unit)?,
+) {
     HorizontalDivider(thickness = 0.5.dp)
     Row(
         Modifier.fillMaxWidth()
@@ -203,6 +396,9 @@ private fun MessageComposer(text: String, change: (String) -> Unit, send: () -> 
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.Bottom,
     ) {
+        if (mention != null) {
+            IconButton(onClick = mention) { Text("@", style = MaterialTheme.typography.titleLarge) }
+        }
         BasicTextField(
             value = text,
             onValueChange = change,
@@ -235,15 +431,48 @@ private fun MessageComposer(text: String, change: (String) -> Unit, send: () -> 
 }
 
 @Composable
-private fun MessageRow(state: AppState, friend: Friend, message: ChatMessage, retry: () -> Unit) {
+private fun MessageRow(
+    state: AppState,
+    actor: Friend?,
+    sender: String,
+    showSender: Boolean,
+    message: ChatMessage,
+    nudgeName: String?,
+    reference: String?,
+    onReference: (() -> Unit)?,
+    actions: (() -> Unit)?,
+    profile: (() -> Unit)?,
+    retry: () -> Unit,
+) {
     val own = message.senderKind == "user"
+    val bubbleActions =
+        if (actions == null) Modifier
+        else Modifier.combinedClickable(onClick = {}, onLongClick = actions)
+    if (nudgeName != null) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "${if (own) "你" else sender}拍了拍$nudgeName",
+                modifier = bubbleActions,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 13.sp,
+            )
+            if (message.status == "failed") TextButton(onClick = retry) { Text("重试") }
+        }
+        return
+    }
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
         horizontalArrangement = if (own) Arrangement.End else Arrangement.Start,
         verticalAlignment = Alignment.Top,
     ) {
         if (!own) {
-            Avatar(size = 38, imageData = friend.avatar)
+            Box(if (profile == null) Modifier else Modifier.clickable(onClick = profile)) {
+                Avatar(size = 38, imageData = actor?.avatar)
+            }
             Spacer(Modifier.width(10.dp))
         }
         if (own && message.status != "sent") {
@@ -259,21 +488,51 @@ private fun MessageRow(state: AppState, friend: Friend, message: ChatMessage, re
                 else CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
             }
         }
-        Box(
-            Modifier.weight(1f, fill = false)
-                .widthIn(max = 264.dp)
-                .background(
-                    if (own) OutgoingBubble else Color.White,
-                    RoundedCornerShape(
-                        topStart = if (own) 10.dp else 4.dp,
-                        topEnd = if (own) 4.dp else 10.dp,
-                        bottomEnd = 10.dp,
-                        bottomStart = 10.dp,
-                    ),
-                )
-                .padding(horizontal = 12.dp, vertical = 9.dp)
+        Column(
+            Modifier.weight(1f, fill = false).widthIn(max = 264.dp),
+            horizontalAlignment = if (own) Alignment.End else Alignment.Start,
         ) {
-            Text(message.text, fontSize = 16.sp)
+            if (!own && showSender) {
+                Text(
+                    sender,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(bottom = 3.dp),
+                )
+            }
+            Box(
+                Modifier.background(
+                        if (own) OutgoingBubble else Color.White,
+                        RoundedCornerShape(
+                            topStart = if (own) 10.dp else 4.dp,
+                            topEnd = if (own) 4.dp else 10.dp,
+                            bottomEnd = 10.dp,
+                            bottomStart = 10.dp,
+                        ),
+                    )
+                    .then(bubbleActions)
+                    .padding(horizontal = 12.dp, vertical = 9.dp)
+            ) {
+                Text(message.text, fontSize = 16.sp)
+            }
+            if (reference != null) {
+                Text(
+                    reference,
+                    Modifier.padding(top = 3.dp)
+                        .background(ToolbarGray, RoundedCornerShape(6.dp))
+                        .then(
+                            if (onReference == null) Modifier
+                            else Modifier.clickable(onClick = onReference)
+                        )
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
         if (own) {
             Spacer(Modifier.width(10.dp))

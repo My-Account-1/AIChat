@@ -12,6 +12,10 @@ import local.aichat.feature.TabBar
 import local.aichat.feature.accounts.*
 import local.aichat.feature.characters.*
 import local.aichat.feature.chat.ConversationPage
+import local.aichat.feature.chat.ConversationTarget
+import local.aichat.feature.groups.CommonGroups
+import local.aichat.feature.groups.GroupSettings
+import local.aichat.feature.groups.SelectGroupMembers
 import local.aichat.feature.memory.MemoryScreen
 import local.aichat.ui.*
 import org.json.JSONObject
@@ -26,12 +30,17 @@ internal fun AppNavigation(model: AppViewModel) {
     var friendReturn by rememberSaveable { mutableStateOf("home") }
     var chatReturn by rememberSaveable { mutableStateOf("home") }
     var memoryAnchor by rememberSaveable { mutableStateOf<String?>(null) }
+    var memoryConversation by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedGroup by rememberSaveable { mutableStateOf<String?>(null) }
+    var groupReturn by rememberSaveable { mutableStateOf("home") }
     var serverReturn by rememberSaveable { mutableStateOf("home") }
     var editorMode by rememberSaveable { mutableStateOf("new_role") }
     var editorId by rememberSaveable { mutableStateOf<String?>(null) }
     var editorSeed by rememberSaveable { mutableStateOf("{}") }
     var editorRemark by rememberSaveable { mutableStateOf("") }
     val friend = state.chat.friends.firstOrNull { it.id == selectedFriend }
+    val group = state.chat.groups.firstOrNull { it.id == selectedGroup }
+    val memoryGroup = state.chat.groups.firstOrNull { it.id == memoryConversation }
     val snackbar = remember { SnackbarHostState() }
 
     fun edit(mode: String, id: String?, config: JSONObject, remark: String = "") {
@@ -47,8 +56,13 @@ internal fun AppNavigation(model: AppViewModel) {
                 "nickname" -> "profile"
                 "friend" -> friendReturn
                 "chat" -> chatReturn
+                "group_chat" -> groupReturn
+                "group_settings" -> "group_chat"
+                "group_members" -> "group_settings"
+                "common_groups" -> "friend"
                 "memory" -> {
                     memoryAnchor = null
+                    memoryConversation = null
                     chatReturn = "home"
                     "friend"
                 }
@@ -75,12 +89,32 @@ internal fun AppNavigation(model: AppViewModel) {
         friendReturn = "home"
         chatReturn = "home"
         memoryAnchor = null
+        memoryConversation = null
+        selectedGroup = null
+        groupReturn = "home"
         serverReturn = "home"
         tab = 0
     }
     LaunchedEffect(friend?.state) {
-        if (friend?.state == "revoked" && route in listOf("friend", "chat", "editor", "memory"))
+        if (
+            friend?.state == "revoked" &&
+                route in listOf("friend", "chat", "editor", "memory") &&
+                !(route == "friend" && friendReturn in listOf("group_chat", "group_settings"))
+        )
             route = "home"
+    }
+    LaunchedEffect(group?.state) {
+        if (
+            group?.state == "dissolved" &&
+                route in listOf("group_chat", "group_settings", "group_members")
+        )
+            route = "home"
+    }
+    LaunchedEffect(memoryGroup?.state) {
+        if (memoryGroup?.state == "dissolved") {
+            memoryAnchor = null
+            memoryConversation = null
+        }
     }
     BackHandler(enabled = route != "home") { back() }
     ChatTheme {
@@ -94,7 +128,7 @@ internal fun AppNavigation(model: AppViewModel) {
                         select = { tab = it },
                         totalUnread =
                             state.chat.conversations
-                                .filter { it.state != "revoked" }
+                                .filter { it.state !in listOf("revoked", "dissolved") }
                                 .sumOf { it.unread },
                     )
             },
@@ -203,25 +237,92 @@ internal fun AppNavigation(model: AppViewModel) {
                             edit = { edit("edit_role", friend.id, friend.config, friend.remark) },
                             memory = {
                                 memoryAnchor = null
+                                memoryConversation = null
                                 route = "memory"
+                            },
+                            commonGroups = { route = "common_groups" },
+                        )
+                    route == "common_groups" && friend != null ->
+                        CommonGroups(
+                            groups =
+                                state.chat.groups.filter { item ->
+                                    item.state != "dissolved" &&
+                                        item.members.any { it.active && it.roleId == friend.id }
+                                },
+                            back = { back() },
+                            open = {
+                                selectedGroup = it
+                                groupReturn = "common_groups"
+                                route = "group_chat"
+                            },
+                        )
+                    route == "group_new" ->
+                        SelectGroupMembers(state, group = null, back = { back() }) { title, roles ->
+                            model.createGroup(title, roles) { id ->
+                                selectedGroup = id
+                                groupReturn = "home"
+                                route = "group_chat"
+                            }
+                        }
+                    route == "group_members" && group != null ->
+                        SelectGroupMembers(state, group = group, back = { back() }) { _, roles ->
+                            model.groupMembers(group.id, roles) { route = "group_settings" }
+                        }
+                    route == "group_settings" && group != null ->
+                        GroupSettings(
+                            state,
+                            group,
+                            model,
+                            back = { back() },
+                            manage = { route = "group_members" },
+                            profile = {
+                                selectedFriend = it
+                                friendReturn = "group_settings"
+                                route = "friend"
+                            },
+                        )
+                    route == "group_chat" && group != null ->
+                        ConversationPage(
+                            state = state,
+                            target = ConversationTarget.Group(group),
+                            model = model,
+                            back = { back() },
+                            profile = { route = "group_settings" },
+                            initialMessageId = if (groupReturn == "memory") memoryAnchor else null,
+                            memberProfile = {
+                                selectedFriend = it
+                                friendReturn = "group_chat"
+                                route = "friend"
                             },
                         )
                     route == "memory" && friend != null ->
                         MemoryScreen(
                             friend = friend,
                             anchorId = memoryAnchor,
+                            conversationId = memoryConversation,
                             model = model,
                             back = { back() },
                             select = { memoryAnchor = it },
+                            selectSource = {
+                                memoryAnchor = null
+                                memoryConversation = it
+                            },
                             openChat = {
-                                chatReturn = "memory"
-                                route = "chat"
+                                val source = memoryConversation
+                                if (source != null && source != friend.conversationId) {
+                                    selectedGroup = source
+                                    groupReturn = "memory"
+                                    route = "group_chat"
+                                } else {
+                                    chatReturn = "memory"
+                                    route = "chat"
+                                }
                             },
                         )
                     route == "chat" && friend != null ->
                         ConversationPage(
                             state,
-                            friend,
+                            ConversationTarget.Direct(friend),
                             model,
                             back = { back() },
                             profile = {
@@ -243,6 +344,12 @@ internal fun AppNavigation(model: AppViewModel) {
                                 friendReturn = "home"
                                 chatReturn = "home"
                                 route = if (chatting) "chat" else "friend"
+                            },
+                            createGroup = { route = "group_new" },
+                            openGroup = {
+                                selectedGroup = it
+                                groupReturn = "home"
+                                route = "group_chat"
                             },
                         )
                 }

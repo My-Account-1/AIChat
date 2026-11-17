@@ -337,6 +337,7 @@ internal fun FriendPage(
     chat: () -> Unit,
     edit: () -> Unit,
     memory: () -> Unit,
+    commonGroups: (List<local.aichat.data.GroupInfo>) -> Unit,
 ) {
     var confirmation by remember { mutableStateOf<JSONObject?>(null) }
     var remaining by remember { mutableIntStateOf(0) }
@@ -366,7 +367,24 @@ internal fun FriendPage(
         }
         Spacer(Modifier.height(12.dp))
         SettingRow("添加时间", value = shortDate(friend.addedAt))
-        SettingRow("共同群聊", value = "0")
+        val shared =
+            state.chat.groups.filter { group ->
+                group.state != "dissolved" &&
+                    group.members.any { it.active && it.roleId == friend.id }
+            }
+        SettingRow(
+            "共同群聊",
+            value = shared.size.toString(),
+            click =
+                if (shared.isEmpty()) null
+                else {
+                    { commonGroups(shared) }
+                },
+        )
+        if (friend.state == "revoked") {
+            SettingRow("该账号已注销")
+            return@Column
+        }
         SettingRow("记忆", click = memory)
         SettingRow("好友设置", click = edit)
         Row(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 20.dp)) {

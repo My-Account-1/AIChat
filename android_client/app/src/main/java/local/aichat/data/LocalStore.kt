@@ -191,7 +191,13 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         return values
     }
 
-    fun enqueue(session: Session, conversationId: String, id: String, text: String) {
+    fun enqueue(
+        session: Session,
+        conversationId: String,
+        id: String,
+        text: String,
+        links: MessageLinks = MessageLinks(),
+    ) {
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -208,7 +214,9 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                     put("status", "pending")
                 },
             )
-            saveDraft(session, conversationId, "")
+            if (links != MessageLinks())
+                saveEntity(session, "outbox_links", id, links.applyTo(JSONObject()))
+            if (links.nudge == null) saveDraft(session, conversationId, "")
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -219,7 +227,10 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         val result = mutableListOf<ChatMessage>()
         readableDatabase
             .rawQuery(
-                "SELECT id, conversation_id, text, created_at, status FROM outbox WHERE server_id = ? AND account_id = ? ORDER BY created_at",
+                """SELECT o.id, o.conversation_id, o.text, o.created_at, o.status, e.payload
+                   FROM outbox o LEFT JOIN entities e ON e.server_id = o.server_id
+                    AND e.account_id = o.account_id AND e.id = o.id AND e.kind = 'outbox_links'
+                   WHERE o.server_id = ? AND o.account_id = ? ORDER BY o.created_at""",
                 arrayOf(session.serverId, session.accountId),
             )
             .use {
@@ -233,6 +244,10 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                         text = it.getString(2),
                         createdAt = it.getString(3),
                         status = it.getString(4),
+                        senderId = session.accountId,
+                        links =
+                            it.getString(5)?.let { value -> MessageLinks.from(JSONObject(value)) }
+                                ?: MessageLinks(),
                     )
                 )
             }
@@ -266,6 +281,11 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         writableDatabase.delete(
             "outbox",
             "server_id = ? AND account_id = ? AND id = ?",
+            arrayOf(session.serverId, session.accountId, id),
+        )
+        writableDatabase.delete(
+            "entities",
+            "server_id = ? AND account_id = ? AND id = ? AND kind = 'outbox_links'",
             arrayOf(session.serverId, session.accountId, id),
         )
     }
@@ -316,6 +336,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                         )
                     "role.upsert",
                     "conversation.upsert",
+                    "group.upsert",
                     "message.upsert",
                     "preset.upsert",
                     "defaults.upsert" -> {

@@ -23,6 +23,7 @@ class ChatRepository(private val accounts: AccountRepository) {
             outbox = local.outbox(session),
             defaults = local.entities(session, "defaults").firstOrNull() ?: JSONObject(),
             catalog = local.cache(session).catalog ?: JSONObject(),
+            groups = local.entities(session, "group").map(GroupInfo::from),
         )
     }
 
@@ -46,7 +47,10 @@ class ChatRepository(private val accounts: AccountRepository) {
                     accounts.command(
                         path = "/v1/conversations/${message.conversationId}/messages",
                         method = "POST",
-                        body = JSONObject().put("id", message.id).put("text", message.text),
+                        body =
+                            message.links.applyTo(
+                                JSONObject().put("id", message.id).put("text", message.text)
+                            ),
                     )
                 } catch (error: IOException) {
                     local.outboxStatus(session, message.id, "failed")

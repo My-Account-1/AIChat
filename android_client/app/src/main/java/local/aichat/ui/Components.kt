@@ -119,6 +119,21 @@ internal fun Avatar(profile: Profile? = null, size: Int, imageData: String? = pr
 }
 
 @Composable
+internal fun GroupAvatar(size: Int = 48) {
+    Box(
+        Modifier.size(size.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFFD8E9DE)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            Icons.Outlined.Groups,
+            contentDescription = null,
+            tint = Color(0xFF52755E),
+            modifier = Modifier.size((size * .65f).dp),
+        )
+    }
+}
+
+@Composable
 internal fun Field(
     value: String,
     change: (String) -> Unit,

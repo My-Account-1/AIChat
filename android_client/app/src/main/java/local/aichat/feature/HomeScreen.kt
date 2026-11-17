@@ -78,10 +78,16 @@ internal fun HomePage(
     add: () -> Unit,
     presets: () -> Unit,
     open: (String, Boolean) -> Unit,
+    createGroup: () -> Unit,
+    openGroup: (String) -> Unit,
 ) {
     val titles = listOf("消息", "联系人", "发现", "我")
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f)) { Header(title = titles[tab]) }
+        if (tab == 0)
+            IconButton(onClick = createGroup) {
+                Icon(Icons.Outlined.GroupAdd, contentDescription = "发起群聊")
+            }
         if (tab in 0..1)
             IconButton(onClick = add) {
                 Icon(Icons.Outlined.PersonAdd, contentDescription = "添加好友")
@@ -92,17 +98,22 @@ internal fun HomePage(
         0 -> {
             val conversations =
                 state.chat.conversations
-                    .filter { it.state != "revoked" }
+                    .filter { it.state !in listOf("revoked", "dissolved") }
                     .sortedByDescending { it.lastAt }
             if (conversations.isEmpty()) EmptyFriends(add = add)
             else
                 LazyColumn(modifier = Modifier.fillMaxSize().background(Color.White)) {
                     items(conversations, key = { it.id }) { conversation ->
-                        val friend = friends[conversation.roleId] ?: return@items
+                        val friend = friends[conversation.roleId]
+                        val group = state.chat.groups.firstOrNull { it.id == conversation.id }
+                        val title = group?.title ?: friend?.displayName ?: return@items
                         Row(
                             modifier =
                                 Modifier.fillMaxWidth()
-                                    .clickable { open(friend.id, true) }
+                                    .clickable {
+                                        if (group != null) openGroup(group.id)
+                                        else if (friend != null) open(friend.id, true)
+                                    }
                                     .padding(horizontal = 16.dp, vertical = 11.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -117,12 +128,13 @@ internal fun HomePage(
                                         }
                                 }
                             ) {
-                                Avatar(size = 48, imageData = friend.avatar)
+                                if (group != null) GroupAvatar()
+                                else Avatar(size = 48, imageData = friend?.avatar)
                             }
                             Column(Modifier.weight(1f).padding(start = 14.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        friend.displayName,
+                                        title,
                                         modifier = Modifier.weight(1f),
                                         fontSize = 17.sp,
                                         maxLines = 1,
@@ -146,7 +158,7 @@ internal fun HomePage(
                                     when {
                                         draft.isNotBlank() -> "[草稿] $draft"
                                         failed -> "[发送失败]"
-                                        friend.state == "inactive" ->
+                                        conversation.state == "inactive" ->
                                             "[已停用] ${conversation.lastText}"
                                         else -> conversation.lastText
                                     },
