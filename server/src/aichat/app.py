@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+from contextlib import suppress
 from typing import Annotated
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -142,7 +143,8 @@ def create_app(*, settings: Settings | None = None) -> FastAPI:
                     except TimeoutError:
                         pass
         except AccountError:
-            await websocket.close(code = 4401)
+            with suppress(WebSocketDisconnect):
+                await websocket.close(code = 4401)
         except WebSocketDisconnect:
             pass
 
