@@ -11,7 +11,12 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
     fun cached(): CachedAccount? = session?.let(local::cache)
 
     fun selectServer(input: String) {
-        val uri = URI(input.trim().trimEnd('/'))
+        val uri =
+            try {
+                URI(input.trim().trimEnd('/'))
+            } catch (error: java.net.URISyntaxException) {
+                throw IllegalArgumentException("请输入完整的服务器地址", error)
+            }
         require(
             uri.scheme in listOf("http", "https") &&
                 uri.host != null &&
@@ -23,7 +28,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         }
         val address = uri.toString()
         val identity = remote.request(address = address, path = "/v1/server")
-        require(identity.getInt("protocol_version") == 1) { "服务器版本暂不支持" }
+        require(identity.getInt("protocol_version") == 2) { "服务器版本暂不支持" }
         val previous = local.session(serverId = identity.getString("server_id"))
         local.address = address
         local.clearActive()
@@ -106,4 +111,15 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
     }
 
     fun changes() = remote.changes(session!!)
+
+    fun command(path: String, method: String, body: JSONObject? = null): JSONObject {
+        val current = session!!
+        return remote.request(
+            address = current.address,
+            path = path,
+            token = current.token,
+            method = method,
+            body = body,
+        )
+    }
 }

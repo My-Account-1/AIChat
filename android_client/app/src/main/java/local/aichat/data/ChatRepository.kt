@@ -1,0 +1,58 @@
+package local.aichat.data
+
+import java.io.IOException
+import org.json.JSONObject
+
+/** 聊天指令与离线待发送事实在账号连接之上协作。 */
+class ChatRepository(private val accounts: AccountRepository) {
+    private val local
+        get() = accounts.local
+
+    fun cached(): ChatData {
+        val session = accounts.session ?: return ChatData()
+        return ChatData(
+            friends = local.entities(session, "role").map(Friend::from),
+            conversations = local.entities(session, "conversation").map(ChatSummary::from),
+            messages =
+                local.entities(session, "message").map(ChatMessage::from).sortedBy { it.seq },
+            presets =
+                local.entities(session, "preset").map {
+                    CharacterPreset(it.getString("id"), it.getJSONObject("config"))
+                },
+            drafts = local.drafts(session),
+            outbox = local.outbox(session),
+            defaults = local.entities(session, "defaults").firstOrNull() ?: JSONObject(),
+            catalog = accounts.cached()?.catalog ?: JSONObject(),
+        )
+    }
+
+    fun syncDefaults() {
+        val session = accounts.session ?: return
+        val value = accounts.command(path = "/v1/defaults", method = "GET")
+        local.saveEntity(session, "defaults", session.accountId, value)
+    }
+
+    fun command(path: String, method: String, body: JSONObject? = null): JSONObject {
+        val result = accounts.command(path, method, body)
+        accounts.sync()
+        syncDefaults()
+        return result
+    }
+
+    fun flushOutbox() {
+        val session = accounts.session ?: return
+        for (message in local.outbox(session).filter { it.status == "pending" }) {
+            try {
+                accounts.command(
+                    path = "/v1/conversations/${message.conversationId}/messages",
+                    method = "POST",
+                    body = JSONObject().put("id", message.id).put("text", message.text),
+                )
+                accounts.sync()
+            } catch (error: IOException) {
+                local.outboxStatus(session, message.id, "failed")
+                throw error
+            }
+        }
+    }
+}

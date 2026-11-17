@@ -3,6 +3,8 @@ package local.aichat.feature
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.*
@@ -12,14 +14,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import local.aichat.app.AccountState
+import local.aichat.app.AppState
 import local.aichat.ui.*
-import local.aichat.ui.ChatGreen
 
 @Composable
-internal fun TabBar(tab: Int, select: (Int) -> Unit) {
+internal fun TabBar(tab: Int, select: (Int) -> Unit, totalUnread: Int = 0) {
     val labels = listOf("消息", "联系人", "发现", "我")
     val icons =
         listOf(
@@ -30,10 +32,19 @@ internal fun TabBar(tab: Int, select: (Int) -> Unit) {
         )
     NavigationBar(containerColor = Color(0xFFF7F7F7), tonalElevation = 0.dp) {
         labels.forEachIndexed { index, label ->
+            val unread = if (index == 0) totalUnread else 0
             NavigationBarItem(
                 selected = tab == index,
                 onClick = { select(index) },
-                icon = { Icon(imageVector = icons[index], contentDescription = null) },
+                icon = {
+                    BadgedBox(
+                        badge = {
+                            if (unread > 0) Badge { Text(if (unread > 99) "99+" else "$unread") }
+                        }
+                    ) {
+                        Icon(icons[index], contentDescription = null)
+                    }
+                },
                 label = { Text(label, fontSize = 11.sp) },
                 colors =
                     NavigationBarItemDefaults.colors(
@@ -49,22 +60,134 @@ internal fun TabBar(tab: Int, select: (Int) -> Unit) {
 }
 
 @Composable
-internal fun HomePage(state: AccountState, tab: Int, profile: () -> Unit, settings: () -> Unit) {
+internal fun HomePage(
+    state: AppState,
+    tab: Int,
+    profile: () -> Unit,
+    settings: () -> Unit,
+    add: () -> Unit,
+    presets: () -> Unit,
+    open: (String, Boolean) -> Unit,
+) {
     val titles = listOf("消息", "联系人", "发现", "我")
-    Header(title = titles[tab])
-    when (tab) {
-        0,
-        1 ->
-            Box(
-                modifier = Modifier.fillMaxSize().background(Color.White),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    if (tab == 0) "还没有消息" else "还没有联系人",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 15.sp,
-                )
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f)) { Header(title = titles[tab]) }
+        if (tab in 0..1)
+            IconButton(onClick = add) {
+                Icon(Icons.Outlined.PersonAdd, contentDescription = "添加好友")
             }
+    }
+    val friends = state.chat.friends.filter { it.state != "revoked" }.associateBy { it.id }
+    when (tab) {
+        0 -> {
+            val conversations =
+                state.chat.conversations
+                    .filter { it.state != "revoked" }
+                    .sortedByDescending { it.lastAt }
+            if (conversations.isEmpty()) EmptyFriends(add = add)
+            else
+                LazyColumn(modifier = Modifier.fillMaxSize().background(Color.White)) {
+                    items(conversations, key = { it.id }) { conversation ->
+                        val friend = friends[conversation.roleId] ?: return@items
+                        Row(
+                            modifier =
+                                Modifier.fillMaxWidth()
+                                    .clickable { open(friend.id, true) }
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            BadgedBox(
+                                badge = {
+                                    if (conversation.unread > 0)
+                                        Badge {
+                                            Text(
+                                                if (conversation.unread > 99) "99+"
+                                                else "${conversation.unread}"
+                                            )
+                                        }
+                                }
+                            ) {
+                                Avatar(size = 48, imageData = friend.avatar)
+                            }
+                            Column(Modifier.weight(1f).padding(start = 14.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        friend.displayName,
+                                        modifier = Modifier.weight(1f),
+                                        fontSize = 17.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        shortTime(conversation.lastAt),
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Spacer(Modifier.height(7.dp))
+                                val draft = state.chat.drafts[conversation.id].orEmpty()
+                                val failed =
+                                    state.chat.outbox.any {
+                                        it.conversationId == conversation.id &&
+                                            it.status == "failed"
+                                    }
+                                Text(
+                                    when {
+                                        draft.isNotBlank() -> "[草稿] $draft"
+                                        failed -> "[发送失败]"
+                                        friend.state == "inactive" ->
+                                            "[已停用] ${conversation.lastText}"
+                                        else -> conversation.lastText
+                                    },
+                                    fontSize = 13.sp,
+                                    color =
+                                        if (draft.isNotBlank() || failed)
+                                            MaterialTheme.colorScheme.error
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        HorizontalDivider(
+                            modifier = Modifier.padding(start = 78.dp),
+                            thickness = 0.5.dp,
+                        )
+                    }
+                }
+        }
+        1 -> {
+            if (friends.isEmpty()) EmptyFriends(add)
+            else
+                LazyColumn(Modifier.fillMaxSize().background(Color.White)) {
+                    items(friends.values.sortedBy { it.displayName }, key = { it.id }) { friend ->
+                        Row(
+                            modifier =
+                                Modifier.fillMaxWidth()
+                                    .clickable { open(friend.id, false) }
+                                    .padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Avatar(size = 42, imageData = friend.avatar)
+                            Text(
+                                friend.displayName,
+                                Modifier.weight(1f).padding(start = 16.dp),
+                                fontSize = 17.sp,
+                            )
+                            if (friend.state == "inactive")
+                                Text(
+                                    "已停用",
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                        }
+                        HorizontalDivider(
+                            modifier = Modifier.padding(start = 74.dp),
+                            thickness = 0.5.dp,
+                        )
+                    }
+                }
+        }
         2 -> SettingRow(title = "朋友圈", icon = Icons.Outlined.CameraAlt)
         3 -> {
             Row(
@@ -76,7 +199,7 @@ internal fun HomePage(state: AccountState, tab: Int, profile: () -> Unit, settin
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Avatar(profile = state.profile, size = 64)
-                Column(modifier = Modifier.weight(1f).padding(horizontal = 18.dp)) {
+                Column(Modifier.weight(1f).padding(horizontal = 18.dp)) {
                     Text(
                         state.profile?.nickname.orEmpty(),
                         fontSize = 22.sp,
@@ -96,7 +219,22 @@ internal fun HomePage(state: AccountState, tab: Int, profile: () -> Unit, settin
                 )
             }
             Spacer(Modifier.height(12.dp))
+            SettingRow(title = "角色预设", icon = Icons.Outlined.Style, click = presets)
+            Spacer(Modifier.height(12.dp))
             SettingRow(title = "设置", icon = Icons.Outlined.Settings, click = settings)
         }
+    }
+}
+
+@Composable
+private fun EmptyFriends(add: () -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxSize().background(Color.White),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text("和新朋友聊一聊", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(16.dp))
+        TextButton(onClick = add) { Text("添加好友") }
     }
 }

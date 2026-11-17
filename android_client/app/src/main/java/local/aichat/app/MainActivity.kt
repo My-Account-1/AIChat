@@ -9,7 +9,7 @@ import local.aichat.feature.AccountApp
 
 /** Activity 只负责系统生命周期和页面入口。 */
 class MainActivity : ComponentActivity() {
-    private val model: AccountViewModel by viewModels()
+    private val model: AppViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

@@ -1,0 +1,404 @@
+package local.aichat.feature
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import local.aichat.app.AppState
+import local.aichat.app.AppViewModel
+import local.aichat.data.CharacterPreset
+import local.aichat.data.Friend
+import local.aichat.platform.compressedAvatar
+import local.aichat.ui.*
+import org.json.JSONObject
+
+@Composable
+internal fun PresetChooser(state: AppState, back: () -> Unit, choose: (JSONObject?) -> Unit) {
+    Header(title = "添加好友", back = back)
+    SettingRow(title = "从零配置", icon = Icons.Outlined.PersonAdd, click = { choose(null) })
+    Spacer(Modifier.height(12.dp))
+    LazyColumn {
+        items(state.chat.presets, key = { it.id }) { preset ->
+            PresetRow(preset, open = { choose(JSONObject(preset.config.toString())) })
+        }
+    }
+}
+
+@Composable
+internal fun PresetManager(
+    state: AppState,
+    back: () -> Unit,
+    create: () -> Unit,
+    edit: (CharacterPreset) -> Unit,
+    delete: (String) -> Unit,
+) {
+    var deleting by remember { mutableStateOf<String?>(null) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f)) { Header(title = "角色预设", back = back) }
+        IconButton(onClick = create, enabled = !state.busy) {
+            Icon(Icons.Outlined.Add, contentDescription = "新建预设")
+        }
+    }
+    if (state.chat.presets.isEmpty()) {
+        Column(
+            Modifier.fillMaxSize().background(Color.White),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text("还没有预设", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            TextButton(onClick = create) { Text("新建预设") }
+        }
+    } else
+        LazyColumn {
+            items(state.chat.presets, key = { it.id }) { preset ->
+                PresetRow(preset, open = { edit(preset) }, delete = { deleting = preset.id })
+            }
+        }
+    deleting?.let { id ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text("删除预设？") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        deleting = null
+                        delete(id)
+                    }
+                ) {
+                    Text("删除")
+                }
+            },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text("取消") } },
+        )
+    }
+}
+
+@Composable
+private fun PresetRow(preset: CharacterPreset, open: () -> Unit, delete: (() -> Unit)? = null) {
+    Row(
+        modifier =
+            Modifier.fillMaxWidth()
+                .background(Color.White)
+                .clickable(onClick = open)
+                .padding(16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Avatar(
+            size = 44,
+            imageData =
+                if (preset.config.isNull("avatar")) null else preset.config.optString("avatar"),
+        )
+        Text(
+            preset.config.getString("nickname"),
+            Modifier.weight(1f).padding(start = 16.dp),
+            fontSize = 17.sp,
+        )
+        if (delete != null)
+            IconButton(onClick = delete) {
+                Icon(Icons.Outlined.DeleteOutline, contentDescription = "删除预设")
+            }
+    }
+    HorizontalDivider(thickness = 0.5.dp)
+}
+
+private fun models(state: AppState): List<JSONObject> {
+    val array = state.chat.catalog.optJSONArray("models") ?: return emptyList()
+    return (0 until array.length()).map { array.getJSONObject(it) }
+}
+
+@Composable
+internal fun ModelPicker(
+    label: String,
+    selected: String,
+    available: List<JSONObject>,
+    enabled: Boolean,
+    choose: (String) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        OutlinedButton(
+            onClick = { expanded = true },
+            enabled = enabled && available.isNotEmpty(),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+        ) {
+            Text(
+                "$label：${available.firstOrNull { it.getString("id") == selected }?.getString("name") ?: "请选择"}",
+                modifier = Modifier.weight(1f),
+            )
+            Icon(Icons.Outlined.ArrowDropDown, contentDescription = null)
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            available.forEach { model ->
+                DropdownMenuItem(
+                    text = { Text(model.getString("name")) },
+                    onClick = {
+                        expanded = false
+                        choose(model.getString("id"))
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun CharacterEditor(
+    state: AppState,
+    mode: String,
+    seed: String,
+    initialRemark: String,
+    back: () -> Unit,
+    save: (JSONObject, String) -> Unit,
+) {
+    val initial = remember(seed) { JSONObject(seed) }
+    var nickname by rememberSaveable(mode, seed) { mutableStateOf(initial.optString("nickname")) }
+    var persona by rememberSaveable(mode, seed) { mutableStateOf(initial.optString("persona")) }
+    var remark by rememberSaveable(mode, seed) { mutableStateOf(initialRemark) }
+    var prepare by
+        rememberSaveable(mode, seed) { mutableStateOf(initial.optString("prepare_model")) }
+    var reply by rememberSaveable(mode, seed) { mutableStateOf(initial.optString("reply_model")) }
+    var search by
+        rememberSaveable(mode, seed) { mutableStateOf(initial.optBoolean("search_enabled")) }
+    var readUrl by
+        rememberSaveable(mode, seed) { mutableStateOf(initial.optBoolean("read_url_enabled")) }
+    var avatar by
+        rememberSaveable(mode, seed) {
+            mutableStateOf(if (initial.isNull("avatar")) null else initial.optString("avatar"))
+        }
+    var imageError by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val picker =
+        rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+            if (uri != null)
+                scope.launch {
+                    try {
+                        avatar =
+                            withContext(Dispatchers.IO) {
+                                compressedAvatar(context.contentResolver, uri)
+                            }
+                        imageError = false
+                    } catch (error: java.io.IOException) {
+                        imageError = true
+                    } catch (error: IllegalArgumentException) {
+                        imageError = true
+                    }
+                }
+        }
+    val available = models(state)
+    val preparation = available.firstOrNull { it.getString("id") == prepare }
+    val capabilities =
+        preparation?.optJSONArray("capabilities")?.let { array ->
+            (0 until array.length()).map { array.getString(it) }
+        } ?: emptyList()
+    val preset = mode.endsWith("preset")
+    Header(
+        title =
+            when (mode) {
+                "new_role" -> "添加好友"
+                "edit_role" -> "好友设置"
+                "new_preset" -> "新建预设"
+                else -> "编辑预设"
+            },
+        back = back,
+    )
+    Column(
+        modifier =
+            Modifier.fillMaxSize()
+                .background(Color.White)
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
+    ) {
+        Row(
+            modifier =
+                Modifier.fillMaxWidth().clickable(enabled = !state.busy) {
+                    picker.launch("image/*")
+                },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("头像", Modifier.weight(1f))
+            Avatar(size = 56, imageData = avatar)
+        }
+        if (imageError) Text("图片读取失败", color = MaterialTheme.colorScheme.error)
+        Field(nickname, change = { nickname = it.take(64) }, label = "昵称", enabled = !state.busy)
+        if (!preset)
+            Field(remark, change = { remark = it.take(64) }, label = "备注", enabled = !state.busy)
+        OutlinedTextField(
+            value = persona,
+            onValueChange = { persona = it.take(12000) },
+            label = { Text("角色设定") },
+            enabled = !state.busy,
+            minLines = 4,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        ModelPicker("准备模型", prepare, available, !state.busy) {
+            prepare = it
+            search = false
+            readUrl = false
+        }
+        ModelPicker("回复模型", reply, available, !state.busy) { reply = it }
+        if ("search" in capabilities) SwitchRow("联网搜索", search, !state.busy) { search = it }
+        if ("read_url" in capabilities) SwitchRow("网址阅读", readUrl, !state.busy) { readUrl = it }
+        PrimaryButton(
+            text = if (mode == "new_role") "添加好友" else "保存",
+            busy = state.busy,
+            enabled =
+                nickname.isNotBlank() &&
+                    persona.isNotBlank() &&
+                    available.any { it.getString("id") == prepare } &&
+                    available.any { it.getString("id") == reply },
+            click = {
+                save(
+                    JSONObject()
+                        .put("nickname", nickname.trim())
+                        .put("persona", persona.trim())
+                        .put("avatar", avatar ?: JSONObject.NULL)
+                        .put("prepare_model", prepare)
+                        .put("reply_model", reply)
+                        .put("search_enabled", search && "search" in capabilities)
+                        .put("read_url_enabled", readUrl && "read_url" in capabilities),
+                    remark.trim(),
+                )
+            },
+        )
+    }
+}
+
+@Composable
+internal fun SwitchRow(
+    label: String,
+    checked: Boolean,
+    enabled: Boolean,
+    change: (Boolean) -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 54.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = change, enabled = enabled)
+    }
+}
+
+@Composable
+internal fun FriendPage(
+    state: AppState,
+    friend: Friend,
+    model: AppViewModel,
+    back: () -> Unit,
+    chat: () -> Unit,
+    edit: () -> Unit,
+) {
+    var confirmation by remember { mutableStateOf<JSONObject?>(null) }
+    var remaining by remember { mutableIntStateOf(0) }
+    LaunchedEffect(confirmation) {
+        remaining = kotlin.math.ceil(confirmation?.optDouble("wait_seconds") ?: 0.0).toInt()
+        while (remaining > 0) {
+            delay(1000)
+            remaining--
+        }
+    }
+    Header("好友资料", back)
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        Row(
+            Modifier.fillMaxWidth().background(Color.White).padding(24.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Avatar(size = 64, imageData = friend.avatar)
+            Column(Modifier.padding(start = 20.dp)) {
+                Text(friend.displayName, fontSize = 22.sp, fontWeight = FontWeight.Medium)
+                if (friend.remark.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "昵称：${friend.nickname}",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        SettingRow("添加时间", value = shortDate(friend.addedAt))
+        SettingRow("共同群聊", value = "0")
+        SettingRow("好友设置", click = edit)
+        Row(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 20.dp)) {
+            SwitchRow("停用联系", friend.state == "inactive", !state.busy) {
+                model.contact(friend.id, active = !it)
+            }
+        }
+        Spacer(Modifier.height(24.dp))
+        Box(Modifier.padding(horizontal = 24.dp)) { PrimaryButton("发消息", state.busy, true, chat) }
+        Spacer(Modifier.height(18.dp))
+        TextButton(
+            onClick = { model.requestRevocation(friend.id) { confirmation = it } },
+            enabled = !state.busy,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("彻底删除角色", color = MaterialTheme.colorScheme.error)
+        }
+    }
+    confirmation?.let { value ->
+        AlertDialog(
+            onDismissRequest = { confirmation = null },
+            title = { Text("彻底删除角色？") },
+            text = { Text("注销后将隐藏私聊，角色无法再次添加。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmation = null
+                        model.revoke(friend.id, value.getString("confirmation_id"))
+                    },
+                    enabled = remaining == 0 && !state.busy,
+                ) {
+                    Text(
+                        if (remaining > 0) "确认注销（$remaining）" else "确认注销",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmation = null }) { Text("取消") } },
+        )
+    }
+}
+
+@Composable
+internal fun DefaultModelsPage(state: AppState, back: () -> Unit, save: (String, String) -> Unit) {
+    var prepare by rememberSaveable {
+        mutableStateOf(state.chat.defaults.optString("prepare_model"))
+    }
+    var reply by rememberSaveable { mutableStateOf(state.chat.defaults.optString("reply_model")) }
+    val available = models(state)
+    Header("新好友默认模型", back)
+    Column(
+        Modifier.fillMaxSize().background(Color.White).padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+        ModelPicker("准备模型", prepare, available, !state.busy) { prepare = it }
+        ModelPicker("回复模型", reply, available, !state.busy) { reply = it }
+        PrimaryButton("保存", state.busy, prepare.isNotBlank() && reply.isNotBlank()) {
+            save(prepare, reply)
+        }
+    }
+}

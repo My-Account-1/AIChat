@@ -8,7 +8,8 @@ import java.util.UUID
 import org.json.JSONObject
 
 /** 缓存按服务器和账号分区，整页投影与游标原子提交。 */
-class LocalStore(context: Context) : SQLiteOpenHelper(context, "aichat.db", null, 1) {
+class LocalStore(context: Context, databaseName: String = "aichat.db") :
+    SQLiteOpenHelper(context, databaseName, null, 2) {
     private val preferences = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
     private val vault = TokenVault()
 
@@ -33,9 +34,23 @@ class LocalStore(context: Context) : SQLiteOpenHelper(context, "aichat.db", null
         db.execSQL(
             "CREATE TABLE events(server_id TEXT, account_id TEXT, id TEXT, seq INTEGER NOT NULL, kind TEXT NOT NULL, entity_id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(server_id, account_id, id))"
         )
+        db.execSQL(
+            "CREATE TABLE entities(server_id TEXT, account_id TEXT, kind TEXT, id TEXT, payload TEXT NOT NULL, PRIMARY KEY(server_id, account_id, kind, id))"
+        )
+        db.execSQL(
+            "CREATE TABLE drafts(server_id TEXT, account_id TEXT, conversation_id TEXT, text TEXT NOT NULL, PRIMARY KEY(server_id, account_id, conversation_id))"
+        )
+        db.execSQL(
+            "CREATE TABLE outbox(server_id TEXT, account_id TEXT, id TEXT, conversation_id TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY(server_id, account_id, id))"
+        )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        for (table in listOf("sessions", "accounts", "events", "entities", "drafts", "outbox")) db
+            .execSQL("DROP TABLE IF EXISTS $table")
+        onCreate(db)
+        clearActive()
+    }
 
     fun session(serverId: String? = null): Session? {
         val where = if (serverId == null) null else "server_id = ?"
@@ -117,6 +132,114 @@ class LocalStore(context: Context) : SQLiteOpenHelper(context, "aichat.db", null
         )
     }
 
+    fun saveEntity(session: Session, kind: String, id: String, value: JSONObject) {
+        writableDatabase.insertWithOnConflict(
+            "entities",
+            null,
+            ContentValues().apply {
+                put("server_id", session.serverId)
+                put("account_id", session.accountId)
+                put("kind", kind)
+                put("id", id)
+                put("payload", value.toString())
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    fun entities(session: Session, kind: String): List<JSONObject> {
+        val result = mutableListOf<JSONObject>()
+        readableDatabase
+            .rawQuery(
+                "SELECT payload FROM entities WHERE server_id = ? AND account_id = ? AND kind = ?",
+                arrayOf(session.serverId, session.accountId, kind),
+            )
+            .use { while (it.moveToNext()) result.add(JSONObject(it.getString(0))) }
+        return result
+    }
+
+    fun saveDraft(session: Session, conversationId: String, text: String) {
+        writableDatabase.insertWithOnConflict(
+            "drafts",
+            null,
+            ContentValues().apply {
+                put("server_id", session.serverId)
+                put("account_id", session.accountId)
+                put("conversation_id", conversationId)
+                put("text", text)
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    fun drafts(session: Session): Map<String, String> {
+        val values = mutableMapOf<String, String>()
+        readableDatabase
+            .rawQuery(
+                "SELECT conversation_id, text FROM drafts WHERE server_id = ? AND account_id = ?",
+                arrayOf(session.serverId, session.accountId),
+            )
+            .use { while (it.moveToNext()) values[it.getString(0)] = it.getString(1) }
+        return values
+    }
+
+    fun enqueue(session: Session, conversationId: String, id: String, text: String) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.insertOrThrow(
+                "outbox",
+                null,
+                ContentValues().apply {
+                    put("server_id", session.serverId)
+                    put("account_id", session.accountId)
+                    put("id", id)
+                    put("conversation_id", conversationId)
+                    put("text", text)
+                    put("created_at", java.time.Instant.now().toString())
+                    put("status", "pending")
+                },
+            )
+            saveDraft(session, conversationId, "")
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun outbox(session: Session): List<ChatMessage> {
+        val result = mutableListOf<ChatMessage>()
+        readableDatabase
+            .rawQuery(
+                "SELECT id, conversation_id, text, created_at, status FROM outbox WHERE server_id = ? AND account_id = ? ORDER BY created_at",
+                arrayOf(session.serverId, session.accountId),
+            )
+            .use {
+                while (it.moveToNext()) result.add(
+                    ChatMessage(
+                        id = it.getString(0),
+                        conversationId = it.getString(1),
+                        seq = 0,
+                        senderKind = "user",
+                        senderName = "",
+                        text = it.getString(2),
+                        createdAt = it.getString(3),
+                        status = it.getString(4),
+                    )
+                )
+            }
+        return result
+    }
+
+    fun outboxStatus(session: Session, id: String, status: String) {
+        writableDatabase.update(
+            "outbox",
+            ContentValues().apply { put("status", status) },
+            "server_id = ? AND account_id = ? AND id = ?",
+            arrayOf(session.serverId, session.accountId, id),
+        )
+    }
+
     fun applyPage(session: Session, page: JSONObject) {
         val db = writableDatabase
         db.beginTransaction()
@@ -151,6 +274,39 @@ class LocalStore(context: Context) : SQLiteOpenHelper(context, "aichat.db", null
                             "server_id = ? AND account_id = ?",
                             arrayOf(session.serverId, session.accountId),
                         )
+                    "preset.deleted" ->
+                        db.delete(
+                            "entities",
+                            "server_id = ? AND account_id = ? AND kind = 'preset' AND id = ?",
+                            arrayOf(
+                                session.serverId,
+                                session.accountId,
+                                event.getString("entity_id"),
+                            ),
+                        )
+                    "role.upsert",
+                    "conversation.upsert",
+                    "message.upsert",
+                    "preset.upsert",
+                    "defaults.upsert" -> {
+                        val kind = event.getString("kind").substringBefore('.')
+                        saveEntity(
+                            session,
+                            kind,
+                            event.getString("entity_id"),
+                            event.getJSONObject("payload"),
+                        )
+                        if (kind == "message")
+                            db.delete(
+                                "outbox",
+                                "server_id = ? AND account_id = ? AND id = ?",
+                                arrayOf(
+                                    session.serverId,
+                                    session.accountId,
+                                    event.getString("entity_id"),
+                                ),
+                            )
+                    }
                     else -> error("Unsupported event type")
                 }
             }

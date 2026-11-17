@@ -90,10 +90,10 @@ internal fun SettingRow(
 }
 
 @Composable
-internal fun Avatar(profile: Profile?, size: Int) {
+internal fun Avatar(profile: Profile? = null, size: Int, imageData: String? = profile?.avatar) {
     val image =
-        remember(profile?.avatar) {
-            profile?.avatar?.let {
+        remember(imageData) {
+            imageData?.let {
                 val bytes = Base64.decode(it, Base64.DEFAULT)
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
             }

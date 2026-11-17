@@ -2,81 +2,196 @@ package local.aichat.feature
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
-import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import local.aichat.app.AccountViewModel
+import local.aichat.app.AppViewModel
 import local.aichat.ui.*
-import local.aichat.ui.ChatTheme
-import local.aichat.ui.PageGray
+import org.json.JSONObject
 
+/** 导航只保存页面标识，资料和消息来自应用状态。 */
 @Composable
-fun AccountApp(model: AccountViewModel) {
+fun AccountApp(model: AppViewModel) {
     val state by model.state.collectAsStateWithLifecycle()
     var route by rememberSaveable { mutableStateOf("home") }
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    var selectedFriend by rememberSaveable { mutableStateOf<String?>(null) }
+    var editorMode by rememberSaveable { mutableStateOf("new_role") }
+    var editorId by rememberSaveable { mutableStateOf<String?>(null) }
+    var editorSeed by rememberSaveable { mutableStateOf("{}") }
+    var editorRemark by rememberSaveable { mutableStateOf("") }
+    val friend = state.chat.friends.firstOrNull { it.id == selectedFriend }
     val snackbar = remember { SnackbarHostState() }
+
+    fun edit(mode: String, id: String?, config: JSONObject, remark: String = "") {
+        editorMode = mode
+        editorId = id
+        editorSeed = config.toString()
+        editorRemark = remark
+        route = "editor"
+    }
+    fun back() {
+        route =
+            when (route) {
+                "nickname" -> "profile"
+                "friend" -> "home"
+                "editor" ->
+                    when (editorMode) {
+                        "edit_role" -> "friend"
+                        "new_role" -> "choose"
+                        else -> "presets"
+                    }
+                else -> "home"
+            }
+    }
     LaunchedEffect(state.error) {
         state.error?.let {
             snackbar.showSnackbar(it)
             model.clearError()
         }
     }
-    LaunchedEffect(state.signedIn) { if (!state.signedIn && route != "server") route = "home" }
-    BackHandler(enabled = route != "home") {
-        route = if (route == "nickname") "profile" else "home"
+    LaunchedEffect(state.identityKey) {
+        route = "home"
+        selectedFriend = null
+        tab = 0
     }
+    LaunchedEffect(friend?.state) {
+        if (friend?.state == "revoked" && route in listOf("friend", "chat", "editor"))
+            route = "home"
+    }
+    BackHandler(enabled = route != "home") { back() }
     ChatTheme {
         Scaffold(
             containerColor = PageGray,
             snackbarHost = { SnackbarHost(hostState = snackbar) },
             bottomBar = {
-                if (state.signedIn && route == "home") TabBar(tab = tab, select = { tab = it })
+                if (state.signedIn && route == "home")
+                    TabBar(
+                        tab = tab,
+                        select = { tab = it },
+                        totalUnread =
+                            state.chat.conversations
+                                .filter { it.state != "revoked" }
+                                .sumOf { it.unread },
+                    )
             },
         ) { padding ->
             Column(modifier = Modifier.fillMaxSize().padding(padding)) {
                 when {
                     route == "server" ->
-                        ServerPage(
-                            state = state,
-                            save = { model.selectServer(it) },
-                            back = { route = "home" },
-                        )
+                        ServerPage(state, save = model::selectServer, back = { route = "home" })
                     !state.signedIn ->
-                        LoginPage(
-                            state = state,
-                            login = model::login,
-                            server = { route = "server" },
-                        )
+                        LoginPage(state, login = model::login, server = { route = "server" })
                     route == "profile" ->
                         ProfilePage(
-                            state = state,
-                            model = model,
+                            state,
+                            model,
                             nickname = { route = "nickname" },
                             back = { route = "home" },
                         )
                     route == "nickname" ->
-                        NicknamePage(
-                            state = state,
-                            save = model::nickname,
-                            back = { route = "profile" },
-                        )
+                        NicknamePage(state, save = model::nickname, back = { route = "profile" })
                     route == "settings" ->
                         SettingsPage(
-                            state = state,
+                            state,
                             server = { route = "server" },
                             logout = model::logout,
                             back = { route = "home" },
+                            defaults = { route = "defaults" },
+                        )
+                    route == "choose" ->
+                        PresetChooser(
+                            state,
+                            back = { route = "home" },
+                            choose = { config ->
+                                edit(
+                                    "new_role",
+                                    null,
+                                    config
+                                        ?: JSONObject()
+                                            .put(
+                                                "prepare_model",
+                                                state.chat.defaults.optString("prepare_model"),
+                                            )
+                                            .put(
+                                                "reply_model",
+                                                state.chat.defaults.optString("reply_model"),
+                                            ),
+                                )
+                            },
+                        )
+                    route == "presets" ->
+                        PresetManager(
+                            state,
+                            back = { route = "home" },
+                            create = {
+                                edit("new_preset", null, JSONObject(state.chat.defaults.toString()))
+                            },
+                            edit = { preset -> edit("edit_preset", preset.id, preset.config) },
+                            delete = model::deletePreset,
+                        )
+                    route == "editor" ->
+                        CharacterEditor(
+                            state = state,
+                            mode = editorMode,
+                            seed = editorSeed,
+                            initialRemark = editorRemark,
+                            back = { back() },
+                            save = { config, remark ->
+                                model.saveCharacter(
+                                    config,
+                                    remark,
+                                    if (editorMode == "edit_role") editorId else null,
+                                    if (editorMode == "edit_preset") editorId else null,
+                                    editorMode.endsWith("preset"),
+                                ) { id ->
+                                    if (editorMode.endsWith("preset")) route = "presets"
+                                    else {
+                                        selectedFriend = id
+                                        route = "friend"
+                                    }
+                                }
+                            },
+                        )
+                    route == "defaults" ->
+                        DefaultModelsPage(
+                            state,
+                            back = { route = "settings" },
+                            save = { prepare, reply ->
+                                model.defaults(prepare, reply) { route = "settings" }
+                            },
+                        )
+                    route == "friend" && friend != null ->
+                        FriendPage(
+                            state,
+                            friend,
+                            model,
+                            back = { route = "home" },
+                            chat = { route = "chat" },
+                            edit = { edit("edit_role", friend.id, friend.config, friend.remark) },
+                        )
+                    route == "chat" && friend != null ->
+                        ConversationPage(
+                            state,
+                            friend,
+                            model,
+                            back = { route = "home" },
+                            profile = { route = "friend" },
                         )
                     else ->
                         HomePage(
-                            state = state,
-                            tab = tab,
+                            state,
+                            tab,
                             profile = { route = "profile" },
                             settings = { route = "settings" },
+                            add = { route = "choose" },
+                            presets = { route = "presets" },
+                            open = { id, chatting ->
+                                selectedFriend = id
+                                route = if (chatting) "chat" else "friend"
+                            },
                         )
                 }
             }

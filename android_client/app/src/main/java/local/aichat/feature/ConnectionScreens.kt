@@ -17,11 +17,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import local.aichat.app.AccountState
+import local.aichat.app.AppState
 import local.aichat.ui.*
 
 @Composable
-internal fun LoginPage(state: AccountState, login: (String, String) -> Unit, server: () -> Unit) {
+internal fun LoginPage(state: AppState, login: (String, String) -> Unit, server: () -> Unit) {
     var username by rememberSaveable { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     Column(
@@ -69,7 +69,7 @@ internal fun LoginPage(state: AccountState, login: (String, String) -> Unit, ser
 }
 
 @Composable
-internal fun ServerPage(state: AccountState, save: (String) -> Unit, back: () -> Unit) {
+internal fun ServerPage(state: AppState, save: (String) -> Unit, back: () -> Unit) {
     var address by rememberSaveable { mutableStateOf(state.address) }
     var submitted by remember { mutableStateOf(false) }
     LaunchedEffect(state.busy) { if (submitted && !state.busy && state.error == null) back() }

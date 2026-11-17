@@ -16,15 +16,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import local.aichat.app.AccountState
-import local.aichat.app.AccountViewModel
+import local.aichat.app.AppState
+import local.aichat.app.AppViewModel
 import local.aichat.platform.compressedAvatar
 import local.aichat.ui.*
 
 @Composable
 internal fun ProfilePage(
-    state: AccountState,
-    model: AccountViewModel,
+    state: AppState,
+    model: AppViewModel,
     nickname: () -> Unit,
     back: () -> Unit,
 ) {
@@ -63,7 +63,7 @@ internal fun ProfilePage(
 }
 
 @Composable
-internal fun NicknamePage(state: AccountState, save: (String) -> Unit, back: () -> Unit) {
+internal fun NicknamePage(state: AppState, save: (String) -> Unit, back: () -> Unit) {
     var value by rememberSaveable { mutableStateOf(state.profile?.nickname.orEmpty()) }
     var submitted by remember { mutableStateOf(false) }
     LaunchedEffect(state.profile?.nickname, state.busy) {
@@ -87,12 +87,14 @@ internal fun NicknamePage(state: AccountState, save: (String) -> Unit, back: () 
 
 @Composable
 internal fun SettingsPage(
-    state: AccountState,
+    state: AppState,
     server: () -> Unit,
     logout: () -> Unit,
     back: () -> Unit,
+    defaults: () -> Unit,
 ) {
     Header(title = "设置", back = back)
+    SettingRow(title = "新好友默认模型", click = defaults)
     SettingRow(title = "服务器", value = state.address, click = if (state.busy) null else server)
     SettingRow(title = "连接状态", value = if (state.connected) "已连接" else "连接中")
     Spacer(Modifier.height(20.dp))

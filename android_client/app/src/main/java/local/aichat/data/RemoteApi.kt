@@ -69,7 +69,7 @@ class RemoteApi {
                             .build(),
                         object : WebSocketListener() {
                             override fun onMessage(webSocket: WebSocket, text: String) {
-                                trySend(Unit)
+                                trySend(JSONObject(text))
                             }
 
                             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
