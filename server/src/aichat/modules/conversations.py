@@ -444,26 +444,6 @@ class ChatStore:
             if task.status == 'replying':
                 task.status = 'publishing'
 
-    def has_new_input(self, *, task_id: str) -> bool:
-        with self.database.session() as session:
-            task = session.get(entity = ReplyTask, ident = task_id)
-            return (
-                session.scalar(
-                    statement = select(Message.id)
-                    .where(
-                        Message.conversation_id == task.conversation_id,
-                        Message.sender_kind == 'user',
-                        Message.seq > task.observed_until,
-                    )
-                    .limit(1)
-                )
-                is not None
-            )
-
-    def protect_first(self, *, task_id: str) -> None:
-        with self.database.session(write = True) as session:
-            session.get(entity = ReplyTask, ident = task_id).protect_first = True
-
     def publish(self, *, task_id: str, generation: int, index: int, text: str) -> str:
         """检查打断、保存气泡和同步事件在同一认领事务完成。"""
         with self.database.session(write = True) as session:
@@ -535,7 +515,8 @@ class ChatStore:
                 statement = pending_messages(conversation_id = task.conversation_id).limit(1)
             )
             due_at = (
-                time.time() + decision['delay_seconds'] if decision.get('delay_seconds') else None
+                time.time() + decision['delay_seconds']
+                if decision['kind'] != 'end' and decision.get('delay_seconds') else None
             )
             session.add(
                 instance = Appointment(

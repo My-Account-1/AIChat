@@ -110,9 +110,6 @@ class ReplyWorker:
                     task_id = task_id, generation = generation, reply = reply.model_dump()
                 )
                 reorganize = False
-                if not reply.messages and self.store.has_new_input(task_id = task_id):
-                    self.store.protect_first(task_id = task_id)
-                    reorganize = True
                 for index, text in enumerate(reply.messages):
                     if index:
                         options = self.settings.chat

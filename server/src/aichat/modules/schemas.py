@@ -1,9 +1,22 @@
 """角色配置、文本发布及模型决策的边界数据。"""
 
+import base64
 from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+def avatar_text(value: str | None) -> str | None:
+    """账号和角色头像使用相同的轻量上传格式。"""
+    if value is not None:
+        try:
+            content = base64.b64decode(s = value, validate = True)
+        except ValueError as error:
+            raise ValueError('头像格式无效') from error
+        if not content.startswith((b'\xff\xd8\xff', b'\x89PNG\r\n\x1a\n')):
+            raise ValueError('请选择 JPEG 或 PNG 图片')
+    return value
 
 
 class RoleConfig(BaseModel):
@@ -16,6 +29,11 @@ class RoleConfig(BaseModel):
     reply_model: str
     search_enabled: bool = False
     read_url_enabled: bool = False
+
+    @field_validator('avatar')
+    @classmethod
+    def validate_avatar(cls, value: str | None) -> str | None:
+        return avatar_text(value)
 
     @field_validator('nickname', 'persona')
     @classmethod

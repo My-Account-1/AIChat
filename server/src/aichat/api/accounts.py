@@ -1,6 +1,5 @@
 """账号 HTTP 入口与资料输入校验。"""
 
-import base64
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter
@@ -8,6 +7,7 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from aichat.api.dependencies import ApiServices, BearerToken, CurrentAccount
+from aichat.modules.schemas import avatar_text
 
 
 class LoginRequest(BaseModel):
@@ -44,14 +44,7 @@ class ProfilePatch(BaseModel):
     @field_validator('avatar')
     @classmethod
     def validate_avatar(cls, value: str | None) -> str | None:
-        if value is not None:
-            try:
-                content = base64.b64decode(s = value, validate = True)
-            except ValueError as error:
-                raise ValueError('头像格式无效') from error
-            if not content.startswith((b'\xff\xd8\xff', b'\x89PNG\r\n\x1a\n')):
-                raise ValueError('请选择 JPEG 或 PNG 图片')
-        return value
+        return avatar_text(value)
 
 
 router = APIRouter(prefix = '/v1')

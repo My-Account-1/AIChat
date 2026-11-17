@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
-from aichat.adapters.chat_completions import CompletionGateway, ModelFailure
+from aichat.adapters.chat_completions import CompletionGateway, ModelFailure, preparation_tools
 from aichat.config import ModelService, Settings
 from aichat.modules.schemas import NextAction, ReplyMessages, ReplyResult
 
@@ -106,20 +106,26 @@ class ReplyEngine:
                 },
             },
         ]
-        tools = list(local_tools)
-        if model.protocol == 'deepseek' and role['search_enabled']:
-            tools.append({'type': 'deepseek_web_search'})
-        if model.protocol == 'deepseek' and role['read_url_enabled']:
-            tools.append({'type': 'deepseek_read_url'})
+        tools = preparation_tools(
+            model = model,
+            local_tools = local_tools,
+            search = role['search_enabled'],
+            read_url = role['read_url_enabled'],
+        )
+        timezone = ZoneInfo(key = context['snapshot']['user']['timezone'])
+        now = datetime.now(tz = timezone).isoformat()
+        system = PREPARE_PROMPT + '\n' + character_context(context = context) + '\n当前时间：' + now
         if previous is None:
             messages = [
-                {
-                    'role': 'system',
-                    'content': PREPARE_PROMPT + '\n' + character_context(context = context),
-                },
+                {'role': 'system', 'content': system},
                 *history_messages(context = context),
-                {'role': 'user', 'content': '请准备本轮交流资料，按需核实。'},
             ]
+            # 原生网址工具从最后一条用户消息识别链接。
+            instruction = '\n请准备本轮交流资料，按需核实。'
+            if messages[-1]['role'] == 'user':
+                messages[-1]['content'] += instruction
+            else:
+                messages.append({'role': 'user', 'content': instruction})
         else:
             messages = [
                 *previous.messages,
@@ -156,11 +162,7 @@ class ReplyEngine:
                         'common_groups': [],
                     }
                 elif name == 'current_time':
-                    result = {
-                        'now': datetime.now(
-                            tz = ZoneInfo(key = context['snapshot']['user']['timezone'])
-                        ).isoformat()
-                    }
+                    result = {'now': datetime.now(tz = timezone).isoformat()}
                 else:
                     result = {'error': '未知工具'}
                 messages.append(

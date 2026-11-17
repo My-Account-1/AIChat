@@ -16,6 +16,26 @@ class ModelFailure(Exception):
     """模型请求或返回内容未能完成当前回合。"""
 
 
+def preparation_tools(
+    *,
+    model: ModelService,
+    local_tools: list[dict],
+    search: bool,
+    read_url: bool,
+) -> list[dict]:
+    """按供应商协议声明准备阶段可用的工具。"""
+    if model.protocol != 'deepseek':
+        return local_tools
+    native_tools = []
+    if search:
+        native_tools.append({'type': 'deepseek_web_search'})
+    if read_url:
+        native_tools.append({'type': 'deepseek_read_url'})
+    if native_tools:
+        return native_tools
+    return local_tools
+
+
 def estimate_cost(*, model: ModelService, usage: dict) -> Decimal:
     """使用计费次数，不把搜索结果块数当作搜索费用。"""
     cached = usage.get(
