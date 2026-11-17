@@ -9,7 +9,16 @@ from sqlalchemy.orm import Session
 
 from aichat.modules.accounts import AccountError
 from aichat.storage.database import Database
-from aichat.storage.memory import MessageMention, MessageReference
+from aichat.modules.chat.messages import (
+    Links,
+    message_payload,
+    message_payloads,
+    read_links,
+    save_links,
+)
+from aichat.modules.groups.relations import members, model_roster
+from aichat.modules.groups.routing import ensure_group_task
+from aichat.storage.groups import GroupRoom
 from aichat.modules.sync import emit
 from aichat.storage.tables import (
     Account,
@@ -25,22 +34,6 @@ ACTIVE = ('queued', 'preparing', 'replying', 'publishing')
 
 def now_text() -> str:
     return datetime.now(tz = timezone.utc).isoformat()
-
-
-def message_payload(message: Message) -> dict:
-    return {
-        name: getattr(message, name)
-        for name in (
-            'id',
-            'seq',
-            'conversation_id',
-            'sender_id',
-            'sender_kind',
-            'sender_name',
-            'text',
-            'created_at',
-        )
-    }
 
 
 def pending_messages(*, conversation_id: str):
@@ -71,7 +64,12 @@ class ChatStore:
 
     def _summary(self, *, session: Session, conversation: Conversation) -> dict:
         session.flush()
-        role = session.get(entity = Role, ident = conversation.role_id)
+        room = (
+            session.get(entity = GroupRoom, ident = conversation.id)
+            if conversation.role_id is None
+            else None
+        )
+        role = session.get(entity = Role, ident = conversation.role_id) if room is None else None
         last = session.scalar(
             statement = select(Message)
             .where(Message.conversation_id == conversation.id)
@@ -90,12 +88,13 @@ class ChatStore:
         return {
             'id': conversation.id,
             'role_id': conversation.role_id,
-            'state': role.state,
+            'state': room.state if room else role.state,
+            'type': 'group' if room else 'private',
             'read_seq': conversation.read_seq,
             'unread': unread,
             'last_text': last.text if last else '',
             'last_seq': last.seq if last else 0,
-            'last_at': last.created_at if last else role.added_at,
+            'last_at': last.created_at if last else room.created_at if room else role.added_at,
             'reply_error': conversation.reply_error,
         }
 
@@ -114,7 +113,7 @@ class ChatStore:
     def ensure_task(self, *, session: Session, conversation: Conversation) -> None:
         active = session.scalar(
             statement = select(ReplyTask.id).where(
-                ReplyTask.role_id == conversation.role_id, ReplyTask.status.in_(ACTIVE)
+                ReplyTask.conversation_id == conversation.id, ReplyTask.status.in_(ACTIVE)
             )
         )
         pending = session.scalar(
@@ -143,15 +142,25 @@ class ChatStore:
         else:
             session.execute(
                 statement = update(ReplyTask)
-                .where(ReplyTask.role_id == role.id, ReplyTask.status.in_(ACTIVE))
+                .where(
+                    ReplyTask.conversation_id == role.conversation_id, ReplyTask.status.in_(ACTIVE)
+                )
                 .values(status = 'paused')
             )
             session.execute(
                 statement = update(Appointment)
-                .where(Appointment.role_id == role.id, Appointment.status == 'scheduled')
+                .where(
+                    Appointment.conversation_id == role.conversation_id,
+                    Appointment.status == 'scheduled',
+                )
                 .values(status = 'cancelled')
             )
         self.emit_conversation(session = session, conversation_id = role.conversation_id)
+
+    def interaction_state(self, *, session: Session, conversation: Conversation) -> str:
+        if conversation.role_id is None:
+            return session.get(entity = GroupRoom, ident = conversation.id).state
+        return session.get(entity = Role, ident = conversation.role_id).state
 
     def send(
         self,
@@ -162,82 +171,69 @@ class ChatStore:
         text: str,
         mentioned_ids: frozenset[str] = frozenset(),
         reference_id: str | None = None,
+        nudge_target_id: str | None = None,
     ) -> dict:
-        """同一消息 ID 重试返回已发布事实，不再触发第二个输入。"""
+        """同一消息 ID 重试返回同一条正式记录。"""
+        links = Links(mentioned = mentioned_ids, reference = reference_id, nudge = nudge_target_id)
         with self.database.session(write = True) as session:
             conversation = self.conversation(
                 session = session, conversation_id = conversation_id, account_id = account_id
             )
+            state = self.interaction_state(session = session, conversation = conversation)
+            if state in ('revoked', 'dissolved'):
+                raise AccountError(message = '会话已关闭', status = 410)
             existing = session.scalar(statement = select(Message).where(Message.id == message_id))
             if existing is not None:
                 if (
                     existing.account_id != account_id
                     or existing.conversation_id != conversation_id
                     or existing.sender_kind != 'user'
-                    or existing.text != text
+                    or (existing.kind == 'text' and existing.text != text)
+                    or (existing.kind == 'nudge') != bool(nudge_target_id)
                 ):
                     raise AccountError(message = '消息重试内容不一致', status = 409)
-                original_mentions = set(
-                    session.scalars(
-                        statement = select(MessageMention.target_id).where(
-                            MessageMention.message_id == message_id
-                        )
-                    )
-                )
-                original_reference = session.scalar(
-                    statement = select(MessageReference.target_id).where(
-                        MessageReference.message_id == message_id
-                    )
-                )
-                if original_mentions != mentioned_ids or original_reference != reference_id:
+                recorded = read_links(session = session, rows = [existing])[existing.id]
+                if recorded != links:
                     raise AccountError(message = '消息重试关联不一致', status = 409)
-                return message_payload(existing)
-            if session.get(entity = Role, ident = conversation.role_id).state != 'active':
-                raise AccountError(message = '当前联系已停用', status = 409)
-            if mentioned_ids - {account_id, conversation.role_id}:
-                raise AccountError(message = '提及的身份不在此会话')
+                return message_payload(existing, links = links)
+            if state != 'active':
+                raise AccountError(message = '当前会话已停用', status = 409)
+
+            user = session.get(entity = Account, ident = account_id)
+            if conversation.role_id is None:
+                room = session.get(entity = GroupRoom, ident = conversation_id)
+                roster = model_roster(session = session, room = room, account_id = account_id)
+                names = {person['id']: person['name'] for person in roster}
+            else:
+                role = session.get(entity = Role, ident = conversation.role_id)
+                names = {account_id: user.nickname, role.id: role.config['nickname']}
+            if mentioned_ids - names.keys() or (nudge_target_id and nudge_target_id not in names):
+                raise AccountError(message = '目标身份不在此会话')
             if (
                 reference_id
                 and session.scalar(
                     statement = select(Message.id).where(
-                        Message.id == reference_id, Message.conversation_id == conversation_id
+                        Message.id == reference_id,
+                        Message.conversation_id == conversation_id,
                     )
                 )
                 is None
             ):
                 raise AccountError(message = '引用的消息不在此会话')
-            name = session.get(entity = Account, ident = account_id).nickname
             message = Message(
                 id = message_id,
                 account_id = account_id,
                 conversation_id = conversation_id,
                 sender_id = account_id,
                 sender_kind = 'user',
-                sender_name = name,
-                text = text,
+                sender_name = names[account_id],
+                kind = 'nudge' if nudge_target_id else 'text',
+                nudge_target_id = nudge_target_id,
+                text = f'拍了拍{names[nudge_target_id]}' if nudge_target_id else text,
                 created_at = now_text(),
                 received_at = time.time(),
             )
-            session.add(instance = message)
-            session.flush()
-            session.add_all(
-                instances = [
-                    MessageMention(message_id = message.id, target_id = target)
-                    for target in sorted(mentioned_ids)
-                ]
-            )
-            if reference_id:
-                session.add(
-                    instance = MessageReference(message_id = message.id, target_id = reference_id)
-                )
-            value = message_payload(message)
-            emit(
-                session = session,
-                account_id = account_id,
-                kind = 'message.upsert',
-                entity_id = message_id,
-                payload = value,
-            )
+            value = self.publish_message(session = session, message = message, links = links)
             session.execute(
                 statement = update(Appointment)
                 .where(
@@ -247,9 +243,26 @@ class ChatStore:
                 .values(status = 'cancelled')
             )
             conversation.reply_error = None
-            self.ensure_task(session = session, conversation = conversation)
+            if conversation.role_id is not None:
+                self.ensure_task(session = session, conversation = conversation)
             self.emit_conversation(session = session, conversation_id = conversation_id)
             return value
+
+    def publish_message(
+        self, *, session: Session, message: Message, links: Links = Links()
+    ) -> dict:
+        session.add(instance = message)
+        session.flush()
+        save_links(session = session, message_id = message.id, links = links)
+        value = message_payload(message, links = links)
+        emit(
+            session = session,
+            account_id = message.account_id,
+            kind = 'message.upsert',
+            entity_id = message.id,
+            payload = value,
+        )
+        return value
 
     def history(
         self, *, account_id: str, conversation_id: str, before: int | None = None, limit: int = 100
@@ -258,8 +271,11 @@ class ChatStore:
             conversation = self.conversation(
                 session = session, conversation_id = conversation_id, account_id = account_id
             )
-            if session.get(entity = Role, ident = conversation.role_id).state == 'revoked':
-                raise AccountError(message = '该账号已注销', status = 410)
+            if self.interaction_state(session = session, conversation = conversation) in (
+                'revoked',
+                'dissolved',
+            ):
+                raise AccountError(message = '会话已关闭', status = 410)
             rows = list(
                 session.scalars(
                     statement = select(Message)
@@ -271,7 +287,7 @@ class ChatStore:
                     .limit(limit)
                 )
             )
-            return [message_payload(row) for row in reversed(rows)]
+            return message_payloads(session = session, rows = list(reversed(rows)))
 
     def mark_read(self, *, account_id: str, conversation_id: str, seq: int) -> dict:
         with self.database.session(write = True) as session:
@@ -294,8 +310,14 @@ class ChatStore:
             conversation = self.conversation(
                 session = session, conversation_id = conversation_id, account_id = account_id
             )
-            if session.get(entity = Role, ident = conversation.role_id).state != 'active':
-                raise AccountError(message = '当前联系已停用', status = 409)
-            self.ensure_task(session = session, conversation = conversation)
+            if self.interaction_state(session = session, conversation = conversation) != 'active':
+                raise AccountError(message = '当前会话已停用', status = 409)
+            if conversation.role_id is None:
+                for member, _ in members(session = session, group_id = conversation_id):
+                    ensure_group_task(
+                        session = session, group_id = conversation_id, role_id = member.role_id
+                    )
+            else:
+                self.ensure_task(session = session, conversation = conversation)
             conversation.reply_error = None
             self.emit_conversation(session = session, conversation_id = conversation_id)

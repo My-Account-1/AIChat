@@ -1,0 +1,304 @@
+"""群成员关系、用户操作及身份投影。"""
+
+import time
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from sqlalchemy import func, select, update
+from sqlalchemy.orm import Session
+
+from aichat.config import Settings
+from aichat.modules.accounts import AccountError
+from aichat.modules.sync import emit
+from aichat.storage.groups import GroupBoundary, GroupInput, GroupMember, GroupName, GroupRoom
+from aichat.storage.tables import Account, Appointment, Conversation, Message, ReplyTask, Role
+
+if TYPE_CHECKING:
+    from aichat.modules.chat.conversations import ChatStore
+
+
+def last_sequence(*, session: Session, group_id: str) -> int:
+    return session.scalar(
+        statement = select(func.coalesce(func.max(Message.seq), 0)).where(
+            Message.conversation_id == group_id
+        )
+    )
+
+
+def members(
+    *, session: Session, group_id: str, active: bool = True
+) -> list[tuple[GroupMember, Role]]:
+    query = (
+        select(GroupMember, Role)
+        .join(Role, Role.id == GroupMember.role_id)
+        .where(GroupMember.group_id == group_id)
+        .order_by(GroupMember.joined_after, Role.id)
+    )
+    if active:
+        query = query.where(GroupMember.active.is_(True), Role.state != 'revoked')
+    return list(session.execute(statement = query).tuples())
+
+
+def shared_groups(*, session: Session, role_id: str) -> list[dict]:
+    rows = session.scalars(
+        statement = select(GroupRoom)
+        .join(GroupMember, GroupMember.group_id == GroupRoom.id)
+        .where(
+            GroupMember.role_id == role_id,
+            GroupMember.active.is_(True),
+            GroupRoom.state != 'dissolved',
+        )
+        .order_by(GroupRoom.created_at)
+    )
+    return [{'id': room.id, 'title': room.title, 'state': room.state} for room in rows]
+
+
+def model_roster(*, session: Session, room: GroupRoom, account_id: str) -> list[dict]:
+    """只提供群内名称和稳定身份供模型使用。"""
+    user = session.get(entity = Account, ident = account_id)
+    return [{'id': user.id, 'name': room.user_nickname or user.nickname, 'kind': 'user'}] + [
+        {
+            'id': role.id,
+            'name': member.nickname or role.config['nickname'],
+            'kind': 'role',
+        }
+        for member, role in members(session = session, group_id = room.id)
+    ]
+
+
+def group_payload(*, session: Session, room: GroupRoom) -> dict:
+    return {
+        'id': room.id,
+        'title': room.title,
+        'state': room.state,
+        'user_nickname': room.user_nickname,
+        'allow_autonomy': room.allow_autonomy,
+        'members': [
+            {'role_id': member.role_id, 'nickname': member.nickname, 'active': member.active}
+            for member, _ in members(session = session, group_id = room.id, active = False)
+        ],
+    }
+
+
+def emit_group(*, session: Session, room: GroupRoom, account_id: str) -> dict:
+    session.flush()
+    value = group_payload(session = session, room = room)
+    emit(
+        session = session,
+        account_id = account_id,
+        kind = 'group.upsert',
+        entity_id = room.id,
+        payload = value,
+    )
+    return value
+
+
+def pause_tasks(*, session: Session, group_id: str, role_id: str | None = None) -> None:
+    task = update(ReplyTask).where(
+        ReplyTask.conversation_id == group_id,
+        ReplyTask.status.in_(('queued', 'preparing', 'replying', 'publishing')),
+    )
+    appointment = update(Appointment).where(
+        Appointment.conversation_id == group_id, Appointment.status == 'scheduled'
+    )
+    if role_id:
+        task = task.where(ReplyTask.role_id == role_id)
+        appointment = appointment.where(Appointment.role_id == role_id)
+    session.execute(statement = task.values(status = 'paused'))
+    session.execute(statement = appointment.values(status = 'cancelled'))
+
+
+def enter(*, session: Session, room: GroupRoom, role_id: str, sequence: int) -> None:
+    member = session.get(entity = GroupMember, ident = (room.id, role_id))
+    if member is None:
+        session.add(instance = GroupMember(group_id = room.id, role_id = role_id, joined_after = sequence))
+    elif not member.active:
+        member.active = True
+        member.history_until = None
+        member.history_at = None
+        member.joined_after = sequence
+        member.silent_until = member.last_spoke = 0
+        member.waiting = False
+
+
+def leave(*, session: Session, member: GroupMember, sequence: int) -> None:
+    """离开与冻结在同一事务，重入仅开放历史，旧输入归属不复活。"""
+    member.active = False
+    member.history_until = sequence
+    member.history_at = datetime.now(tz = UTC).isoformat()
+    if sequence and session.get(entity = GroupBoundary, ident = (member.group_id, sequence)) is None:
+        session.add(instance = GroupBoundary(group_id = member.group_id, seq = sequence))
+        session.flush()
+    pause_tasks(session = session, group_id = member.group_id, role_id = member.role_id)
+    session.execute(
+        statement = update(GroupInput)
+        .where(
+            GroupInput.group_id == member.group_id,
+            GroupInput.role_id == member.role_id,
+            GroupInput.handled_by.is_(None),
+        )
+        .values(handled_by = 'closed')
+    )
+
+
+def remove_revoked(*, session: Session, role: Role) -> None:
+    for member in list(
+        session.scalars(
+            statement = select(GroupMember).where(
+                GroupMember.role_id == role.id, GroupMember.active.is_(True)
+            )
+        )
+    ):
+        room = session.get(entity = GroupRoom, ident = member.group_id)
+        leave(
+            session = session,
+            member = member,
+            sequence = last_sequence(session = session, group_id = room.id),
+        )
+        emit_group(session = session, room = room, account_id = role.account_id)
+
+
+class Groups:
+    """只有拥有会话的用户可以调整群资料与成员。"""
+
+    def __init__(self, *, chat: 'ChatStore', settings: Settings):
+        self.chat = chat
+        self.database = chat.database
+        self.settings = settings
+
+    def _room(self, *, session: Session, account_id: str, group_id: str) -> GroupRoom:
+        room = session.scalar(
+            statement = select(GroupRoom)
+            .join(Conversation, Conversation.id == GroupRoom.id)
+            .where(GroupRoom.id == group_id, Conversation.account_id == account_id)
+        )
+        if room is None or room.state == 'dissolved':
+            raise AccountError(message = '群聊不存在', status = 404)
+        return room
+
+    def _available(self, *, session: Session, account_id: str, role_ids: set[str]) -> None:
+        if len(role_ids) > self.settings.groups.max_members:
+            raise AccountError(message = '已达到群成员上限')
+        actual = set(
+            session.scalars(
+                statement = select(Role.id).where(
+                    Role.account_id == account_id, Role.id.in_(role_ids), Role.state != 'revoked'
+                )
+            )
+        )
+        if actual != role_ids:
+            raise AccountError(message = '部分角色不可加入此群')
+
+    def create(self, *, account_id: str, title: str, role_ids: set[str]) -> dict:
+        with self.database.session(write = True) as session:
+            self._available(session = session, account_id = account_id, role_ids = role_ids)
+            group_id = str(uuid4())
+            session.add(instance = Conversation(id = group_id, account_id = account_id))
+            session.flush()
+            room = GroupRoom(id = group_id, title = title, created_at = datetime.now(tz = UTC).isoformat())
+            session.add(instance = room)
+            session.flush()
+            for role_id in sorted(role_ids):
+                enter(session = session, room = room, role_id = role_id, sequence = 0)
+            value = emit_group(session = session, room = room, account_id = account_id)
+            self.chat.emit_conversation(session = session, conversation_id = group_id)
+            return value
+
+    def get(self, *, account_id: str, group_id: str) -> dict:
+        with self.database.session() as session:
+            return group_payload(
+                session = session,
+                room = self._room(session = session, account_id = account_id, group_id = group_id),
+            )
+
+    def update(
+        self,
+        *,
+        account_id: str,
+        group_id: str,
+        title: str | None,
+        user_nickname: str | None,
+        allow_autonomy: bool | None
+    ) -> dict:
+        with self.database.session(write = True) as session:
+            room = self._room(session = session, account_id = account_id, group_id = group_id)
+            if title is not None:
+                room.title = title
+            if user_nickname is not None and room.user_nickname != user_nickname:
+                room.user_nickname = user_nickname
+                self._name(
+                    session = session, group_id = group_id, person = account_id, name = user_nickname
+                )
+            if allow_autonomy is not None:
+                room.allow_autonomy = allow_autonomy
+            return emit_group(session = session, room = room, account_id = account_id)
+
+    def set_members(self, *, account_id: str, group_id: str, role_ids: set[str]) -> dict:
+        with self.database.session(write = True) as session:
+            room = self._room(session = session, account_id = account_id, group_id = group_id)
+            self._available(session = session, account_id = account_id, role_ids = role_ids)
+            sequence = last_sequence(session = session, group_id = group_id)
+            active = {
+                member.role_id: member for member, _ in members(session = session, group_id = group_id)
+            }
+            for role_id in active.keys() - role_ids:
+                leave(session = session, member = active[role_id], sequence = sequence)
+            for role_id in sorted(role_ids - active.keys()):
+                enter(session = session, room = room, role_id = role_id, sequence = sequence)
+            return emit_group(session = session, room = room, account_id = account_id)
+
+    def nickname(self, *, account_id: str, group_id: str, role_id: str, nickname: str) -> dict:
+        with self.database.session(write = True) as session:
+            room = self._room(session = session, account_id = account_id, group_id = group_id)
+            member = session.get(entity = GroupMember, ident = (group_id, role_id))
+            if member is None or not member.active:
+                raise AccountError(message = '该角色不在群中', status = 404)
+            if member.nickname != nickname:
+                member.nickname = nickname
+                self._name(session = session, group_id = group_id, person = role_id, name = nickname)
+            return emit_group(session = session, room = room, account_id = account_id)
+
+    def _name(self, *, session: Session, group_id: str, person: str, name: str) -> None:
+        if name:
+            session.add(
+                instance = GroupName(
+                    group_id = group_id,
+                    sender_id = person,
+                    name = name,
+                    recorded_at = datetime.now(tz = UTC).isoformat(),
+                    after_seq = last_sequence(session = session, group_id = group_id),
+                )
+            )
+
+    def confirmation(self, *, account_id: str, group_id: str) -> dict:
+        with self.database.session(write = True) as session:
+            room = self._room(session = session, account_id = account_id, group_id = group_id)
+            wait = self.settings.chat.revocation_wait_seconds
+            room.confirmation_id = str(uuid4())
+            room.confirmation_after = time.time() + wait
+            return {'confirmation_id': room.confirmation_id, 'wait_seconds': wait}
+
+    def state(
+        self, *, account_id: str, group_id: str, state: str, confirmation_id: str | None = None
+    ) -> dict:
+        with self.database.session(write = True) as session:
+            room = self._room(session = session, account_id = account_id, group_id = group_id)
+            if state == 'dissolved':
+                if confirmation_id != room.confirmation_id or time.time() < room.confirmation_after:
+                    raise AccountError(message = '请完成解散确认', status = 409)
+                sequence = last_sequence(session = session, group_id = group_id)
+                for member, _ in members(session = session, group_id = group_id):
+                    leave(session = session, member = member, sequence = sequence)
+                room.confirmation_id = room.confirmation_after = None
+            elif state == 'inactive':
+                pause_tasks(session = session, group_id = group_id)
+            room.state = state
+            if state == 'active':
+                from aichat.modules.groups.routing import ensure_group_task
+
+                for member, _ in members(session = session, group_id = group_id):
+                    ensure_group_task(session = session, group_id = group_id, role_id = member.role_id)
+            value = emit_group(session = session, room = room, account_id = account_id)
+            self.chat.emit_conversation(session = session, conversation_id = group_id)
+            return value

@@ -86,6 +86,17 @@ class ChatOptions(BaseModel):
     revocation_wait_seconds: float = Field(default = 3, ge = 0)
 
 
+class GroupOptions(BaseModel):
+    """用户参与的群聊合并窗口和候选规则。"""
+
+    quiet_seconds: float = Field(default = 2, ge = 0)
+    merge_max_seconds: float = Field(default = 6, ge = 0)
+    expected_extra: float = Field(default = 1, ge = 0)
+    silence_seconds: float = Field(default = 30, ge = 0)
+    participation_seconds: float = Field(default = 300, gt = 0)
+    max_members: int = Field(default = 30, ge = 1, le = 100)
+
+
 class SemanticSearch(BaseModel):
     """阿里模型服务的独立连接与向量空间。"""
 
@@ -124,6 +135,7 @@ class Settings(BaseModel):
     catalog: Catalog = Catalog()
     models: list[ModelService] = []
     chat: ChatOptions = ChatOptions()
+    groups: GroupOptions = GroupOptions()
     memory: MemoryOptions = MemoryOptions()
     env_file: Path | None = None
 

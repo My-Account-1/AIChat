@@ -16,11 +16,21 @@ def browse(
     account_id: CurrentAccount,
     service: ApiServices,
     before: Annotated[int | None, Query(ge = 1)] = None,
+    conversation_id: Annotated[str | None, Query(max_length = 64)] = None,
 ):
     return service.memory.page(
-        scope = MemoryScope(account_id = account_id, role_id = role_id),
+        scope = MemoryScope(account_id = account_id, role_id = role_id, conversation_id = conversation_id),
         request = SearchRequest(before = before, limit = 30),
     )
+
+
+@router.get('/sources')
+def sources(role_id: str, account_id: CurrentAccount, service: ApiServices):
+    return {
+        'sources': service.memory.sources(
+            scope = MemoryScope(account_id = account_id, role_id = role_id),
+        )
+    }
 
 
 @router.post('/search')
@@ -40,9 +50,10 @@ def nearby(
     service: ApiServices,
     before: Annotated[int, Query(ge = 0, le = 20)] = 5,
     after: Annotated[int, Query(ge = 0, le = 20)] = 5,
+    conversation_id: Annotated[str | None, Query(max_length = 64)] = None,
 ):
     return service.memory.expand(
-        scope = MemoryScope(account_id = account_id, role_id = role_id),
+        scope = MemoryScope(account_id = account_id, role_id = role_id, conversation_id = conversation_id),
         message_id = message_id,
         before = before,
         after = after,

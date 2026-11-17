@@ -2,8 +2,8 @@ env_file = '../.env'
 
 [server]
 host = '0.0.0.0'
-port = 18081
-data_dir = '../data'
+port = 18084
+data_dir = '../data/phase4'
 
 [chat]
 quiet_seconds = 1
@@ -19,6 +19,14 @@ bubble_jitter_seconds = 0.2
 bubble_min_seconds = 0.3
 bubble_max_seconds = 3.5
 revocation_wait_seconds = 3
+
+[groups]
+quiet_seconds = 2
+merge_max_seconds = 6
+expected_extra = 1
+silence_seconds = 30
+participation_seconds = 300
+max_members = 30
 
 [memory]
 context_budget = 1200

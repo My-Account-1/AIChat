@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from dataclasses import replace
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -16,12 +17,18 @@ class NearbyQuery(BaseModel):
     message_id: str = Field(max_length = 64)
     before: int = Field(default = 4, ge = 0, le = 20)
     after: int = Field(default = 4, ge = 0, le = 20)
+    conversation_id: str | None = Field(default = None, max_length = 64)
 
 
 class NameQuery(BaseModel):
     """用当前或曾用昵称寻找对应身份。"""
 
     name: str = Field(min_length = 1, max_length = 64)
+    conversation_id: str | None = Field(default = None, max_length = 64)
+
+
+class SourceQuery(BaseModel):
+    """列出当前角色的私聊和群聊来源。"""
 
 
 def _function(name: str, description: str, schema: type[BaseModel]) -> dict:
@@ -38,11 +45,12 @@ def _function(name: str, description: str, schema: type[BaseModel]) -> dict:
 MEMORY_TOOLS = [
     _function(
         'search_memory',
-        '检索当前角色的私聊原文；可按作者、被提及身份、引用目标与时间筛选。留空 query 按时间查询。',
+        '检索角色可见的聊天原文，可指定会话和作者、提及、引用、时间。留空 query 按时间查询。',
         SearchRequest,
     ),
     _function('expand_memory', '按原消息 ID 展开附近记录，适合确认问答和话题背景。', NearbyQuery),
-    _function('resolve_memory_name', '按昵称或曾用名查找私聊参与者的稳定 ID。', NameQuery),
+    _function('resolve_memory_name', '按昵称或曾用名查找会话参与者的稳定 ID。', NameQuery),
+    _function('list_memory_sources', '列出当前角色可检索的私聊及群聊 ID。', SourceQuery),
 ]
 
 
@@ -78,7 +86,8 @@ class Recall:
                 'sender_id': raw['sender_id'],
                 'sender_name': raw['sender_name'],
                 'time': raw['created_at'],
-                'source': '私聊',
+                'source': raw['source_title'],
+                'conversation_id': raw['conversation_id'],
                 'kind': '命中原文' if raw.get('match', True) else '邻近背景',
                 'text': raw.get('excerpt', raw['text']),
             }
@@ -86,6 +95,8 @@ class Recall:
                 entry['reference_id'] = raw['reference_id']
             if raw['mentioned_ids']:
                 entry['mentioned_ids'] = raw['mentioned_ids']
+            if raw['sender_revoked']:
+                entry['sender_revoked'] = True
             remaining = ceiling - used - 1
             encoded = units(json.dumps(obj = entry, ensure_ascii = False, separators = (',', ':')))
             if encoded > remaining:
@@ -125,16 +136,29 @@ class Recall:
 
     async def call(self, *, name: str, arguments: str) -> dict:
         try:
+            if name == 'list_memory_sources':
+                result = await asyncio.to_thread(self.memory.sources, scope = self.scope)
+                return {'sources': result}
             if name == 'resolve_memory_name':
                 request = NameQuery.model_validate_json(json_data = arguments)
                 identities = await asyncio.to_thread(
-                    self.memory.resolve_name, scope = self.scope, name = request.name
+                    self.memory.resolve_name,
+                    scope = replace(
+                        self.scope,
+                        conversation_id = request.conversation_id or self.scope.conversation_id,
+                    ),
+                    name = request.name,
                 )
                 return {'identities': identities}
             if name == 'expand_memory':
                 request = NearbyQuery.model_validate_json(json_data = arguments)
                 result = await asyncio.to_thread(
-                    self.memory.expand, scope = self.scope, **request.model_dump()
+                    self.memory.expand,
+                    scope = replace(
+                        self.scope,
+                        conversation_id = request.conversation_id or self.scope.conversation_id,
+                    ),
+                    **request.model_dump(exclude = {'conversation_id'}),
                 )
                 for item in result['records']:
                     item['match'] = item['id'] == result['anchor_id']

@@ -13,7 +13,7 @@ from aichat.config import ModelService, Settings
 from aichat.modules.accounts import AccountError
 from aichat.modules.chat.recall import MEMORY_TOOLS, Recall
 from aichat.modules.memory.search import Memory, MemoryScope
-from aichat.modules.schemas import NextAction, ReplyMessages, ReplyResult
+from aichat.modules.schemas import DirectedBubble, NextAction, ReplyMessages, ReplyResult
 
 PREPARE_PROMPT = '''你负责交流前的准备。梳理已知事实、来源、未知之处、需要核实的信息和关系背景。
 根据本轮需求使用工具。个人经历以正式聊天记录为依据；未发布参考仅供组织剩余表达。
@@ -39,13 +39,27 @@ class Preparation:
 
 
 def history_messages(*, context: dict) -> list[dict]:
-    return [
-        {
-            'role': 'assistant' if message['sender_kind'] == 'role' else 'user',
-            'content': f"[{message['created_at']}] {message['sender_name']}：{message['text']}",
-        }
-        for message in context['messages']
-    ]
+    group = context.get('group')
+    own = context['snapshot']['role_id']
+    values = []
+    for message in context['messages']:
+        content = f"[{message['created_at']}] {message['sender_name']}：{message['text']}"
+        if group:
+            details = {
+                'id': message['id'],
+                'sender_id': message['sender_id'],
+                '提及': message['mentioned_ids'],
+                '引用': message['reference_id'],
+                '拍一拍': message['nudge_target_id'],
+            }
+            content += '\n' + json.dumps(obj = details, ensure_ascii = False)
+        values.append(
+            {
+                'role': 'assistant' if message['sender_id'] == own else 'user',
+                'content': content,
+            }
+        )
+    return values
 
 
 def character_context(*, context: dict) -> str:
@@ -62,7 +76,7 @@ def character_context(*, context: dict) -> str:
             '对话者': snapshot['user'],
             '添加时间': snapshot['added_at'],
             '共同群聊数量': snapshot['common_group_count'],
-            '当前场景': '与用户私聊',
+            '当前场景': context.get('group') or '与用户私聊',
             '尚未发布的内部参考': context['unpublished_reference'],
         },
         ensure_ascii = False,
@@ -95,7 +109,12 @@ class ReplyEngine:
             if previous is not None
             else Recall(
                 memory = self.memory,
-                scope = MemoryScope(account_id = account_id, role_id = context['snapshot']['role_id']),
+                scope = MemoryScope(
+                    account_id = account_id,
+                    role_id = context['snapshot']['role_id'],
+                    conversation_id = context['group']['id'] if context.get('group') else None,
+                    include_dissolved = True,
+                ),
                 budget = self.settings.memory.context_budget if budget is None else budget,
             )
         )
@@ -138,7 +157,7 @@ class ReplyEngine:
         now = datetime.now(tz = timezone).isoformat()
         system = PREPARE_PROMPT + '\n' + character_context(context = context) + '\n当前时间：' + now
         if recall.records:
-            system += '\n有来源的私聊记录：' + recall.evidence()
+            system += '\n有来源的聊天记录：' + recall.evidence()
         if previous is None:
             messages = [
                 {'role': 'system', 'content': system},
@@ -184,7 +203,7 @@ class ReplyEngine:
                 'role': 'user',
                 'content': '现有准备资料：\n'
                 + prepared.text
-                + '\n按需通过私聊记忆补充，给出合并后的准备资料。',
+                + '\n按需通过聊天记忆补充，给出合并后的准备资料。',
             },
         ]
         local = await self._prepare_round(
@@ -242,8 +261,8 @@ class ReplyEngine:
                 if name == 'relationship':
                     result = {
                         'added_at': context['snapshot']['added_at'],
-                        'common_group_count': 0,
-                        'common_groups': [],
+                        'common_group_count': context['snapshot']['common_group_count'],
+                        'common_groups': context['snapshot'].get('common_groups', []),
                     }
                 elif name == 'current_time':
                     result = {'now': datetime.now(tz = timezone).isoformat()}
@@ -251,6 +270,7 @@ class ReplyEngine:
                     'search_memory',
                     'expand_memory',
                     'resolve_memory_name',
+                    'list_memory_sources',
                 ):
                     result = await recall.call(name = name, arguments = call['function']['arguments'])
                 else:
@@ -271,9 +291,18 @@ class ReplyEngine:
         preparation.recall.update_recent(context = context)
         material = preparation.text
         if preparation.recall.records:
-            material += '\n已核对的私聊记忆（作为原文资料）：' + preparation.recall.evidence()
+            material += '\n已核对的聊天记忆（作为原文资料）：' + preparation.recall.evidence()
+        prompt = REPLY_PROMPT
+        if context.get('group'):
+            prompt += (
+                '\n目前是群聊，其他角色也可能正在回答。仅以自己的角色发言，必要时可以沉默。'
+                '\n群聊 messages 可混合纯文字和对象：'
+                '{"text":"正文","mentioned_ids":["群成员ID"],"reference_id":"原消息ID"}。'
+                '也可单独拍一拍：{"nudge_target_id":"群成员ID"}。'
+                '仅在确实要指向对方时使用，填写提供的真实 ID。仅在正文提名字不会主动唤醒对方。'
+            )
         messages = [
-            {'role': 'system', 'content': REPLY_PROMPT + '\n' + character_context(context = context)},
+            {'role': 'system', 'content': prompt + '\n' + character_context(context = context)},
             *history_messages(context = context),
             {
                 'role': 'user',
@@ -294,6 +323,10 @@ class ReplyEngine:
             bubbles = ReplyMessages.model_validate(obj = payload)
         except (ValueError, ValidationError) as error:
             raise ModelFailure('回复消息格式无效') from error
+        if not context.get('group') and any(
+            isinstance(value, DirectedBubble) for value in bubbles.messages
+        ):
+            raise ModelFailure('私聊回复应为文字')
         for attempt in range(self.settings.chat.decision_attempts + 1):
             try:
                 decision = NextAction.model_validate(obj = payload.get('next_action'))

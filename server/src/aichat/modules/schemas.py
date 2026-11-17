@@ -55,21 +55,24 @@ class SendText(BaseModel):
     """客户端重试沿用同一消息 UUID。"""
 
     id: str = Field(min_length = 36, max_length = 36)
-    text: str = Field(min_length = 1, max_length = 8000)
-    mentioned_ids: set[UUID] = Field(default_factory = set, max_length = 2)
+    text: str = Field(default = '', max_length = 8000)
+    mentioned_ids: set[UUID] = Field(default_factory = set, max_length = 100)
     reference_id: UUID | None = None
+    nudge_target_id: UUID | None = None
 
     @field_validator('id')
     @classmethod
     def message_uuid(cls, value: str) -> str:
         return str(UUID(value))
 
-    @field_validator('text')
-    @classmethod
-    def nonblank(cls, value: str) -> str:
-        if not value.strip():
+    @model_validator(mode = 'after')
+    def content(self):
+        if self.nudge_target_id:
+            if self.text or self.mentioned_ids or self.reference_id:
+                raise ValueError('拍一拍作为单独消息发送')
+        elif not self.text.strip():
             raise ValueError('消息不能为空')
-        return value
+        return self
 
 
 class NextAction(BaseModel):
@@ -86,15 +89,35 @@ class NextAction(BaseModel):
         return self
 
 
+class DirectedBubble(BaseModel):
+    """群角色可以引用或提及，拍一拍独立于普通文字。"""
+
+    text: str = Field(default = '', max_length = 4000)
+    mentioned_ids: list[UUID] = Field(default_factory = list, max_length = 30)
+    reference_id: UUID | None = None
+    nudge_target_id: UUID | None = None
+
+    @model_validator(mode = 'after')
+    def content(self):
+        if self.nudge_target_id:
+            if self.text or self.mentioned_ids or self.reference_id:
+                raise ValueError('拍一拍作为独立气泡')
+        elif not self.text.strip():
+            raise ValueError('请提供消息正文')
+        return self
+
+
 class ReplyMessages(BaseModel):
     """消息可以为空以表达沉默，气泡按列表顺序发布。"""
 
-    messages: list[str] = Field(max_length = 8)
+    messages: list[str | DirectedBubble] = Field(max_length = 8)
 
     @field_validator('messages')
     @classmethod
-    def valid_bubbles(cls, values: list[str]) -> list[str]:
-        if any(not value.strip() or len(value) > 4000 for value in values):
+    def valid_bubbles(cls, values: list[str | DirectedBubble]) -> list[str | DirectedBubble]:
+        if any(
+            isinstance(value, str) and (not value.strip() or len(value) > 4000) for value in values
+        ):
             raise ValueError('每条消息需为有效短文本')
         return values
 

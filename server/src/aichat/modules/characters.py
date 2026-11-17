@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aichat.modules.accounts import AccountError
+from aichat.modules.groups.relations import remove_revoked, shared_groups
 from aichat.modules.schemas import RoleConfig, RoleWrite
 from aichat.modules.chat.conversations import ChatStore, now_text
 from aichat.config import Settings
@@ -34,7 +35,7 @@ def role_payload(*, session: Session, role: Role) -> dict:
         'state': role.state,
         'added_at': role.added_at,
         'revoked_at': role.revoked_at,
-        'common_group_count': 0,
+        'common_group_count': len(shared_groups(session = session, role_id = role.id)),
         'aliases': list(
             session.scalars(
                 statement = select(RoleName.name).where(RoleName.role_id == role.id).distinct()
@@ -182,6 +183,8 @@ class Characters:
             role.confirmation_id = None
             role.confirmation_after = None
             self.chat.relationship_changed(session = session, role = role)
+            if state == 'revoked':
+                remove_revoked(session = session, role = role)
             result = role_payload(session = session, role = role)
             emit(
                 session = session,

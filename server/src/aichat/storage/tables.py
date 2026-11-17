@@ -104,12 +104,12 @@ class RoleName(Base):
 
 
 class Conversation(Base):
-    """私聊会话与账号级已读位置。"""
+    """账号拥有的会话；群会话通过同 ID 的群资料描述。"""
 
     __tablename__ = 'conversations'
     id: Mapped[str] = mapped_column(primary_key = True)
     account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
-    role_id: Mapped[str] = mapped_column(ForeignKey('roles.id'), unique = True)
+    role_id: Mapped[str | None] = mapped_column(ForeignKey('roles.id'), unique = True)
     read_seq: Mapped[int] = mapped_column(default = 0)
     reply_error: Mapped[str | None]
 
@@ -130,6 +130,8 @@ class Message(Base):
     sender_id: Mapped[str]
     sender_kind: Mapped[str]
     sender_name: Mapped[str]
+    kind: Mapped[str] = mapped_column(default = 'text')
+    nudge_target_id: Mapped[str | None]
     text: Mapped[str]
     created_at: Mapped[str]
     received_at: Mapped[float]
@@ -140,7 +142,7 @@ class Message(Base):
 
 
 class ReplyTask(Base):
-    """同一角色只有一个活跃批次，配置在实际开始时取快照。"""
+    """同一角色可跨会话排队，配置在实际开始时取快照。"""
 
     __tablename__ = 'reply_tasks'
     id: Mapped[str] = mapped_column(primary_key = True)
@@ -158,10 +160,17 @@ class ReplyTask(Base):
 
 
 Index(
-    'one_active_role_task',
+    'one_active_role_conversation_task',
     ReplyTask.role_id,
+    ReplyTask.conversation_id,
     unique = True,
     sqlite_where = ReplyTask.status.in_(('queued', 'preparing', 'replying', 'publishing')),
+)
+Index(
+    'one_running_role_task',
+    ReplyTask.role_id,
+    unique = True,
+    sqlite_where = ReplyTask.status.in_(('preparing', 'replying', 'publishing')),
 )
 
 

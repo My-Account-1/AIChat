@@ -5,11 +5,11 @@ from pathlib import Path
 from uuid import uuid4
 
 import sqlite_vec
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.orm import Session
 
 from aichat.storage.tables import Base, ServerIdentity
-from aichat.storage import memory
+from aichat.storage import groups, memory
 
 
 class Database:
@@ -44,6 +44,16 @@ class Database:
                 else 'BEGIN'
             )
 
+        schema = inspect(self.engine)
+        if schema.has_table('conversations'):
+            role_column = next(
+                column
+                for column in schema.get_columns('conversations')
+                if column['name'] == 'role_id'
+            )
+            if not role_column['nullable']:
+                self.engine.dispose()
+                raise RuntimeError('当前数据库为私聊结构。请为群聊版本指定新的 data_dir。')
         Base.metadata.create_all(bind = self.engine)
         with self.engine.begin() as connection:
             connection.exec_driver_sql(

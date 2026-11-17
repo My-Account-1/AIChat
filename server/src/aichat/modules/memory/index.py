@@ -6,7 +6,7 @@ import logging
 import time
 from datetime import datetime
 
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, func, or_, select, text
 
 from aichat.adapters.dashscope import DashScope, RetrievalUnavailable
 from aichat.config import MemoryOptions
@@ -19,6 +19,7 @@ from aichat.modules.memory.text import (
     units,
 )
 from aichat.storage.database import Database
+from aichat.storage.groups import GroupBoundary
 from aichat.storage.memory import ChunkSource, IndexProgress, IndexVersion, MemoryText, SearchChunk
 from aichat.storage.tables import Conversation, Message, Role
 
@@ -38,7 +39,7 @@ class MemoryIndex:
         semantic = self.options.semantic
         signature = json.dumps(
             obj = [
-                'private-v1',
+                'conversation-v2',
                 self.options.chunk_tokens,
                 self.options.overlap_messages,
                 self.options.gap_seconds,
@@ -74,9 +75,9 @@ class MemoryIndex:
             )
             return session.execute(
                 statement = select(Conversation.id, last_seq)
-                .join(Role, Role.id == Conversation.role_id)
+                .outerjoin(Role, Role.id == Conversation.role_id)
                 .outerjoin(IndexProgress, IndexProgress.conversation_id == Conversation.id)
-                .where(Role.state != 'revoked', due)
+                .where(or_(Conversation.role_id.is_(None), Role.state != 'revoked'), due)
                 .order_by(last_seq, Conversation.id)
                 .limit(1)
             ).one_or_none()
@@ -88,6 +89,13 @@ class MemoryIndex:
             return False
         conversation_id, after = pending
         with self.database.session() as session:
+            boundaries = tuple(
+                session.scalars(
+                    statement = select(GroupBoundary.seq)
+                    .where(GroupBoundary.group_id == conversation_id)
+                    .order_by(GroupBoundary.seq)
+                )
+            )
             batch = list(
                 session.scalars(
                     statement = select(Message)
@@ -143,6 +151,7 @@ class MemoryIndex:
             budget = budget,
             overlap = self.options.overlap_messages,
             gap = self.options.gap_seconds,
+            boundaries = boundaries,
         )
         ordinal = last.ordinal if last is not None else 0
         replace_tail = last is not None and chunks[0] != previous
@@ -203,8 +212,11 @@ class MemoryIndex:
                 for row in session.scalars(
                     statement = select(SearchChunk)
                     .join(Conversation, Conversation.id == SearchChunk.conversation_id)
-                    .join(Role, Role.id == Conversation.role_id)
-                    .where(Role.state != 'revoked', SearchChunk.vector.is_(None))
+                    .outerjoin(Role, Role.id == Conversation.role_id)
+                    .where(
+                        or_(Conversation.role_id.is_(None), Role.state != 'revoked'),
+                        SearchChunk.vector.is_(None),
+                    )
                     .order_by(SearchChunk.id)
                     .limit(limit)
                 )

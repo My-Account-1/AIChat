@@ -1,7 +1,7 @@
 """共享私聊检索、身份过滤和原始记录展开。"""
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
@@ -11,6 +11,10 @@ from sqlalchemy.orm import Session
 from aichat.adapters.dashscope import DashScope, RetrievalUnavailable
 from aichat.config import MemoryOptions
 from aichat.modules.accounts import AccountError
+from aichat.modules.chat.messages import message_payloads
+from aichat.modules.groups.relations import model_roster
+from aichat.modules.memory.scope import Access, MemoryScope, access, sources
+from aichat.storage.groups import GroupName
 from aichat.modules.memory.text import normalize, terms
 from aichat.storage.database import Database
 from aichat.storage.memory import (
@@ -75,16 +79,9 @@ class SearchRequest(SearchFilters):
     """有查询时按相关性返回，无查询时按时间翻页。"""
 
     query: str = Field(default = '', max_length = 1500)
+    conversation_id: str | None = Field(default = None, max_length = 64)
     before: int | None = Field(default = None, ge = 1)
     limit: int = Field(default = 8, ge = 1, le = 50)
-
-
-@dataclass(frozen = True)
-class MemoryScope:
-    """只由认证会话或正在执行的回复任务提供。"""
-
-    account_id: str
-    role_id: str
 
 
 @dataclass(frozen = True)
@@ -105,58 +102,38 @@ class Memory:
         self.options = options
         self.semantic = semantic
 
-    def _role(self, *, session: Session, scope: MemoryScope) -> Role:
-        role = session.scalar(
-            statement = select(Role).where(
-                Role.id == scope.role_id, Role.account_id == scope.account_id
-            )
-        )
-        if role is None or role.state == 'revoked':
-            raise AccountError(message = '找不到该角色的记忆', status = 404)
-        return role
+    def sources(self, *, scope: MemoryScope) -> list[dict]:
+        with self.database.session() as session:
+            return sources(session = session, scope = scope)
 
-    def _records(self, *, session: Session, rows: list[Message]) -> list[dict]:
-        ids = [row.id for row in rows]
-        references = dict(
-            session.execute(
-                statement = select(MessageReference.message_id, MessageReference.target_id).where(
-                    MessageReference.message_id.in_(ids)
+    def _records(self, *, session: Session, rows: list[Message], allowed: Access) -> list[dict]:
+        values = message_payloads(session = session, rows = rows)
+        role_ids = {row.sender_id for row in rows if row.sender_kind == 'role'}
+        revoked = (
+            set(
+                session.scalars(
+                    statement = select(Role.id).where(
+                        Role.id.in_(role_ids),
+                        Role.state == 'revoked',
+                    )
                 )
-            ).all()
-        )
-        mentions = {}
-        for source, target in session.execute(
-            statement = select(MessageMention.message_id, MessageMention.target_id).where(
-                MessageMention.message_id.in_(ids)
             )
-        ):
-            mentions.setdefault(source, []).append(target)
-        return [
-            {
-                'id': row.id,
-                'seq': row.seq,
-                'conversation_id': row.conversation_id,
-                'sender_id': row.sender_id,
-                'sender_kind': row.sender_kind,
-                'sender_name': row.sender_name,
-                'created_at': row.created_at,
-                'text': row.text,
-                'source': 'private_chat',
-                'reference_id': references.get(row.id),
-                'mentioned_ids': mentions.get(row.id, []),
-            }
-            for row in rows
-        ]
+            if role_ids
+            else set()
+        )
+        for value in values:
+            value['source'] = 'group_chat' if allowed.room else 'private_chat'
+            value['source_title'] = allowed.room.title if allowed.room else '私聊'
+            value['sender_revoked'] = value['sender_id'] in revoked
+        return values
 
     def page(
         self, *, scope: MemoryScope, request: SearchRequest, excluded: set[str] | None = None
     ) -> dict:
         """浏览本角色正式记录，索引进度独立返回。"""
         with self.database.session() as session:
-            role = self._role(session = session, scope = scope)
-            statement = select(Message).where(
-                Message.conversation_id == role.conversation_id, *request.predicates()
-            )
+            allowed = access(session = session, scope = scope)
+            statement = allowed.messages().where(*request.predicates())
             if request.before is not None:
                 statement = statement.where(Message.seq < request.before)
             if excluded:
@@ -166,12 +143,16 @@ class Memory:
                     statement = statement.order_by(Message.seq.desc()).limit(request.limit + 1)
                 )
             )
-            progress = session.get(entity = IndexProgress, ident = role.conversation_id)
+            progress = session.get(entity = IndexProgress, ident = allowed.conversation_id)
             records = rows[: request.limit]
             return {
-                'records': self._records(session = session, rows = records),
+                'records': self._records(session = session, rows = records, allowed = allowed),
                 'next_before': records[-1].seq if len(rows) > request.limit else None,
-                'indexed_through': progress.last_seq if progress else 0,
+                'indexed_through': (
+                    min(progress.last_seq, allowed.cutoff)
+                    if progress and allowed.cutoff is not None
+                    else progress.last_seq if progress else 0
+                ),
             }
 
     def expand(
@@ -179,11 +160,11 @@ class Memory:
     ) -> dict:
         """以原消息 ID 定位同会话邻近记录。"""
         with self.database.session() as session:
-            role = self._role(session = session, scope = scope)
-            query = select(Message).where(Message.conversation_id == role.conversation_id)
+            allowed = access(session = session, scope = scope)
+            query = allowed.messages()
             anchor = session.scalar(statement = query.where(Message.id == message_id))
             if anchor is None:
-                raise AccountError(message = '找不到这条私聊记录', status = 404)
+                raise AccountError(message = '找不到这条交流记录', status = 404)
             earlier = list(
                 session.scalars(
                     statement = query.where(Message.seq < anchor.seq)
@@ -198,43 +179,59 @@ class Memory:
                     .limit(after)
                 )
             )
-            records = self._records(session = session, rows = [*reversed(earlier), anchor, *later])
+            records = self._records(
+                session = session, rows = [*reversed(earlier), anchor, *later], allowed = allowed
+            )
             return {'anchor_id': anchor.id, 'records': records}
 
     def resolve_name(self, *, scope: MemoryScope, name: str) -> list[dict]:
-        """在此私聊的当前名、曾用名与发送快照中解析身份。"""
+        """在同一范围内读取名称快照与群昵称历史。"""
         with self.database.session() as session:
-            role = self._role(session = session, scope = scope)
-            user = session.get(entity = Account, ident = scope.account_id)
-            role_names = list(
-                session.scalars(statement = select(RoleName.name).where(RoleName.role_id == role.id))
-            )
-            snapshots = session.execute(
-                statement = select(Message.sender_id, Message.sender_name)
-                .where(Message.conversation_id == role.conversation_id)
+            allowed = access(session = session, scope = scope)
+            names: dict[str, list[str]] = {}
+            kinds: dict[str, str] = {}
+            for sender, kind, snapshot in session.execute(
+                statement = allowed.messages()
+                .with_only_columns(Message.sender_id, Message.sender_kind, Message.sender_name)
                 .distinct()
-            ).all()
-            lookup = normalize(name).casefold()
-            result = []
-            for sender, kind, current, aliases in (
-                (role.id, 'role', role.config['nickname'], role_names),
-                (user.id, 'user', user.nickname, []),
             ):
-                names = list(
-                    dict.fromkeys(
-                        [current, *aliases, *(s for key, s in snapshots if key == sender)]
-                    )
+                kinds[sender] = kind
+                names.setdefault(sender, []).append(snapshot)
+
+            if allowed.room:
+                group_names = select(GroupName).where(GroupName.group_id == allowed.conversation_id)
+                if allowed.cutoff_time:
+                    group_names = group_names.where(GroupName.recorded_at <= allowed.cutoff_time)
+                for item in session.scalars(statement = group_names.order_by(GroupName.id)):
+                    kinds[item.sender_id] = 'user' if item.sender_id == scope.account_id else 'role'
+                    names.setdefault(item.sender_id, []).append(item.name)
+                if allowed.cutoff is None:
+                    for entry in model_roster(
+                        session = session, room = allowed.room, account_id = scope.account_id
+                    ):
+                        kinds[entry['id']] = entry['kind']
+                        names.setdefault(entry['id'], []).append(entry['name'])
+            else:
+                user = session.get(entity = Account, ident = scope.account_id)
+                role = allowed.role
+                kinds.update({user.id: 'user', role.id: 'role'})
+                history = session.scalars(
+                    statement = select(RoleName.name).where(RoleName.role_id == role.id)
                 )
-                if any(normalize(item).casefold() == lookup for item in names):
-                    result.append(
-                        {
-                            'sender_id': sender,
-                            'sender_kind': kind,
-                            'name': current,
-                            'aliases': names,
-                        }
-                    )
-            return result
+                names.setdefault(user.id, []).append(user.nickname)
+                names.setdefault(role.id, []).extend([*history, role.config['nickname']])
+
+            lookup = normalize(name).casefold()
+            return [
+                {
+                    'sender_id': sender,
+                    'sender_kind': kinds[sender],
+                    'name': aliases[-1],
+                    'aliases': list(dict.fromkeys(aliases)),
+                }
+                for sender, aliases in names.items()
+                if any(normalize(alias).casefold() == lookup for alias in aliases)
+            ]
 
     def _candidates(
         self,
@@ -246,8 +243,10 @@ class Memory:
         excluded: set[str],
     ) -> tuple[list[list[Match]], set[int]]:
         with self.database.session() as session:
-            role = self._role(session = session, scope = scope)
+            allowed = access(session = session, scope = scope)
             conditions = request.predicates()
+            if allowed.cutoff is not None:
+                conditions.append(Message.seq <= allowed.cutoff)
             if excluded:
                 conditions.append(Message.id.not_in(excluded))
             if request.before is not None:
@@ -260,9 +259,11 @@ class Memory:
                 .exists()
             )
             base = select(SearchChunk.id).where(
-                SearchChunk.conversation_id == role.conversation_id,
+                SearchChunk.conversation_id == allowed.conversation_id,
                 valid_source,
             )
+            if allowed.cutoff is not None:
+                base = base.where(SearchChunk.last_seq <= allowed.cutoff)
             n = self.options.candidates
             lexical = []
             if query_terms:
@@ -336,7 +337,7 @@ class Memory:
         limit: int,
     ) -> list[dict]:
         with self.database.session() as session:
-            role = self._role(session = session, scope = scope)
+            allowed = access(session = session, scope = scope)
             seen = set(excluded)
             result = []
             for parts in ranked:
@@ -344,12 +345,14 @@ class Memory:
                 for item in sorted(
                     parts, key = lambda item: -len(query_terms & set(terms(item.excerpt)))
                 ):
-                    if item.row.id not in seen:
+                    if item.row.id not in seen and (
+                        allowed.cutoff is None or item.row.seq <= allowed.cutoff
+                    ):
                         matches.setdefault(item.row.id, item)
                 if not matches:
                     continue
                 anchor = next(iter(matches.values())).row
-                query = select(Message).where(Message.conversation_id == role.conversation_id)
+                query = allowed.messages()
                 n = self.options.neighbors
                 earlier = list(
                     session.scalars(
@@ -373,7 +376,7 @@ class Memory:
                     }.values(),
                     key = lambda row: row.seq,
                 )
-                records = self._records(session = session, rows = rows)
+                records = self._records(session = session, rows = rows, allowed = allowed)
                 for record in records:
                     item = matches.get(record['id'])
                     record['match'] = item is not None
@@ -399,6 +402,8 @@ class Memory:
         self, *, scope: MemoryScope, request: SearchRequest, excluded: set[str] | None = None
     ) -> dict:
         """融合词项、向量和重排，以原消息 ID 还原和去重。"""
+        if request.conversation_id is not None:
+            scope = replace(scope, conversation_id = request.conversation_id)
         query = normalize(request.query)
         if not query:
             return await asyncio.to_thread(
@@ -453,12 +458,14 @@ class Memory:
     def available(self, *, scope: MemoryScope, excluded: set[str] | None = None) -> bool:
         """只有可检索的片段才需要发起外部查询。"""
         with self.database.session() as session:
-            role = self._role(session = session, scope = scope)
+            allowed = access(session = session, scope = scope)
             query = (
                 select(ChunkSource.message_id)
                 .join(SearchChunk, SearchChunk.id == ChunkSource.chunk_id)
-                .where(SearchChunk.conversation_id == role.conversation_id)
+                .where(SearchChunk.conversation_id == allowed.conversation_id)
             )
+            if allowed.cutoff is not None:
+                query = query.where(SearchChunk.last_seq <= allowed.cutoff)
             if excluded:
                 query = query.where(ChunkSource.message_id.not_in(excluded))
             return session.scalar(statement = query.limit(1)) is not None

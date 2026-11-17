@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 
 from aichat.adapters.chat_completions import CompletionGateway
 from aichat.adapters.dashscope import DashScope
-from aichat.api import accounts, characters, chats, memory, realtime
+from aichat.api import accounts, characters, chats, groups, memory, realtime
 from aichat.api.dependencies import Services
 from aichat.config import Settings
 from aichat.modules.accounts import AccountError, Accounts
@@ -18,6 +18,8 @@ from aichat.modules.chat.conversations import ChatStore
 from aichat.modules.chat.execution import ReplyWorker
 from aichat.modules.chat.replies import ReplyEngine
 from aichat.modules.chat.tasks import ReplyStore
+from aichat.modules.groups.relations import Groups
+from aichat.modules.groups.routing import GroupRouter
 from aichat.modules.memory.index import MemoryIndex
 from aichat.modules.memory.search import Memory
 from aichat.modules.sync import LiveSignals, SyncLog
@@ -35,7 +37,11 @@ def create_app(
     database = Database(directory = actual.server.data_dir)
     account_module = Accounts(database = database, options = actual.server)
     chat = ChatStore(database = database)
-    store = ReplyStore(chat = chat, options = actual.chat)
+    store = ReplyStore(
+        chat = chat,
+        options = actual.chat,
+        groups = GroupRouter(database = database, options = actual.groups),
+    )
     signals = LiveSignals()
     client = completion_client or httpx.AsyncClient(timeout = actual.chat.request_timeout_seconds)
     retrieval_http = retrieval_client or httpx.AsyncClient()
@@ -73,6 +79,7 @@ def create_app(
         accounts = account_module,
         characters = Characters(database = database, settings = actual, chat = chat),
         chat = chat,
+        groups = Groups(chat = chat, settings = actual),
         memory = memories,
         sync = SyncLog(database = database, page_size = actual.server.sync_page_size),
         signals = signals,
@@ -87,6 +94,7 @@ def create_app(
         accounts.router,
         characters.router,
         chats.router,
+        groups.router,
         memory.router,
         realtime.router,
     ):

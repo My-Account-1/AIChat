@@ -3,6 +3,7 @@
 import logging
 import re
 import unicodedata
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
@@ -114,7 +115,7 @@ def split_message(
 
 
 def group_segments(
-    *, parts: list[Segment], budget: int, overlap: int, gap: int
+    *, parts: list[Segment], budget: int, overlap: int, gap: int, boundaries: tuple[int, ...] = ()
 ) -> list[list[Segment]]:
     """切分按时间和长度推进，重叠只带完整消息。"""
     chunks = []
@@ -122,7 +123,10 @@ def group_segments(
     size = 0
     for part in parts:
         part_size = units(part.text) + 1
-        separated = current and (part.time - current[-1].time).total_seconds() >= gap
+        separated = current and (
+            (part.time - current[-1].time).total_seconds() >= gap
+            or bisect_left(boundaries, part.seq) != bisect_left(boundaries, current[-1].seq)
+        )
         if current and (separated or not part.whole or size + part_size > budget):
             chunks.append(current)
             current = current[-overlap:] if overlap and not separated and part.whole else []

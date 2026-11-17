@@ -9,6 +9,7 @@ from aichat.adapters.chat_completions import ModelFailure
 from aichat.config import Settings
 from aichat.modules.chat.tasks import ReplyStore
 from aichat.modules.chat.replies import ReplyEngine
+from aichat.modules.schemas import DirectedBubble
 from aichat.modules.sync import LiveSignals
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,7 @@ class ReplyWorker:
         self.store.recover()
         try:
             while True:
+                self.store.groups.route_due()
                 for task_id, (_, task) in list(self.running.items()):
                     if task.done():
                         self.running.pop(task_id)
@@ -42,7 +44,9 @@ class ReplyWorker:
                         break
                     if task.role_id in busy_roles:
                         continue
-                    if self.store.ready_at(conversation_id = task.conversation_id) > time.time():
+                    if not self.store.is_group(conversation_id = task.conversation_id) and (
+                        self.store.ready_at(conversation_id = task.conversation_id) > time.time()
+                    ):
                         continue
                     self.running[task.id] = (
                         task.role_id,
@@ -58,9 +62,17 @@ class ReplyWorker:
 
     async def merge(self, *, task_id: str, after: int) -> None:
         conversation_id = self.store.task(task_id = task_id).conversation_id
+        group = self.store.is_group(conversation_id = conversation_id)
         while self.store.permitted(task_id = task_id):
-            delay = self.store.ready_at(conversation_id = conversation_id, after = after) - time.time()
+            deadline = (
+                self.store.groups.deadline(group_id = conversation_id)
+                if group
+                else (self.store.ready_at(conversation_id = conversation_id, after = after))
+            )
+            delay = deadline - time.time()
             if delay <= 0:
+                if group:
+                    self.store.groups.route(group_id = conversation_id)
                 return
             await asyncio.sleep(delay = min(delay, self.settings.chat.poll_seconds))
 
@@ -69,6 +81,7 @@ class ReplyWorker:
         if not self.store.claim(task_id = task_id, models = models):
             return
         task = self.store.task(task_id = task_id)
+        group = self.store.is_group(conversation_id = task.conversation_id)
         try:
             while self.store.permitted(task_id = task_id):
                 context = self.store.context(task_id = task_id)
@@ -97,9 +110,12 @@ class ReplyWorker:
                     task_id = task_id, generation = generation, preparation = preparation.text
                 )
                 self.store.freeze_reply(task_id = task_id, generation = generation, context = context)
-                self.signals.set_typing(
-                    account_id = task.account_id, conversation_id = task.conversation_id, active = True
-                )
+                if not group:
+                    self.signals.set_typing(
+                        account_id = task.account_id,
+                        conversation_id = task.conversation_id,
+                        active = True,
+                    )
                 reply = await self.engine.reply(
                     task_id = task_id,
                     account_id = task.account_id,
@@ -107,7 +123,7 @@ class ReplyWorker:
                     preparation = preparation,
                 )
                 self.store.save_reply(
-                    task_id = task_id, generation = generation, reply = reply.model_dump()
+                    task_id = task_id, generation = generation, reply = reply.model_dump(mode = 'json')
                 )
                 reorganize = False
                 for index, text in enumerate(reply.messages):
@@ -118,7 +134,8 @@ class ReplyWorker:
                             min(
                                 options.bubble_max_seconds,
                                 options.bubble_base_seconds
-                                + len(text) * options.bubble_per_character
+                                + len(text.text if isinstance(text, DirectedBubble) else text)
+                                * options.bubble_per_character
                                 + random.gauss(mu = 0, sigma = options.bubble_jitter_seconds),
                             ),
                         )

@@ -6,15 +6,18 @@ from uuid import UUID, uuid4, uuid5
 
 from sqlalchemy import func, select, update
 
-from aichat.config import ChatOptions
+from aichat.config import ChatOptions, GroupOptions
 from aichat.modules.chat.conversations import (
     ACTIVE,
     ChatStore,
-    message_payload,
     now_text,
     pending_messages,
 )
-from aichat.modules.sync import emit
+from aichat.modules.chat.messages import Links, message_payloads
+from aichat.modules.groups.relations import model_roster, shared_groups
+from aichat.modules.groups.routing import GroupRouter, ensure_group_task, inbox
+from aichat.modules.schemas import DirectedBubble
+from aichat.storage.groups import GroupInput, GroupMember, GroupRoom
 from aichat.storage.tables import (
     Account,
     Appointment,
@@ -37,10 +40,13 @@ def estimate_tokens(*, text: str) -> int:
 class ReplyStore:
     """管理已入队任务与实际发布，复用会话投影与输入规则。"""
 
-    def __init__(self, *, chat: ChatStore, options: ChatOptions) -> None:
+    def __init__(
+        self, *, chat: ChatStore, options: ChatOptions, groups: GroupRouter | None = None
+    ) -> None:
         self.chat = chat
         self.database = chat.database
         self.options = options
+        self.groups = groups or GroupRouter(database = self.database, options = GroupOptions())
 
     def recover(self) -> None:
         """保留已发布事实，对未完成回合重新组织；在途调用标记结果不确定。"""
@@ -57,12 +63,22 @@ class ReplyStore:
             )
 
     def ready(self) -> list[ReplyTask]:
+        priority = (
+            select(func.min(GroupInput.priority))
+            .where(
+                GroupInput.group_id == ReplyTask.conversation_id,
+                GroupInput.role_id == ReplyTask.role_id,
+                GroupInput.handled_by.is_(None),
+            )
+            .correlate(ReplyTask)
+            .scalar_subquery()
+        )
         with self.database.session() as session:
             return list(
                 session.scalars(
                     statement = select(ReplyTask)
                     .where(ReplyTask.status == 'queued')
-                    .order_by(ReplyTask.created_at)
+                    .order_by(func.coalesce(priority, 0), ReplyTask.created_at)
                 )
             )
 
@@ -70,13 +86,22 @@ class ReplyStore:
         with self.database.session() as session:
             return session.get(entity = ReplyTask, ident = task_id)
 
+    def _eligible(self, *, session, task: ReplyTask) -> bool:
+        room = session.get(entity = GroupRoom, ident = task.conversation_id)
+        role = session.get(entity = Role, ident = task.role_id)
+        if room is None:
+            return role.state == 'active'
+        member = session.get(entity = GroupMember, ident = (room.id, role.id))
+        return room.state == 'active' and member.active and role.state != 'revoked'
+
     def permitted(self, *, task_id: str) -> bool:
         with self.database.session() as session:
             task = session.get(entity = ReplyTask, ident = task_id)
-            return (
-                task.status in ACTIVE
-                and session.get(entity = Role, ident = task.role_id).state == 'active'
-            )
+            return task.status in ACTIVE and self._eligible(session = session, task = task)
+
+    def is_group(self, *, conversation_id: str) -> bool:
+        with self.database.session() as session:
+            return session.get(entity = GroupRoom, ident = conversation_id) is not None
 
     def ready_at(self, *, conversation_id: str, after: int = 0) -> float:
         with self.database.session() as session:
@@ -100,16 +125,31 @@ class ReplyStore:
         with self.database.session(write = True) as session:
             task = session.get(entity = ReplyTask, ident = task_id)
             role = session.get(entity = Role, ident = task.role_id)
-            if task.status != 'queued' or role.state != 'active':
+            if task.status != 'queued' or not self._eligible(session = session, task = task):
+                return False
+            running = session.scalar(
+                statement = select(ReplyTask.id)
+                .where(
+                    ReplyTask.role_id == task.role_id,
+                    ReplyTask.status.in_(('preparing', 'replying', 'publishing')),
+                )
+                .limit(1)
+            )
+            if running is not None:
+                return False
+            room = session.get(entity = GroupRoom, ident = task.conversation_id)
+            if room and self.groups.discard_expired(session = session, task = task):
                 return False
             if task.config_snapshot is None:
                 user = session.get(entity = Account, ident = task.account_id)
+                common = shared_groups(session = session, role_id = role.id)
                 task.config_snapshot = {
                     'role': role.config,
                     'role_id': role.id,
                     'user': {key: getattr(user, key) for key in ('id', 'nickname', 'timezone')},
                     'added_at': role.added_at,
-                    'common_group_count': 0,
+                    'common_group_count': len(common),
+                    'common_groups': common,
                     'aliases': list(
                         session.scalars(
                             statement = select(RoleName.name)
@@ -126,11 +166,15 @@ class ReplyStore:
         """完整输入优先占窗口，超出单轮的消息保留到下一任务。"""
         with self.database.session() as session:
             task = session.get(entity = ReplyTask, ident = task_id)
+            room = session.get(entity = GroupRoom, ident = task.conversation_id)
+            incoming = (
+                inbox(group_id = room.id, role_id = task.role_id)
+                if room
+                else pending_messages(conversation_id = task.conversation_id)
+            )
             pending = list(
                 session.scalars(
-                    statement = pending_messages(conversation_id = task.conversation_id)
-                    .order_by(Message.seq)
-                    .limit(self.options.recent_token_budget)
+                    statement = incoming.order_by(Message.seq).limit(self.options.recent_token_budget)
                 )
             )
             selected = []
@@ -161,7 +205,9 @@ class ReplyStore:
                 .limit(self.options.recent_token_budget)
             )
             for row in recent:
-                if row.id in selected_ids or (row.sender_kind == 'user' and row.seq > cutoff):
+                if row.id in selected_ids or (
+                    not room and row.sender_kind == 'user' and row.seq > cutoff
+                ):
                     continue
                 size = estimate_tokens(text = row.text)
                 if used + size > self.options.recent_token_budget:
@@ -175,14 +221,23 @@ class ReplyStore:
                 .order_by(ReplyRound.generation.desc())
                 .limit(1)
             )
-            observed = session.scalar(
-                statement = select(func.coalesce(func.max(Message.seq), 0)).where(
-                    Message.conversation_id == task.conversation_id, Message.sender_kind == 'user'
-                )
+            observation = select(func.coalesce(func.max(Message.seq), 0)).where(
+                Message.conversation_id == task.conversation_id
             )
+            if not room:
+                observation = observation.where(Message.sender_kind == 'user')
+            observed = session.scalar(statement = observation)
+            group = None
+            if room:
+                group = {
+                    'id': room.id,
+                    'title': room.title,
+                    'members': model_roster(session = session, room = room, account_id = task.account_id),
+                }
             return {
                 'snapshot': task.config_snapshot,
-                'messages': [message_payload(row) for row in selected],
+                'messages': message_payloads(session = session, rows = selected),
+                'group': group,
                 'input_ids': [row.id for row in pending if row.seq <= cutoff],
                 'input_until': cutoff,
                 'observed_until': observed,
@@ -238,35 +293,84 @@ class ReplyStore:
             if task.status == 'replying':
                 task.status = 'publishing'
 
-    def publish(self, *, task_id: str, generation: int, index: int, text: str) -> str:
+    def publish(
+        self, *, task_id: str, generation: int, index: int, text: str | DirectedBubble
+    ) -> str:
         """检查打断、保存气泡和同步事件在同一认领事务完成。"""
         with self.database.session(write = True) as session:
             task = session.get(entity = ReplyTask, ident = task_id)
             role = session.get(entity = Role, ident = task.role_id)
-            if task.status != 'publishing' or role.state != 'active':
+            if task.status != 'publishing' or not self._eligible(session = session, task = task):
                 return 'paused'
             message_id = str(uuid5(namespace = UUID(task_id), name = f'{generation}:{index}'))
             if session.scalar(statement = select(Message.id).where(Message.id == message_id)):
                 return 'published'
-            new_input = session.scalar(
-                statement = select(Message.id)
-                .where(
-                    Message.conversation_id == task.conversation_id,
-                    Message.sender_kind == 'user',
-                    Message.seq > task.observed_until,
+            room = session.get(entity = GroupRoom, ident = task.conversation_id)
+            if room:
+                interrupted = self.groups.interrupted(
+                    session = session,
+                    group_id = room.id,
+                    role_id = role.id,
+                    after = task.observed_until,
                 )
-                .limit(1)
-            )
-            if new_input is not None and not (index == 0 and task.protect_first):
+            else:
+                interrupted = (
+                    session.scalar(
+                        statement = select(Message.id)
+                        .where(
+                            Message.conversation_id == task.conversation_id,
+                            Message.sender_kind == 'user',
+                            Message.seq > task.observed_until,
+                        )
+                        .limit(1)
+                    )
+                    is not None
+                )
+            if interrupted and not (index == 0 and task.protect_first):
                 task.protect_first = True
                 return 'reorganize'
+            links = Links()
+            nickname = task.config_snapshot['role']['nickname']
+            if room:
+                roster = model_roster(session = session, room = room, account_id = task.account_id)
+                names = {item['id']: item['name'] for item in roster}
+                member = session.get(entity = GroupMember, ident = (room.id, role.id))
+                nickname = member.nickname or nickname
+                if isinstance(text, DirectedBubble):
+                    reference = str(text.reference_id) if text.reference_id else None
+                    if (
+                        reference
+                        and session.scalar(
+                            statement = select(Message.id).where(
+                                Message.id == reference,
+                                Message.conversation_id == room.id,
+                            )
+                        )
+                        is None
+                    ):
+                        reference = None
+                    nudge = str(text.nudge_target_id) if text.nudge_target_id else None
+                    if nudge and (nudge not in names or nudge == role.id):
+                        round_record = session.get(entity = ReplyRound, ident = (task_id, generation))
+                        round_record.published = max(round_record.published, index + 1)
+                        return 'skipped'
+                    links = Links(
+                        mentioned = frozenset(str(item) for item in text.mentioned_ids)
+                        & (names.keys() - {role.id}),
+                        reference = reference,
+                        nudge = nudge,
+                    )
+                    text = f'拍了拍{names[nudge]}' if nudge else text.text
+                member.last_spoke = time.time()
             message = Message(
                 id = message_id,
                 account_id = task.account_id,
                 conversation_id = task.conversation_id,
                 sender_id = role.id,
                 sender_kind = 'role',
-                sender_name = task.config_snapshot['role']['nickname'],
+                sender_name = nickname,
+                kind = 'nudge' if links.nudge else 'text',
+                nudge_target_id = links.nudge,
                 text = text,
                 created_at = now_text(),
                 received_at = time.time(),
@@ -274,15 +378,7 @@ class ReplyStore:
                 generation = generation,
                 bubble_index = index,
             )
-            session.add(instance = message)
-            session.flush()
-            emit(
-                session = session,
-                account_id = task.account_id,
-                kind = 'message.upsert',
-                entity_id = message_id,
-                payload = message_payload(message),
-            )
+            self.chat.publish_message(session = session, message = message, links = links)
             round_record = session.get(entity = ReplyRound, ident = (task_id, generation))
             round_record.published = max(round_record.published, index + 1)
             task.protect_first = False
@@ -295,22 +391,45 @@ class ReplyStore:
             if task.status not in ACTIVE:
                 return
             task.status = 'done'
-            session.execute(
-                statement = update(Message)
-                .where(
-                    Message.conversation_id == task.conversation_id,
-                    Message.sender_kind == 'user',
-                    Message.seq <= task.input_until,
-                    Message.handled_by.is_(None),
+            room = session.get(entity = GroupRoom, ident = task.conversation_id)
+            if room:
+                round_record = session.get(entity = ReplyRound, ident = (task_id, task.generation))
+                session.execute(
+                    statement = update(GroupInput)
+                    .where(
+                        GroupInput.group_id == room.id,
+                        GroupInput.role_id == task.role_id,
+                        GroupInput.message_id.in_(round_record.context['input_ids']),
+                        GroupInput.handled_by.is_(None),
+                    )
+                    .values(handled_by = task_id)
                 )
-                .values(handled_by = task_id)
-            )
-            pending = session.scalar(
-                statement = pending_messages(conversation_id = task.conversation_id).limit(1)
-            )
+                member = session.get(entity = GroupMember, ident = (room.id, task.role_id))
+                spoke = session.scalar(
+                    statement = select(Message.id).where(Message.task_id == task.id).limit(1)
+                )
+                member.silent_until = (
+                    0 if spoke else time.time() + self.groups.options.silence_seconds
+                )
+                member.waiting = decision['kind'] == 'wait'
+                remaining = inbox(group_id = room.id, role_id = task.role_id)
+            else:
+                session.execute(
+                    statement = update(Message)
+                    .where(
+                        Message.conversation_id == task.conversation_id,
+                        Message.sender_kind == 'user',
+                        Message.seq <= task.input_until,
+                        Message.handled_by.is_(None),
+                    )
+                    .values(handled_by = task_id)
+                )
+                remaining = pending_messages(conversation_id = task.conversation_id)
+            pending = session.scalar(statement = remaining.limit(1))
             due_at = (
                 time.time() + decision['delay_seconds']
-                if decision['kind'] != 'end' and decision.get('delay_seconds') else None
+                if decision['kind'] != 'end' and decision.get('delay_seconds')
+                else None
             )
             session.add(
                 instance = Appointment(
@@ -324,10 +443,13 @@ class ReplyStore:
                     status = 'cancelled' if pending else 'scheduled',
                 )
             )
-            self.chat.ensure_task(
-                session = session,
-                conversation = session.get(entity = Conversation, ident = task.conversation_id),
-            )
+            if room:
+                ensure_group_task(session = session, group_id = room.id, role_id = task.role_id)
+            else:
+                self.chat.ensure_task(
+                    session = session,
+                    conversation = session.get(entity = Conversation, ident = task.conversation_id),
+                )
 
     def fail(self, *, task_id: str, error: str) -> None:
         with self.database.session(write = True) as session:

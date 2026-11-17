@@ -31,6 +31,7 @@ async def send(
         text = body.text,
         mentioned_ids = frozenset(map(str, body.mentioned_ids)),
         reference_id = str(body.reference_id) if body.reference_id else None,
+        nudge_target_id = str(body.nudge_target_id) if body.nudge_target_id else None,
     )
     service.signals.notify(account_id = account_id)
     return value
