@@ -33,6 +33,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val accounts = AccountRepository(local = LocalStore(application))
     private val chats = ChatRepository(accounts = accounts)
     private val guard = Mutex()
+    private val projection = Mutex()
     private val localWrites = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     private val mutable = MutableStateFlow(AppState())
     val state = mutable.asStateFlow()
@@ -42,24 +43,37 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var timezoneRefresh = true
 
     init {
-        refresh()
-        viewModelScope.launch { for (write in localWrites) write() }
+        viewModelScope.launch {
+            refresh()
+            for (write in localWrites) write()
+        }
     }
 
     private fun identity(session: Session?) =
         session?.let { "${it.serverId}:${it.accountId}" }.orEmpty()
 
-    private fun refresh() {
-        mutable.update {
-            it.copy(
-                signedIn = accounts.session != null,
-                identityKey = identity(accounts.session),
-                profile = accounts.cached()?.profile,
-                address = accounts.local.address,
-                chat = chats.cached(),
-            )
+    private suspend fun refresh() =
+        projection.withLock {
+            val session = accounts.session
+            val (profile, address, chat) =
+                withContext(Dispatchers.IO) {
+                    Triple(
+                        session?.let(accounts.local::cache)?.profile,
+                        accounts.local.address,
+                        chats.cached(session),
+                    )
+                }
+            if (accounts.session != session) return@withLock
+            mutable.update {
+                it.copy(
+                    signedIn = session != null,
+                    identityKey = identity(session),
+                    profile = profile,
+                    address = address,
+                    chat = chat,
+                )
+            }
         }
-    }
 
     fun resume() {
         foreground = true
@@ -77,8 +91,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         mutable.update { it.copy(error = null) }
     }
 
-    private fun failed(error: Exception) {
-        if (error is ApiException && error.status == 401) accounts.forgetSession()
+    private suspend fun failed(error: Exception, expected: Session? = accounts.session) {
+        if (error is ApiException && error.status == 401) {
+            val forgotten =
+                withContext(Dispatchers.IO) {
+                    guard.withLock {
+                        if (accounts.session != expected) return@withLock false
+                        accounts.forgetSession()
+                        true
+                    }
+                }
+            if (!forgotten) return
+        }
         refresh()
         val message =
             when (error) {
@@ -90,12 +114,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         mutable.update { it.copy(error = message, connected = false, typing = emptySet()) }
     }
 
-    private fun action(block: () -> Unit, completed: (() -> Unit)? = null) {
+    private fun action(
+        block: () -> Unit,
+        completed: (() -> Unit)? = null,
+        connectionChange: Boolean = false,
+    ) {
         if (mutable.value.busy) return
         mutable.update { it.copy(busy = true, error = null) }
         viewModelScope.launch {
-            connection?.cancelAndJoin()
-            connection = null
+            if (connectionChange) {
+                connection?.cancelAndJoin()
+                connection = null
+                mutable.update { it.copy(connected = false, typing = emptySet()) }
+            }
             try {
                 withContext(Dispatchers.IO) { guard.withLock { block() } }
                 refresh()
@@ -111,7 +142,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun selectServer(address: String) = action(block = { accounts.selectServer(address) })
+    fun selectServer(address: String) =
+        action(block = { accounts.selectServer(address) }, connectionChange = true)
 
     fun login(username: String, password: String) =
         action(
@@ -121,7 +153,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (accounts.cached()?.profile?.timezone != timezone)
                     accounts.update(JSONObject().put("timezone", timezone))
                 chats.syncDefaults()
-            }
+            },
+            connectionChange = true,
         )
 
     fun nickname(value: String) =
@@ -130,7 +163,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun avatar(load: () -> String) =
         action(block = { accounts.update(JSONObject().put("avatar", load())) })
 
-    fun logout() = action(block = { accounts.logout() })
+    fun logout() = action(block = { accounts.logout() }, connectionChange = true)
 
     fun saveCharacter(
         config: JSONObject,
@@ -249,15 +282,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun flushMessages() {
-        if (sending?.isActive == true || accounts.session == null) return
+        if (sending?.isActive == true) return
+        val session = accounts.session ?: return
         sending =
             viewModelScope.launch {
                 try {
-                    withContext(Dispatchers.IO) { guard.withLock { chats.flushOutbox() } }
+                    withContext(Dispatchers.IO) {
+                        guard.withLock { if (accounts.session == session) chats.flushOutbox() }
+                    }
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: IOException) {
-                    if (error is ApiException && error.status == 401) failed(error)
+                    if (error is ApiException && error.status == 401) failed(error, session)
                 } finally {
                     sending = null
                     refresh()
@@ -290,19 +326,27 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun retryReply(conversationId: String) =
         action(block = { chats.command("/v1/conversations/$conversationId/retry", "POST") })
 
-    private suspend fun sync() {
-        withContext(Dispatchers.IO) {
-            guard.withLock {
-                accounts.sync()
-                if (timezoneRefresh) {
-                    timezoneRefresh = false
-                    val timezone = ZoneId.systemDefault().id
-                    if (accounts.cached()?.profile?.timezone != timezone)
-                        accounts.update(JSONObject().put("timezone", timezone))
+    private suspend fun sync(notifiedCursor: Long? = null) {
+        val changed =
+            withContext(Dispatchers.IO) {
+                guard.withLock {
+                    if (notifiedCursor != null) {
+                        if (notifiedCursor <= accounts.cursor()) return@withLock false
+                        accounts.pullEvents()
+                    } else {
+                        accounts.sync()
+                        if (timezoneRefresh) {
+                            val timezone = ZoneId.systemDefault().id
+                            if (accounts.cached()?.profile?.timezone != timezone)
+                                accounts.update(JSONObject().put("timezone", timezone))
+                            timezoneRefresh = false
+                        }
+                        chats.syncDefaults()
+                    }
+                    true
                 }
-                chats.syncDefaults()
             }
-        }
+        if (!changed) return
         refresh()
         flushMessages()
     }
@@ -321,16 +365,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 while (isActive && accounts.session != null) {
                     try {
                         sync()
-                        mutable.update { it.copy(connected = true, error = null) }
                         accounts.changes().collect { notice ->
                             val values = notice.optJSONArray("typing")
                             val typing =
                                 if (values == null) emptySet()
                                 else (0 until values.length()).map { values.getString(it) }.toSet()
                             mutable.update { it.copy(typing = typing) }
-                            if (notice.getLong("cursor") > (accounts.cached()?.cursor ?: 0)) sync()
+                            sync(notifiedCursor = notice.getLong("cursor"))
                             failures = 0
-                            mutable.update { it.copy(connected = true, error = null) }
+                            mutable.update { it.copy(connected = true) }
                         }
                     } catch (error: CancellationException) {
                         throw error
@@ -342,6 +385,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         mutable.update { it.copy(connected = false, typing = emptySet()) }
                         failures = (failures + 1).coerceAtMost(5)
                         delay((1000L shl failures).coerceAtMost(30000L) + Random.nextLong(0, 700))
+                    } catch (error: IllegalArgumentException) {
+                        failed(error)
+                        break
                     }
                 }
             }

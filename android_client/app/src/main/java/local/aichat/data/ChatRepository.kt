@@ -8,8 +8,8 @@ class ChatRepository(private val accounts: AccountRepository) {
     private val local
         get() = accounts.local
 
-    fun cached(): ChatData {
-        val session = accounts.session ?: return ChatData()
+    fun cached(session: Session? = accounts.session): ChatData {
+        if (session == null) return ChatData()
         return ChatData(
             friends = local.entities(session, "role").map(Friend::from),
             conversations = local.entities(session, "conversation").map(ChatSummary::from),
@@ -22,7 +22,7 @@ class ChatRepository(private val accounts: AccountRepository) {
             drafts = local.drafts(session),
             outbox = local.outbox(session),
             defaults = local.entities(session, "defaults").firstOrNull() ?: JSONObject(),
-            catalog = accounts.cached()?.catalog ?: JSONObject(),
+            catalog = local.cache(session).catalog ?: JSONObject(),
         )
     }
 
@@ -34,25 +34,25 @@ class ChatRepository(private val accounts: AccountRepository) {
 
     fun command(path: String, method: String, body: JSONObject? = null): JSONObject {
         val result = accounts.command(path, method, body)
-        accounts.sync()
-        syncDefaults()
+        accounts.pullEvents()
         return result
     }
 
     fun flushOutbox() {
         val session = accounts.session ?: return
         for (message in local.outbox(session).filter { it.status == "pending" }) {
-            try {
-                accounts.command(
-                    path = "/v1/conversations/${message.conversationId}/messages",
-                    method = "POST",
-                    body = JSONObject().put("id", message.id).put("text", message.text),
-                )
-                accounts.sync()
-            } catch (error: IOException) {
-                local.outboxStatus(session, message.id, "failed")
-                throw error
-            }
+            val confirmed =
+                try {
+                    accounts.command(
+                        path = "/v1/conversations/${message.conversationId}/messages",
+                        method = "POST",
+                        body = JSONObject().put("id", message.id).put("text", message.text),
+                    )
+                } catch (error: IOException) {
+                    local.outboxStatus(session, message.id, "failed")
+                    throw error
+                }
+            local.confirmSent(session, confirmed)
         }
     }
 }

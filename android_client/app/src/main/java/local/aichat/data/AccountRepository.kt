@@ -1,10 +1,12 @@
 package local.aichat.data
 
 import java.net.URI
+import java.net.URISyntaxException
 import org.json.JSONObject
 
 /** 统一服务器身份校验、登录和缓存补收，调用由上层串行执行。 */
 class AccountRepository(val local: LocalStore, private val remote: RemoteApi = RemoteApi()) {
+    @Volatile
     var session: Session? = local.activeSession()
         private set
 
@@ -14,7 +16,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         val uri =
             try {
                 URI(input.trim().trimEnd('/'))
-            } catch (error: java.net.URISyntaxException) {
+            } catch (error: URISyntaxException) {
                 throw IllegalArgumentException("请输入完整的服务器地址", error)
             }
         require(
@@ -27,9 +29,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
             "请输入完整的服务器地址"
         }
         val address = uri.toString()
-        val identity = remote.request(address = address, path = "/v1/server")
-        require(identity.getInt("protocol_version") == 2) { "服务器版本暂不支持" }
-        val previous = local.session(serverId = identity.getString("server_id"))
+        val previous = local.session(serverId = serverId(address))
         local.address = address
         local.clearActive()
         session = previous?.copy(address = address)
@@ -38,7 +38,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
 
     fun login(username: String, password: String) {
         val address = local.address
-        val identity = remote.request(address = address, path = "/v1/server").getString("server_id")
+        val identity = serverId(address)
         val result =
             remote.request(
                 address = address,
@@ -51,35 +51,51 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
                         .put("device_id", local.deviceId),
             )
         require(result.getString("server_id") == identity) { "服务器身份发生变化，请重新连接" }
-        session =
+        val signedIn =
             Session(
                 serverId = identity,
                 accountId = result.getJSONObject("account").getString("id"),
                 address = address,
                 token = result.getString("token"),
             )
-        local.saveSession(session!!)
+        local.saveSession(signedIn)
+        session = signedIn
         sync()
     }
 
+    private fun serverId(address: String): String {
+        val identity = remote.request(address = address, path = "/v1/server")
+        require(identity.getInt("protocol_version") == 2) { "服务器版本暂不支持" }
+        return identity.getString("server_id")
+    }
+
+    /** 每次建立连接时校验服务器身份，并更新可选服务。 */
     fun sync() {
         val current = session ?: return
-        val identity =
-            remote.request(address = current.address, path = "/v1/server").getString("server_id")
+        val identity = serverId(current.address)
         if (identity != current.serverId) throw ApiException(409, "服务器身份已变化，请重新选择服务器")
-        do {
-            val page =
-                remote.request(
-                    address = current.address,
-                    path = "/v1/sync?after=${local.cache(current).cursor}",
-                    token = current.token,
-                )
-            local.applyPage(current, page)
-        } while (page.getBoolean("has_more"))
+        pullEvents()
         local.saveCatalog(
             current,
             remote.request(address = current.address, path = "/v1/catalog", token = current.token),
         )
+    }
+
+    fun cursor(): Long = session?.let(local::cursor) ?: 0L
+
+    fun pullEvents() {
+        val current = session ?: return
+        var cursor = cursor()
+        do {
+            val page =
+                remote.request(
+                    address = current.address,
+                    path = "/v1/sync?after=$cursor",
+                    token = current.token,
+                )
+            local.applyPage(current, page)
+            cursor = page.getLong("cursor")
+        } while (page.getBoolean("has_more"))
     }
 
     fun update(changes: JSONObject) {
@@ -91,7 +107,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
             method = "PATCH",
             body = changes,
         )
-        sync()
+        pullEvents()
     }
 
     fun logout() {

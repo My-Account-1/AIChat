@@ -115,6 +115,14 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             }
     }
 
+    fun cursor(session: Session): Long =
+        readableDatabase
+            .rawQuery(
+                "SELECT cursor FROM accounts WHERE server_id = ? AND account_id = ?",
+                arrayOf(session.serverId, session.accountId),
+            )
+            .use { if (it.moveToFirst()) it.getLong(0) else 0L }
+
     fun saveCatalog(session: Session, catalog: JSONObject) {
         ensureAccount(session)
         writableDatabase.update(
@@ -240,6 +248,28 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         )
     }
 
+    /** 发送应答已持久化，后续增量可以独立推进游标。 */
+    fun confirmSent(session: Session, message: JSONObject) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val id = message.getString("id")
+            saveEntity(session, "message", id, message)
+            clearOutbox(session, id)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun clearOutbox(session: Session, id: String) {
+        writableDatabase.delete(
+            "outbox",
+            "server_id = ? AND account_id = ? AND id = ?",
+            arrayOf(session.serverId, session.accountId, id),
+        )
+    }
+
     fun applyPage(session: Session, page: JSONObject) {
         val db = writableDatabase
         db.beginTransaction()
@@ -296,16 +326,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                             event.getString("entity_id"),
                             event.getJSONObject("payload"),
                         )
-                        if (kind == "message")
-                            db.delete(
-                                "outbox",
-                                "server_id = ? AND account_id = ? AND id = ?",
-                                arrayOf(
-                                    session.serverId,
-                                    session.accountId,
-                                    event.getString("entity_id"),
-                                ),
-                            )
+                        if (kind == "message") clearOutbox(session, event.getString("entity_id"))
                     }
                     else -> error("Unsupported event type")
                 }
@@ -313,7 +334,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             db.update(
                 "accounts",
                 ContentValues().apply {
-                    put("cursor", maxOf(cache(session).cursor, page.getLong("cursor")))
+                    put("cursor", maxOf(cursor(session), page.getLong("cursor")))
                 },
                 "server_id = ? AND account_id = ?",
                 arrayOf(session.serverId, session.accountId),

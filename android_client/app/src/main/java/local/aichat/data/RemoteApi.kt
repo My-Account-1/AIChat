@@ -12,6 +12,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONException
 import org.json.JSONObject
 
 class ApiException(val status: Int, message: String) : IOException(message)
@@ -54,7 +55,7 @@ class RemoteApi {
                     if (detail.isBlank() || detail.startsWith("[")) "提交内容有误" else detail,
                 )
             }
-            return if (text.isBlank()) JSONObject() else JSONObject(text)
+            return if (response.code == 204) JSONObject() else decode(text)
         }
     }
 
@@ -69,7 +70,11 @@ class RemoteApi {
                             .build(),
                         object : WebSocketListener() {
                             override fun onMessage(webSocket: WebSocket, text: String) {
-                                trySend(JSONObject(text))
+                                try {
+                                    trySend(decode(text))
+                                } catch (error: IOException) {
+                                    close(error)
+                                }
                             }
 
                             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
@@ -100,4 +105,11 @@ class RemoteApi {
                 awaitClose { socket.cancel() }
             }
             .conflate()
+
+    private fun decode(text: String): JSONObject =
+        try {
+            JSONObject(text)
+        } catch (error: JSONException) {
+            throw IOException("服务器响应格式不正确", error)
+        }
 }
