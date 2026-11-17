@@ -35,6 +35,7 @@ def password_hash(*, password: str, salt: bytes | None = None) -> str:
 
 
 def profile(row: sqlite3.Row) -> dict:
+    """从账号记录生成可同步的公开资料。"""
     return {
         key: row[key] for key in ('id', 'username', 'nickname', 'avatar', 'timezone', 'created_at')
     }

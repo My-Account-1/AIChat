@@ -4,6 +4,8 @@
 /other/
 **/docs/
 **/tests/
+**/src/androidTest/
+**/src/test/
 **/scripts/
 **/temp/
 **/tmp/
