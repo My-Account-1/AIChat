@@ -1,10 +1,21 @@
 """持久事件分页与轻量实时唤醒。"""
 
 import asyncio
-import json
 from contextlib import contextmanager
+from datetime import datetime, timezone
+from uuid import uuid4
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
 from aichat.storage import Database
+from aichat.tables import SyncEvent
+
+
+def emit(*, session: Session, account_id: str, kind: str, entity_id: str, payload: dict) -> None:
+    """先保存业务实体，再将完整投影加入同一事务。"""
+    session.flush()
+    session.add(instance = SyncEvent(id = str(uuid4()), account_id = account_id, kind = kind, entity_id = entity_id, payload = payload, created_at = datetime.now(tz = timezone.utc).isoformat()))
 
 
 class SyncLog:
@@ -15,30 +26,26 @@ class SyncLog:
         self.page_size = page_size
 
     def latest(self, *, account_id: str) -> int:
-        with self.database.connect() as connection:
-            return connection.execute(
-                'SELECT coalesce(max(seq), 0) FROM events WHERE account_id = ?', (account_id,)
-            ).fetchone()[0]
+        with self.database.session() as session:
+            return session.scalar(statement = select(func.coalesce(func.max(SyncEvent.seq), 0)).where(SyncEvent.account_id == account_id))
 
     def read(self, *, account_id: str, after: int) -> dict:
-        with self.database.connect() as connection:
-            rows = connection.execute(
-                'SELECT * FROM events WHERE account_id = ? AND seq > ? ORDER BY seq LIMIT ?',
-                (account_id, after, self.page_size + 1),
-            ).fetchall()
-        selected = rows[: self.page_size]
-        return {
-            'events': [dict(row) | {'payload': json.loads(s = row['payload'])} for row in selected],
-            'cursor': selected[-1]['seq'] if selected else after,
-            'has_more': len(rows) > self.page_size,
-        }
+        with self.database.session() as session:
+            rows = list(session.scalars(statement = select(SyncEvent).where(SyncEvent.account_id == account_id, SyncEvent.seq > after).order_by(SyncEvent.seq).limit(self.page_size + 1)))
+            selected = rows[:self.page_size]
+            return {
+                'events': [{key: getattr(row, key) for key in ('seq', 'id', 'account_id', 'kind', 'entity_id', 'payload', 'created_at')} for row in selected],
+                'cursor': selected[-1].seq if selected else after,
+                'has_more': len(rows) > self.page_size,
+            }
 
 
 class LiveSignals:
-    """通知只促使客户端补收，事件持久性由 SyncLog 承担。"""
+    """通知促使客户端补收；输入提示只保存当前状态。"""
 
     def __init__(self) -> None:
         self.listeners: dict[str, set[asyncio.Event]] = {}
+        self.typing: dict[str, set[str]] = {}
 
     @contextmanager
     def subscribe(self, *, account_id: str):
@@ -55,3 +62,13 @@ class LiveSignals:
     def notify(self, *, account_id: str) -> None:
         for signal in self.listeners.get(account_id, ()):
             signal.set()
+
+    def set_typing(self, *, account_id: str, conversation_id: str, active: bool) -> None:
+        conversations = self.typing.setdefault(account_id, set())
+        if active:
+            conversations.add(conversation_id)
+        else:
+            conversations.discard(conversation_id)
+        if not conversations:
+            self.typing.pop(account_id, None)
+        self.notify(account_id = account_id)

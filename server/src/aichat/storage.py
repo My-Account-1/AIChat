@@ -1,69 +1,47 @@
-"""SQLite 连接与随数据保存的服务器身份。"""
+"""SQLAlchemy 会话、SQLite 事务及服务器身份。"""
 
-import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import Session
+
+from aichat.tables import Base, ServerIdentity
+
 
 class Database:
-    """每次操作独立连接，业务写入与事件共用同一事务。"""
+    """每个业务操作独立 Session，写事务先取得 SQLite 写入资格。"""
 
     def __init__(self, *, directory: Path) -> None:
         directory.mkdir(parents = True, exist_ok = True)
         self.path = directory / 'aichat.db'
-        with self.connect() as connection:
-            connection.execute('PRAGMA journal_mode = WAL')
-            connection.executescript('''
-                CREATE TABLE IF NOT EXISTS metadata (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS accounts (
-                    id TEXT PRIMARY KEY,
-                    username TEXT NOT NULL UNIQUE,
-                    password_hash TEXT NOT NULL,
-                    nickname TEXT NOT NULL,
-                    avatar TEXT,
-                    timezone TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    login_failures INTEGER NOT NULL DEFAULT 0,
-                    locked_until REAL NOT NULL DEFAULT 0
-                );
-                CREATE TABLE IF NOT EXISTS sessions (
-                    token_hash TEXT PRIMARY KEY,
-                    account_id TEXT NOT NULL REFERENCES accounts(id),
-                    device_id TEXT NOT NULL,
-                    expires_at REAL NOT NULL,
-                    UNIQUE(account_id, device_id)
-                );
-                CREATE TABLE IF NOT EXISTS events (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                    id TEXT NOT NULL UNIQUE,
-                    account_id TEXT NOT NULL REFERENCES accounts(id),
-                    kind TEXT NOT NULL,
-                    entity_id TEXT NOT NULL,
-                    payload TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS events_account_seq ON events(account_id, seq);
-            ''')
-            connection.execute(
-                'INSERT OR IGNORE INTO metadata VALUES (?, ?)',
-                ('server_id', str(uuid4())),
-            )
-            self.server_id = connection.execute(
-                "SELECT value FROM metadata WHERE key = 'server_id'"
-            ).fetchone()['value']
+        self.engine = create_engine(url = 'sqlite:///' + self.path.as_posix(), connect_args = {'check_same_thread': False, 'timeout': 10})
+
+        @event.listens_for(target = self.engine, identifier = 'connect')
+        def configure_connection(connection, record):
+            connection.isolation_level = None
+            cursor = connection.cursor()
+            cursor.execute('PRAGMA foreign_keys = ON')
+            cursor.execute('PRAGMA journal_mode = WAL')
+            cursor.close()
+
+        @event.listens_for(target = self.engine, identifier = 'begin')
+        def begin_transaction(connection):
+            connection.exec_driver_sql('BEGIN IMMEDIATE' if connection.get_execution_options().get('sqlite_write') else 'BEGIN')
+
+        Base.metadata.create_all(bind = self.engine)
+        with self.session(write = True) as session:
+            identity = session.get(entity = ServerIdentity, ident = 'server_id')
+            if identity is None:
+                identity = ServerIdentity(key = 'server_id', value = str(uuid4()))
+                session.add(instance = identity)
+            self.server_id = identity.value
 
     @contextmanager
-    def connect(self):
-        """提交完整事务后释放连接，异常时回滚。"""
-        connection = sqlite3.connect(database = self.path, timeout = 10)
-        connection.row_factory = sqlite3.Row
-        connection.execute('PRAGMA foreign_keys = ON')
-        try:
-            with connection:
-                yield connection
-        finally:
-            connection.close()
+    def session(self, *, write: bool = False):
+        """提交完整业务事务后释放会话，网络调用在事务外执行。"""
+        with Session(bind = self.engine, expire_on_commit = False) as session:
+            with session.begin():
+                session.connection(execution_options = {'sqlite_write': write})
+                yield session

@@ -1,0 +1,211 @@
+"""持久实体；请求与模型输出由各自的 Pydantic 数据类校验。"""
+
+from sqlalchemy import JSON, ForeignKey, Index, UniqueConstraint
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    """业务实体共享元数据，数据库创建集中执行。"""
+
+
+class ServerIdentity(Base):
+    """随部署数据保存的稳定服务器身份。"""
+
+    __tablename__ = 'metadata'
+    key: Mapped[str] = mapped_column(primary_key = True)
+    value: Mapped[str]
+
+
+class Account(Base):
+    """具备登录能力的个人账号。"""
+
+    __tablename__ = 'accounts'
+    id: Mapped[str] = mapped_column(primary_key = True)
+    username: Mapped[str] = mapped_column(unique = True)
+    password_hash: Mapped[str]
+    nickname: Mapped[str]
+    avatar: Mapped[str | None]
+    timezone: Mapped[str]
+    created_at: Mapped[str]
+    login_failures: Mapped[int] = mapped_column(default = 0)
+    locked_until: Mapped[float] = mapped_column(default = 0)
+
+
+class DeviceSession(Base):
+    """按设备独立撤销的会话摘要。"""
+
+    __tablename__ = 'sessions'
+    __table_args__ = (UniqueConstraint('account_id', 'device_id'),)
+    token_hash: Mapped[str] = mapped_column(primary_key = True)
+    account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
+    device_id: Mapped[str]
+    expires_at: Mapped[float]
+
+
+class SyncEvent(Base):
+    """完整投影与业务写入在同一事务中提交。"""
+
+    __tablename__ = 'events'
+    __table_args__ = (Index('events_account_seq', 'account_id', 'seq'), {'sqlite_autoincrement': True})
+    seq: Mapped[int] = mapped_column(primary_key = True, autoincrement = True)
+    id: Mapped[str] = mapped_column(unique = True)
+    account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
+    kind: Mapped[str]
+    entity_id: Mapped[str]
+    payload: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[str]
+
+
+class RolePreset(Base):
+    """预填卡片，已有角色不引用其可变配置。"""
+
+    __tablename__ = 'role_presets'
+    id: Mapped[str] = mapped_column(primary_key = True)
+    account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
+    config: Mapped[dict] = mapped_column(JSON)
+    updated_at: Mapped[str]
+
+
+class AccountDefaults(Base):
+    """新角色的模型预填选项。"""
+
+    __tablename__ = 'account_defaults'
+    account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'), primary_key = True)
+    config: Mapped[dict] = mapped_column(JSON)
+
+
+class Role(Base):
+    """角色身份与用户联系状态分别保存。"""
+
+    __tablename__ = 'roles'
+    id: Mapped[str] = mapped_column(primary_key = True)
+    account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'), index = True)
+    conversation_id: Mapped[str] = mapped_column(unique = True)
+    config: Mapped[dict] = mapped_column(JSON)
+    remark: Mapped[str] = mapped_column(default = '')
+    state: Mapped[str] = mapped_column(default = 'active')
+    added_at: Mapped[str]
+    revoked_at: Mapped[str | None]
+    confirmation_id: Mapped[str | None]
+    confirmation_after: Mapped[float | None]
+
+
+class RoleName(Base):
+    """保留曾用昵称，与消息发送时名称共同提供身份线索。"""
+
+    __tablename__ = 'role_names'
+    id: Mapped[int] = mapped_column(primary_key = True, autoincrement = True)
+    role_id: Mapped[str] = mapped_column(ForeignKey('roles.id'))
+    name: Mapped[str]
+    recorded_at: Mapped[str]
+
+
+class Conversation(Base):
+    """私聊会话与账号级已读位置。"""
+
+    __tablename__ = 'conversations'
+    id: Mapped[str] = mapped_column(primary_key = True)
+    account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
+    role_id: Mapped[str] = mapped_column(ForeignKey('roles.id'), unique = True)
+    read_seq: Mapped[int] = mapped_column(default = 0)
+    reply_error: Mapped[str | None]
+
+
+class Message(Base):
+    """只有正式发布内容进入聊天事实；处理归属单独记录。"""
+
+    __tablename__ = 'messages'
+    __table_args__ = (
+        UniqueConstraint('task_id', 'generation', 'bubble_index'),
+        Index('messages_conversation_seq', 'conversation_id', 'seq'),
+        {'sqlite_autoincrement': True},
+    )
+    seq: Mapped[int] = mapped_column(primary_key = True, autoincrement = True)
+    id: Mapped[str] = mapped_column(unique = True)
+    account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
+    conversation_id: Mapped[str] = mapped_column(ForeignKey('conversations.id'))
+    sender_id: Mapped[str]
+    sender_kind: Mapped[str]
+    sender_name: Mapped[str]
+    text: Mapped[str]
+    created_at: Mapped[str]
+    received_at: Mapped[float]
+    task_id: Mapped[str | None]
+    generation: Mapped[int | None]
+    bubble_index: Mapped[int | None]
+    handled_by: Mapped[str | None]
+
+
+class ReplyTask(Base):
+    """同一角色只有一个活跃批次，配置在实际开始时取快照。"""
+
+    __tablename__ = 'reply_tasks'
+    id: Mapped[str] = mapped_column(primary_key = True)
+    account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
+    role_id: Mapped[str] = mapped_column(ForeignKey('roles.id'))
+    conversation_id: Mapped[str] = mapped_column(ForeignKey('conversations.id'))
+    status: Mapped[str]
+    created_at: Mapped[float]
+    config_snapshot: Mapped[dict | None] = mapped_column(JSON)
+    generation: Mapped[int] = mapped_column(default = 0)
+    input_until: Mapped[int] = mapped_column(default = 0)
+    observed_until: Mapped[int] = mapped_column(default = 0)
+    protect_first: Mapped[bool] = mapped_column(default = False)
+    error: Mapped[str | None]
+
+
+Index('one_active_role_task', ReplyTask.role_id, unique = True, sqlite_where = ReplyTask.status.in_(('queued', 'preparing', 'replying', 'publishing')))
+
+
+class ReplyRound(Base):
+    """准备资料、草稿和发布进度按生成轮次分开保存。"""
+
+    __tablename__ = 'reply_rounds'
+    task_id: Mapped[str] = mapped_column(ForeignKey('reply_tasks.id'), primary_key = True)
+    generation: Mapped[int] = mapped_column(primary_key = True)
+    context: Mapped[dict] = mapped_column(JSON)
+    preparation: Mapped[str | None]
+    reply: Mapped[dict | None] = mapped_column(JSON)
+    published: Mapped[int] = mapped_column(default = 0)
+
+
+class TaskInput(Base):
+    """记录实际进入每轮输入的原始消息。"""
+
+    __tablename__ = 'task_inputs'
+    task_id: Mapped[str] = mapped_column(ForeignKey('reply_tasks.id'), primary_key = True)
+    generation: Mapped[int] = mapped_column(primary_key = True)
+    message_id: Mapped[str] = mapped_column(primary_key = True)
+
+
+class ModelCall(Base):
+    """保存原始调用、用量与计费时价格，重启中的在途结果可标记不确定。"""
+
+    __tablename__ = 'model_calls'
+    id: Mapped[str] = mapped_column(primary_key = True)
+    account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
+    task_id: Mapped[str] = mapped_column(ForeignKey('reply_tasks.id'))
+    stage: Mapped[str]
+    model_id: Mapped[str]
+    model_snapshot: Mapped[dict] = mapped_column(JSON)
+    request: Mapped[dict] = mapped_column(JSON)
+    response: Mapped[dict | None] = mapped_column(JSON)
+    usage: Mapped[dict | None] = mapped_column(JSON)
+    status: Mapped[str]
+    estimated_cost: Mapped[str | None]
+    created_at: Mapped[str]
+    error: Mapped[str | None]
+
+
+class Appointment(Base):
+    """先保存下一步意图，主动执行由后续阶段接通。"""
+
+    __tablename__ = 'appointments'
+    id: Mapped[str] = mapped_column(primary_key = True)
+    account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
+    role_id: Mapped[str] = mapped_column(ForeignKey('roles.id'))
+    conversation_id: Mapped[str] = mapped_column(ForeignKey('conversations.id'))
+    task_id: Mapped[str] = mapped_column(ForeignKey('reply_tasks.id'))
+    decision: Mapped[dict] = mapped_column(JSON)
+    due_at: Mapped[float | None]
+    status: Mapped[str]
