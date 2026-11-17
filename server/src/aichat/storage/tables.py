@@ -46,7 +46,10 @@ class SyncEvent(Base):
     """完整投影与业务写入在同一事务中提交。"""
 
     __tablename__ = 'events'
-    __table_args__ = (Index('events_account_seq', 'account_id', 'seq'), {'sqlite_autoincrement': True})
+    __table_args__ = (
+        Index('events_account_seq', 'account_id', 'seq'),
+        {'sqlite_autoincrement': True},
+    )
     seq: Mapped[int] = mapped_column(primary_key = True, autoincrement = True)
     id: Mapped[str] = mapped_column(unique = True)
     account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
@@ -154,7 +157,12 @@ class ReplyTask(Base):
     error: Mapped[str | None]
 
 
-Index('one_active_role_task', ReplyTask.role_id, unique = True, sqlite_where = ReplyTask.status.in_(('queued', 'preparing', 'replying', 'publishing')))
+Index(
+    'one_active_role_task',
+    ReplyTask.role_id,
+    unique = True,
+    sqlite_where = ReplyTask.status.in_(('queued', 'preparing', 'replying', 'publishing')),
+)
 
 
 class ReplyRound(Base):

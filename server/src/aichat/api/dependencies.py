@@ -1,0 +1,50 @@
+"""通信入口共用的业务实例与登录身份。"""
+
+from dataclasses import dataclass
+from typing import Annotated
+
+from fastapi import Depends, HTTPException, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+from aichat.config import Settings
+from aichat.modules.accounts import Accounts
+from aichat.modules.characters import Characters
+from aichat.modules.conversations import ChatStore
+from aichat.modules.sync import LiveSignals, SyncLog
+
+
+@dataclass
+class Services:
+    """启动入口统一组装，路由只调用业务 Interface。"""
+
+    settings: Settings
+    accounts: Accounts
+    characters: Characters
+    chat: ChatStore
+    sync: SyncLog
+    signals: LiveSignals
+    server_id: str
+
+
+def services(request: Request) -> Services:
+    return request.app.state.services
+
+
+ApiServices = Annotated[Services, Depends(services)]
+bearer = HTTPBearer(auto_error = False)
+
+
+def credentials(value: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]) -> str:
+    if value is None:
+        raise HTTPException(status_code = 401, detail = '请登录')
+    return value.credentials
+
+
+BearerToken = Annotated[str, Depends(credentials)]
+
+
+def current_account(token: BearerToken, service: ApiServices) -> str:
+    return service.accounts.authenticate(token = token)
+
+
+CurrentAccount = Annotated[str, Depends(current_account)]

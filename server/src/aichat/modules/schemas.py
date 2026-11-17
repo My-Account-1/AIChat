@@ -1,0 +1,84 @@
+"""角色配置、文本发布及模型决策的边界数据。"""
+
+from typing import Literal
+from uuid import UUID
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+class RoleConfig(BaseModel):
+    """预设只负责预填，创建角色时独立保存此配置。"""
+
+    nickname: str = Field(min_length = 1, max_length = 64)
+    persona: str = Field(min_length = 1, max_length = 12000)
+    avatar: str | None = Field(default = None, max_length = 350000)
+    prepare_model: str
+    reply_model: str
+    search_enabled: bool = False
+    read_url_enabled: bool = False
+
+    @field_validator('nickname', 'persona')
+    @classmethod
+    def meaningful_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError('请填写内容')
+        return value.strip()
+
+
+class RoleWrite(BaseModel):
+    """备注属于用户显示配置，与角色自我身份分离。"""
+
+    config: RoleConfig
+    remark: str = Field(default = '', max_length = 64)
+
+
+class SendText(BaseModel):
+    """客户端重试沿用同一消息 UUID。"""
+
+    id: str = Field(min_length = 36, max_length = 36)
+    text: str = Field(min_length = 1, max_length = 8000)
+
+    @field_validator('id')
+    @classmethod
+    def message_uuid(cls, value: str) -> str:
+        return str(UUID(value))
+
+    @field_validator('text')
+    @classmethod
+    def nonblank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError('消息不能为空')
+        return value
+
+
+class NextAction(BaseModel):
+    """下一步先保存预约，主动执行在后续阶段接通。"""
+
+    kind: Literal['continue', 'wait', 'end']
+    delay_seconds: int | None = Field(default = None, ge = 1, le = 2592000)
+    intent: str = Field(default = '', max_length = 2000)
+
+    @model_validator(mode = 'after')
+    def continuation(self):
+        if self.kind == 'continue' and (self.delay_seconds is None or not self.intent.strip()):
+            raise ValueError('继续交流需要时间与意图')
+        return self
+
+
+class ReplyMessages(BaseModel):
+    """消息可以为空以表达沉默，气泡按列表顺序发布。"""
+
+    messages: list[str] = Field(max_length = 8)
+
+    @field_validator('messages')
+    @classmethod
+    def valid_bubbles(cls, values: list[str]) -> list[str]:
+        if any(not value.strip() or len(value) > 4000 for value in values):
+            raise ValueError('每条消息需为有效短文本')
+        return values
+
+
+class ReplyResult(ReplyMessages):
+    """有效回复同时包含交流内容及明确的下一步。"""
+
+    next_action: NextAction

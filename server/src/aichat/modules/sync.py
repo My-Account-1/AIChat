@@ -8,14 +8,23 @@ from uuid import uuid4
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from aichat.storage import Database
-from aichat.tables import SyncEvent
+from aichat.storage.database import Database
+from aichat.storage.tables import SyncEvent
 
 
 def emit(*, session: Session, account_id: str, kind: str, entity_id: str, payload: dict) -> None:
     """先保存业务实体，再将完整投影加入同一事务。"""
     session.flush()
-    session.add(instance = SyncEvent(id = str(uuid4()), account_id = account_id, kind = kind, entity_id = entity_id, payload = payload, created_at = datetime.now(tz = timezone.utc).isoformat()))
+    session.add(
+        instance = SyncEvent(
+            id = str(uuid4()),
+            account_id = account_id,
+            kind = kind,
+            entity_id = entity_id,
+            payload = payload,
+            created_at = datetime.now(tz = timezone.utc).isoformat(),
+        )
+    )
 
 
 class SyncLog:
@@ -27,14 +36,39 @@ class SyncLog:
 
     def latest(self, *, account_id: str) -> int:
         with self.database.session() as session:
-            return session.scalar(statement = select(func.coalesce(func.max(SyncEvent.seq), 0)).where(SyncEvent.account_id == account_id))
+            return session.scalar(
+                statement = select(func.coalesce(func.max(SyncEvent.seq), 0)).where(
+                    SyncEvent.account_id == account_id
+                )
+            )
 
     def read(self, *, account_id: str, after: int) -> dict:
         with self.database.session() as session:
-            rows = list(session.scalars(statement = select(SyncEvent).where(SyncEvent.account_id == account_id, SyncEvent.seq > after).order_by(SyncEvent.seq).limit(self.page_size + 1)))
-            selected = rows[:self.page_size]
+            rows = list(
+                session.scalars(
+                    statement = select(SyncEvent)
+                    .where(SyncEvent.account_id == account_id, SyncEvent.seq > after)
+                    .order_by(SyncEvent.seq)
+                    .limit(self.page_size + 1)
+                )
+            )
+            selected = rows[: self.page_size]
             return {
-                'events': [{key: getattr(row, key) for key in ('seq', 'id', 'account_id', 'kind', 'entity_id', 'payload', 'created_at')} for row in selected],
+                'events': [
+                    {
+                        key: getattr(row, key)
+                        for key in (
+                            'seq',
+                            'id',
+                            'account_id',
+                            'kind',
+                            'entity_id',
+                            'payload',
+                            'created_at',
+                        )
+                    }
+                    for row in selected
+                ],
                 'cursor': selected[-1].seq if selected else after,
                 'has_more': len(rows) > self.page_size,
             }

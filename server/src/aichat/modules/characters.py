@@ -1,0 +1,269 @@
+"""角色身份、用户联系与可复用预设。"""
+
+import time
+from uuid import uuid4
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from aichat.modules.accounts import AccountError
+from aichat.modules.schemas import RoleConfig, RoleWrite
+from aichat.modules.conversations import ChatStore, now_text
+from aichat.config import Settings
+from aichat.storage.database import Database
+from aichat.modules.sync import emit
+from aichat.storage.tables import AccountDefaults, Conversation, Role, RoleName, RolePreset
+
+
+def require_role(*, session: Session, account_id: str, role_id: str) -> Role:
+    """归属检查位于服务端查询，适用于所有角色入口。"""
+    role = session.scalar(
+        statement = select(Role).where(Role.account_id == account_id, Role.id == role_id)
+    )
+    if role is None:
+        raise AccountError(message = '联系人不存在', status = 404)
+    return role
+
+
+def role_payload(*, session: Session, role: Role) -> dict:
+    return {
+        'id': role.id,
+        'conversation_id': role.conversation_id,
+        'config': role.config,
+        'remark': role.remark,
+        'state': role.state,
+        'added_at': role.added_at,
+        'revoked_at': role.revoked_at,
+        'common_group_count': 0,
+        'aliases': list(
+            session.scalars(
+                statement = select(RoleName.name).where(RoleName.role_id == role.id).distinct()
+            )
+        ),
+    }
+
+
+class Characters:
+    """创建时复制配置，生命周期变化通过聊天 Interface 原子生效。"""
+
+    def __init__(self, *, database: Database, settings: Settings, chat: ChatStore) -> None:
+        self.database = database
+        self.settings = settings
+        self.chat = chat
+
+    def validate_config(self, *, config: RoleConfig) -> None:
+        models = {model.id: model for model in self.settings.models}
+        if config.prepare_model not in models or config.reply_model not in models:
+            raise AccountError(message = '请选择服务器提供的模型')
+        available = models[config.prepare_model].capabilities
+        if config.search_enabled and 'search' not in available:
+            raise AccountError(message = '准备模型未提供联网搜索')
+        if config.read_url_enabled and 'read_url' not in available:
+            raise AccountError(message = '准备模型未提供网址阅读')
+
+    def defaults(self, *, account_id: str) -> dict:
+        with self.database.session() as session:
+            value = session.get(entity = AccountDefaults, ident = account_id)
+            first = self.settings.models[0].id if self.settings.models else ''
+            return value.config if value else {'prepare_model': first, 'reply_model': first}
+
+    def save_defaults(self, *, account_id: str, prepare_model: str, reply_model: str) -> dict:
+        self.validate_config(
+            config = RoleConfig(
+                nickname = '默认',
+                persona = '默认',
+                prepare_model = prepare_model,
+                reply_model = reply_model,
+            )
+        )
+        config = {'prepare_model': prepare_model, 'reply_model': reply_model}
+        with self.database.session(write = True) as session:
+            session.merge(instance = AccountDefaults(account_id = account_id, config = config))
+            emit(
+                session = session,
+                account_id = account_id,
+                kind = 'defaults.upsert',
+                entity_id = account_id,
+                payload = config | {'id': account_id},
+            )
+        return config
+
+    def list_roles(self, *, account_id: str) -> list[dict]:
+        with self.database.session() as session:
+            return [
+                role_payload(session = session, role = role)
+                for role in session.scalars(
+                    statement = select(Role)
+                    .where(Role.account_id == account_id)
+                    .order_by(Role.added_at)
+                )
+            ]
+
+    def get(self, *, account_id: str, role_id: str) -> dict:
+        with self.database.session() as session:
+            return role_payload(
+                session = session,
+                role = require_role(session = session, account_id = account_id, role_id = role_id),
+            )
+
+    def create(self, *, account_id: str, value: RoleWrite) -> dict:
+        self.validate_config(config = value.config)
+        role_id = str(uuid4())
+        conversation_id = str(uuid4())
+        with self.database.session(write = True) as session:
+            role = Role(
+                id = role_id,
+                account_id = account_id,
+                conversation_id = conversation_id,
+                config = value.config.model_dump(),
+                remark = value.remark,
+                added_at = now_text(),
+            )
+            session.add(instance = role)
+            session.flush()
+            session.add(
+                instance = RoleName(
+                    role_id = role_id, name = value.config.nickname, recorded_at = now_text()
+                )
+            )
+            session.add(
+                instance = Conversation(id = conversation_id, account_id = account_id, role_id = role_id)
+            )
+            result = role_payload(session = session, role = role)
+            emit(
+                session = session,
+                account_id = account_id,
+                kind = 'role.upsert',
+                entity_id = role_id,
+                payload = result,
+            )
+            self.chat.emit_conversation(session = session, conversation_id = conversation_id)
+            return result
+
+    def update(self, *, account_id: str, role_id: str, value: RoleWrite) -> dict:
+        self.validate_config(config = value.config)
+        with self.database.session(write = True) as session:
+            role = require_role(session = session, account_id = account_id, role_id = role_id)
+            if role.state == 'revoked':
+                raise AccountError(message = '该账号已注销', status = 410)
+            if role.config['nickname'] != value.config.nickname:
+                session.add(
+                    instance = RoleName(
+                        role_id = role_id, name = value.config.nickname, recorded_at = now_text()
+                    )
+                )
+            role.config = value.config.model_dump()
+            role.remark = value.remark
+            result = role_payload(session = session, role = role)
+            emit(
+                session = session,
+                account_id = account_id,
+                kind = 'role.upsert',
+                entity_id = role_id,
+                payload = result,
+            )
+            self.chat.emit_conversation(session = session, conversation_id = role.conversation_id)
+            return result
+
+    def set_state(
+        self, *, account_id: str, role_id: str, state: str, confirmation_id: str | None = None
+    ) -> dict:
+        with self.database.session(write = True) as session:
+            role = require_role(session = session, account_id = account_id, role_id = role_id)
+            if role.state == 'revoked':
+                raise AccountError(message = '该账号已注销', status = 410)
+            if state == 'revoked':
+                if confirmation_id != role.confirmation_id or role.confirmation_after is None:
+                    raise AccountError(message = '请先确认注销', status = 409)
+                if time.time() < role.confirmation_after:
+                    raise AccountError(message = '请等待确认倒计时结束', status = 409)
+            role.state = state
+            role.revoked_at = now_text() if state == 'revoked' else None
+            role.confirmation_id = None
+            role.confirmation_after = None
+            self.chat.relationship_changed(session = session, role = role)
+            result = role_payload(session = session, role = role)
+            emit(
+                session = session,
+                account_id = account_id,
+                kind = 'role.upsert',
+                entity_id = role_id,
+                payload = result,
+            )
+            return result
+
+    def request_revocation(self, *, account_id: str, role_id: str) -> dict:
+        token = str(uuid4())
+        ready = time.time() + self.settings.chat.revocation_wait_seconds
+        with self.database.session(write = True) as session:
+            role = require_role(session = session, account_id = account_id, role_id = role_id)
+            if role.state == 'revoked':
+                raise AccountError(message = '该账号已注销', status = 410)
+            role.confirmation_id = token
+            role.confirmation_after = ready
+        return {
+            'confirmation_id': token,
+            'wait_seconds': self.settings.chat.revocation_wait_seconds,
+        }
+
+    def presets(self, *, account_id: str) -> list[dict]:
+        with self.database.session() as session:
+            return [
+                {'id': row.id, 'config': row.config}
+                for row in session.scalars(
+                    statement = select(RolePreset)
+                    .where(RolePreset.account_id == account_id)
+                    .order_by(RolePreset.updated_at.desc())
+                )
+            ]
+
+    def save_preset(
+        self, *, account_id: str, config: RoleConfig, preset_id: str | None = None
+    ) -> dict:
+        self.validate_config(config = config)
+        with self.database.session(write = True) as session:
+            if preset_id is None:
+                preset = RolePreset(
+                    id = str(uuid4()),
+                    account_id = account_id,
+                    config = config.model_dump(),
+                    updated_at = now_text(),
+                )
+                session.add(instance = preset)
+            else:
+                preset = session.scalar(
+                    statement = select(RolePreset).where(
+                        RolePreset.account_id == account_id, RolePreset.id == preset_id
+                    )
+                )
+                if preset is None:
+                    raise AccountError(message = '预设不存在', status = 404)
+                preset.config = config.model_dump()
+                preset.updated_at = now_text()
+            result = {'id': preset.id, 'config': preset.config}
+            emit(
+                session = session,
+                account_id = account_id,
+                kind = 'preset.upsert',
+                entity_id = preset.id,
+                payload = result,
+            )
+            return result
+
+    def delete_preset(self, *, account_id: str, preset_id: str) -> None:
+        with self.database.session(write = True) as session:
+            preset = session.scalar(
+                statement = select(RolePreset).where(
+                    RolePreset.account_id == account_id, RolePreset.id == preset_id
+                )
+            )
+            if preset is None:
+                raise AccountError(message = '预设不存在', status = 404)
+            session.delete(instance = preset)
+            emit(
+                session = session,
+                account_id = account_id,
+                kind = 'preset.deleted',
+                entity_id = preset_id,
+                payload = {'id': preset_id},
+            )

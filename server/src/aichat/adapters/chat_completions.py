@@ -1,0 +1,108 @@
+"""Chat Completions 协议与供应商用量记录。"""
+
+import os
+from decimal import Decimal
+from uuid import uuid4
+
+import httpx
+
+from aichat.config import ModelService
+from aichat.modules.conversations import now_text
+from aichat.storage.database import Database
+from aichat.storage.tables import ModelCall
+
+
+class ModelFailure(Exception):
+    """模型请求或返回内容未能完成当前回合。"""
+
+
+def estimate_cost(*, model: ModelService, usage: dict) -> Decimal:
+    """使用计费次数，不把搜索结果块数当作搜索费用。"""
+    cached = usage.get(
+        'prompt_cache_hit_tokens', usage.get('prompt_tokens_details', {}).get('cached_tokens', 0)
+    )
+    missed = usage.get('prompt_cache_miss_tokens', usage.get('prompt_tokens', 0) - cached)
+    tools = usage.get('server_tool_use', {})
+    return (
+        Decimal(missed) * model.price.input_per_million / 1000000
+        + Decimal(cached) * model.price.cached_input_per_million / 1000000
+        + Decimal(usage.get('completion_tokens', 0)) * model.price.output_per_million / 1000000
+        + Decimal(tools.get('tool_search', 0) + tools.get('tool_image_search', 0))
+        * model.price.search_per_request
+        + Decimal(tools.get('tool_fetch', 0)) * model.price.fetch_per_request
+    )
+
+
+class CompletionGateway:
+    """完整保存原始消息与用量，密钥仅用于 HTTP 请求头。"""
+
+    def __init__(self, *, database: Database, client: httpx.AsyncClient) -> None:
+        self.database = database
+        self.client = client
+
+    async def complete(
+        self,
+        *,
+        task_id: str,
+        account_id: str,
+        model: ModelService,
+        stage: str,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        json_mode: bool = False,
+    ) -> dict:
+        request = {
+            'model': model.model,
+            'messages': messages,
+            'max_tokens': model.max_tokens,
+            'temperature': model.temperature,
+        }
+        if model.protocol == 'deepseek':
+            request['thinking'] = {'type': 'enabled' if model.thinking else 'disabled'}
+        if tools:
+            request['tools'] = tools
+        if json_mode:
+            request['response_format'] = {'type': 'json_object'}
+        call_id = str(uuid4())
+        with self.database.session(write = True) as session:
+            session.add(
+                instance = ModelCall(
+                    id = call_id,
+                    account_id = account_id,
+                    task_id = task_id,
+                    stage = stage,
+                    model_id = model.id,
+                    model_snapshot = model.model_dump(mode = 'json'),
+                    request = request,
+                    status = 'calling',
+                    created_at = now_text(),
+                )
+            )
+        try:
+            key = os.environ.get(model.api_key_env)
+            if not key:
+                raise ModelFailure('服务器未配置模型凭据')
+            response = await self.client.post(
+                url = model.base_url.rstrip('/') + '/chat/completions',
+                headers = {'Authorization': f'Bearer {key}'},
+                json = request,
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError, ModelFailure) as error:
+            with self.database.session(write = True) as session:
+                call = session.get(entity = ModelCall, ident = call_id)
+                call.status = 'uncertain' if isinstance(error, httpx.TransportError) else 'failed'
+                call.error = type(error).__name__ + ': ' + str(error)
+            raise ModelFailure('模型服务暂未完成请求') from error
+        usage = payload.get('usage')
+        with self.database.session(write = True) as session:
+            call = session.get(entity = ModelCall, ident = call_id)
+            call.response = payload
+            call.usage = usage
+            call.status = 'completed'
+            call.estimated_cost = str(estimate_cost(model = model, usage = usage)) if usage else None
+        choices = payload.get('choices', [])
+        if not choices or choices[0].get('finish_reason') in ('length', 'content_filter'):
+            raise ModelFailure('模型未返回完整内容')
+        return choices[0]['message']

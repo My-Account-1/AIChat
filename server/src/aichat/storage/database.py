@@ -7,7 +7,7 @@ from uuid import uuid4
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 
-from aichat.tables import Base, ServerIdentity
+from aichat.storage.tables import Base, ServerIdentity
 
 
 class Database:
@@ -16,7 +16,10 @@ class Database:
     def __init__(self, *, directory: Path) -> None:
         directory.mkdir(parents = True, exist_ok = True)
         self.path = directory / 'aichat.db'
-        self.engine = create_engine(url = 'sqlite:///' + self.path.as_posix(), connect_args = {'check_same_thread': False, 'timeout': 10})
+        self.engine = create_engine(
+            url = 'sqlite:///' + self.path.as_posix(),
+            connect_args = {'check_same_thread': False, 'timeout': 10},
+        )
 
         @event.listens_for(target = self.engine, identifier = 'connect')
         def configure_connection(connection, record):
@@ -28,7 +31,11 @@ class Database:
 
         @event.listens_for(target = self.engine, identifier = 'begin')
         def begin_transaction(connection):
-            connection.exec_driver_sql('BEGIN IMMEDIATE' if connection.get_execution_options().get('sqlite_write') else 'BEGIN')
+            connection.exec_driver_sql(
+                'BEGIN IMMEDIATE'
+                if connection.get_execution_options().get('sqlite_write')
+                else 'BEGIN'
+            )
 
         Base.metadata.create_all(bind = self.engine)
         with self.session(write = True) as session:

@@ -1,0 +1,158 @@
+"""持久私聊任务的执行、重组与发布节奏。"""
+
+import asyncio
+import logging
+import random
+import time
+
+from aichat.adapters.chat_completions import ModelFailure
+from aichat.config import Settings
+from aichat.modules.conversations import ChatStore
+from aichat.modules.replies import ReplyEngine
+from aichat.modules.sync import LiveSignals
+
+logger = logging.getLogger(__name__)
+
+
+class ReplyWorker:
+    """同角色串行、不同角色受控并发；任务输入始终留在数据库中。"""
+
+    def __init__(
+        self, *, store: ChatStore, engine: ReplyEngine, settings: Settings, signals: LiveSignals
+    ) -> None:
+        self.store = store
+        self.engine = engine
+        self.settings = settings
+        self.signals = signals
+        self.running: dict[str, tuple[str, asyncio.Task]] = {}
+
+    async def serve(self) -> None:
+        self.store.recover()
+        try:
+            while True:
+                for task_id, (_, task) in list(self.running.items()):
+                    if task.done():
+                        self.running.pop(task_id)
+                        error = task.exception()
+                        if error is not None:
+                            logger.error('回复任务执行失败', exc_info = error)
+                busy_roles = {role_id for role_id, _ in self.running.values()}
+                for task in self.store.ready():
+                    if len(self.running) >= self.settings.chat.max_parallel_roles:
+                        break
+                    if task.role_id in busy_roles:
+                        continue
+                    if self.store.ready_at(conversation_id = task.conversation_id) > time.time():
+                        continue
+                    self.running[task.id] = (
+                        task.role_id,
+                        asyncio.create_task(coro = self.execute(task_id = task.id)),
+                    )
+                    busy_roles.add(task.role_id)
+                await asyncio.sleep(delay = self.settings.chat.poll_seconds)
+        finally:
+            tasks = [task for _, task in self.running.values()]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions = True)
+
+    async def merge(self, *, task_id: str, after: int) -> None:
+        conversation_id = self.store.task(task_id = task_id).conversation_id
+        while self.store.permitted(task_id = task_id):
+            delay = self.store.ready_at(conversation_id = conversation_id, after = after) - time.time()
+            if delay <= 0:
+                return
+            await asyncio.sleep(delay = min(delay, self.settings.chat.poll_seconds))
+
+    async def execute(self, *, task_id: str) -> None:
+        models = {model.id: model.model_dump(mode = 'json') for model in self.settings.models}
+        if not self.store.claim(task_id = task_id, models = models):
+            return
+        task = self.store.task(task_id = task_id)
+        try:
+            while self.store.permitted(task_id = task_id):
+                context = self.store.context(task_id = task_id)
+                generation = self.store.begin_round(task_id = task_id, context = context)
+                if generation is None:
+                    return
+                preparation = await self.engine.prepare(
+                    task_id = task_id, account_id = task.account_id, context = context
+                )
+                if not self.store.permitted(task_id = task_id):
+                    return
+                latest = self.store.context(task_id = task_id)
+                if latest['observed_until'] > context['observed_until']:
+                    await self.merge(task_id = task_id, after = context['observed_until'])
+                    latest = self.store.context(task_id = task_id)
+                    preparation = await self.engine.prepare(
+                        task_id = task_id,
+                        account_id = task.account_id,
+                        context = latest,
+                        previous = preparation,
+                    )
+                if not self.store.permitted(task_id = task_id):
+                    return
+                context = self.store.context(task_id = task_id)
+                self.store.save_preparation(
+                    task_id = task_id, generation = generation, preparation = preparation.text
+                )
+                self.store.freeze_reply(task_id = task_id, generation = generation, context = context)
+                self.signals.set_typing(
+                    account_id = task.account_id, conversation_id = task.conversation_id, active = True
+                )
+                reply = await self.engine.reply(
+                    task_id = task_id,
+                    account_id = task.account_id,
+                    context = context,
+                    preparation = preparation,
+                )
+                self.store.save_reply(
+                    task_id = task_id, generation = generation, reply = reply.model_dump()
+                )
+                reorganize = False
+                if not reply.messages and self.store.has_new_input(task_id = task_id):
+                    self.store.protect_first(task_id = task_id)
+                    reorganize = True
+                for index, text in enumerate(reply.messages):
+                    if index:
+                        options = self.settings.chat
+                        delay = max(
+                            options.bubble_min_seconds,
+                            min(
+                                options.bubble_max_seconds,
+                                options.bubble_base_seconds
+                                + len(text) * options.bubble_per_character
+                                + random.gauss(mu = 0, sigma = options.bubble_jitter_seconds),
+                            ),
+                        )
+                        await asyncio.sleep(delay = delay)
+                    result = self.store.publish(
+                        task_id = task_id, generation = generation, index = index, text = text
+                    )
+                    if result == 'paused':
+                        return
+                    if result == 'reorganize':
+                        reorganize = True
+                        break
+                    self.signals.notify(account_id = task.account_id)
+                if reorganize:
+                    self.signals.set_typing(
+                        account_id = task.account_id,
+                        conversation_id = task.conversation_id,
+                        active = False,
+                    )
+                    await self.merge(task_id = task_id, after = context['observed_until'])
+                    continue
+                self.store.complete(task_id = task_id, decision = reply.next_action.model_dump())
+                return
+        except ModelFailure as error:
+            self.store.fail(task_id = task_id, error = str(error))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.store.fail(task_id = task_id, error = '内部执行失败')
+            raise
+        finally:
+            self.signals.set_typing(
+                account_id = task.account_id, conversation_id = task.conversation_id, active = False
+            )

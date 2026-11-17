@@ -6,10 +6,10 @@ from pathlib import Path
 
 import uvicorn
 
-from aichat.accounts import Accounts
-from aichat.app import LoginRequest, ProfilePatch
+from aichat.modules.accounts import Accounts
+from aichat.api.accounts import LoginRequest, ProfilePatch
 from aichat.config import Settings
-from aichat.storage import Database
+from aichat.storage.database import Database
 
 
 def main() -> None:

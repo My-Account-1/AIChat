@@ -1,0 +1,57 @@
+env_file = '../.env'
+
+[server]
+host = '0.0.0.0'
+port = 18081
+data_dir = '../data'
+
+[chat]
+quiet_seconds = 1
+merge_max_seconds = 4
+recent_token_budget = 6000
+max_parallel_roles = 3
+request_timeout_seconds = 90
+tool_round_limit = 4
+decision_attempts = 2
+bubble_base_seconds = 0.45
+bubble_per_character = 0.015
+bubble_jitter_seconds = 0.2
+bubble_min_seconds = 0.3
+bubble_max_seconds = 3.5
+revocation_wait_seconds = 3
+
+[[models]]
+id = 'deepseek-flash'
+name = 'DeepSeek Flash'
+model = 'deepseek-flash'
+base_url = 'https://api.deepseek.com'
+api_key_env = 'DEEPSEEK_API_KEY'
+protocol = 'deepseek'
+thinking = false
+max_tokens = 1536
+capabilities = ['text', 'search', 'read_url', 'vision']
+[models.price]
+version = '2026-11-18-configured-peak'
+currency = 'CNY'
+input_per_million = 2
+cached_input_per_million = 0.04
+output_per_million = 8
+search_per_request = 0.005
+fetch_per_request = 0.005
+
+[[models]]
+id = 'deepseek-pro'
+name = 'DeepSeek Pro'
+model = 'deepseek-v4-pro'
+base_url = 'https://api.deepseek.com'
+api_key_env = 'DEEPSEEK_API_KEY'
+protocol = 'deepseek'
+thinking = false
+max_tokens = 1536
+capabilities = ['text']
+[models.price]
+version = '2026-11-18-configured-peak'
+currency = 'CNY'
+input_per_million = 9
+cached_input_per_million = 0.3
+output_per_million = 27

@@ -11,9 +11,9 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 
 from aichat.config import ServerOptions
-from aichat.storage import Database
-from aichat.sync import emit
-from aichat.tables import Account, DeviceSession
+from aichat.storage.database import Database
+from aichat.modules.sync import emit
+from aichat.storage.tables import Account, DeviceSession
 
 
 class AccountError(Exception):
@@ -33,7 +33,10 @@ def password_hash(*, password: str, salt: bytes | None = None) -> str:
 
 def profile(account: Account) -> dict:
     """生成可同步的公开资料。"""
-    return {key: getattr(account, key) for key in ('id', 'username', 'nickname', 'avatar', 'timezone', 'created_at')}
+    return {
+        key: getattr(account, key)
+        for key in ('id', 'username', 'nickname', 'avatar', 'timezone', 'created_at')
+    }
 
 
 class Accounts:
@@ -45,11 +48,24 @@ class Accounts:
 
     def create(self, *, username: str, password: str, nickname: str) -> str:
         """创建独立账号并发布首个资料事件。"""
-        account = Account(id = str(uuid4()), username = username, password_hash = password_hash(password = password), nickname = nickname, timezone = 'Asia/Shanghai', created_at = datetime.now(tz = timezone.utc).isoformat())
+        account = Account(
+            id = str(uuid4()),
+            username = username,
+            password_hash = password_hash(password = password),
+            nickname = nickname,
+            timezone = 'Asia/Shanghai',
+            created_at = datetime.now(tz = timezone.utc).isoformat(),
+        )
         try:
             with self.database.session(write = True) as session:
                 session.add(instance = account)
-                emit(session = session, account_id = account.id, kind = 'profile.upsert', entity_id = account.id, payload = profile(account))
+                emit(
+                    session = session,
+                    account_id = account.id,
+                    kind = 'profile.upsert',
+                    entity_id = account.id,
+                    payload = profile(account),
+                )
         except IntegrityError as error:
             raise AccountError(message = '账号已存在') from error
         return account.id
@@ -64,7 +80,12 @@ class Accounts:
                 failure = AccountError(message = '账号或密码错误', status = 401)
             elif account.locked_until > time.time():
                 failure = AccountError(message = '请稍后再试', status = 429)
-            elif not hmac.compare_digest(password_hash(password = password, salt = bytes.fromhex(account.password_hash.split(':')[0])), account.password_hash):
+            elif not hmac.compare_digest(
+                password_hash(
+                    password = password, salt = bytes.fromhex(account.password_hash.split(':')[0])
+                ),
+                account.password_hash,
+            ):
                 account.login_failures += 1
                 if account.login_failures >= self.options.login_attempts:
                     account.locked_until = time.time() + self.options.login_cooldown_seconds
@@ -74,8 +95,19 @@ class Accounts:
                 token = secrets.token_urlsafe(nbytes = 32)
                 account.login_failures = 0
                 account.locked_until = 0
-                session.execute(statement = delete(DeviceSession).where(DeviceSession.account_id == account.id, DeviceSession.device_id == device_id))
-                session.add(instance = DeviceSession(token_hash = hashlib.sha256(token.encode()).hexdigest(), account_id = account.id, device_id = device_id, expires_at = time.time() + self.options.session_days * 86400))
+                session.execute(
+                    statement = delete(DeviceSession).where(
+                        DeviceSession.account_id == account.id, DeviceSession.device_id == device_id
+                    )
+                )
+                session.add(
+                    instance = DeviceSession(
+                        token_hash = hashlib.sha256(token.encode()).hexdigest(),
+                        account_id = account.id,
+                        device_id = device_id,
+                        expires_at = time.time() + self.options.session_days * 86400,
+                    )
+                )
                 result = {'token': token, 'account': profile(account)}
         if failure:
             raise failure
@@ -84,14 +116,20 @@ class Accounts:
     def authenticate(self, *, token: str) -> str:
         """只按服务端会话归属确定当前账号。"""
         with self.database.session() as session:
-            value = session.get(entity = DeviceSession, ident = hashlib.sha256(token.encode()).hexdigest())
+            value = session.get(
+                entity = DeviceSession, ident = hashlib.sha256(token.encode()).hexdigest()
+            )
             if value is None or value.expires_at <= time.time():
                 raise AccountError(message = '请重新登录', status = 401)
             return value.account_id
 
     def logout(self, *, token: str) -> None:
         with self.database.session(write = True) as session:
-            session.execute(statement = delete(DeviceSession).where(DeviceSession.token_hash == hashlib.sha256(token.encode()).hexdigest()))
+            session.execute(
+                statement = delete(DeviceSession).where(
+                    DeviceSession.token_hash == hashlib.sha256(token.encode()).hexdigest()
+                )
+            )
 
     def update(self, *, account_id: str, changes: dict) -> dict:
         """只写入此次提交字段，保留其他设备修改的字段。"""
@@ -100,7 +138,13 @@ class Accounts:
             for name, value in changes.items():
                 setattr(account, name, value)
             value = profile(account)
-            emit(session = session, account_id = account_id, kind = 'profile.upsert', entity_id = account_id, payload = value)
+            emit(
+                session = session,
+                account_id = account_id,
+                kind = 'profile.upsert',
+                entity_id = account_id,
+                payload = value,
+            )
             return value
 
     def get(self, *, account_id: str) -> dict:

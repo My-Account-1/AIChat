@@ -1,0 +1,227 @@
+"""准备材料与角色表达的固定双阶段执行。"""
+
+import json
+from dataclasses import dataclass
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from pydantic import ValidationError
+
+from aichat.adapters.chat_completions import CompletionGateway, ModelFailure
+from aichat.config import ModelService, Settings
+from aichat.modules.schemas import NextAction, ReplyMessages, ReplyResult
+
+PREPARE_PROMPT = '''你负责交流前的准备。梳理已知事实、来源、未知之处、需要核实的信息和关系背景。
+根据本轮需求使用工具。个人经历以正式聊天记录为依据；未发布参考仅供组织剩余表达。
+输出简短准备材料，不代写完整聊天回复，不把猜测当作既成经历。'''
+
+REPLY_PROMPT = '''你以角色身份与对方自然交流，保持人设、关系和当下情绪。准备资料用于判断事实，表达由你自己决定。
+正式聊天记录是已经发生的交流；未发布参考属于内部草稿。衔接已发送内容，避免重复已经说过的话。
+输出 JSON 对象：messages 是按顺序发送的短消息字符串数组，可以为空以表达沉默。
+必须同时给出 next_action：kind 为 continue、wait、end 之一。
+continue 要有 delay_seconds 和 intent，表示之后重新判断是否继续；wait 可给超时秒数和意图；end 表示结束当前交流。
+这些决定不等于预先写好下次消息。人物称呼使用名字，用户侧备注不是角色自己的名字。
+示例：{"messages":["好呀","那就这么说定了"],"next_action":{"kind":"wait","intent":"等待回应"}}。'''
+
+
+@dataclass(frozen = True)
+class Preparation:
+    """本轮资料与可原样续接的供应商消息。"""
+
+    text: str
+    messages: list[dict]
+
+
+def history_messages(*, context: dict) -> list[dict]:
+    return [
+        {
+            'role': 'assistant' if message['sender_kind'] == 'role' else 'user',
+            'content': f"[{message['created_at']}] {message['sender_name']}：{message['text']}",
+        }
+        for message in context['messages']
+    ]
+
+
+def character_context(*, context: dict) -> str:
+    snapshot = context['snapshot']
+    role = snapshot['role']
+    return json.dumps(
+        obj = {
+            '角色': {
+                '昵称': role['nickname'],
+                '设定': role['persona'],
+                '曾用昵称': snapshot['aliases'],
+                '身份关联': snapshot['role_id'],
+            },
+            '对话者': snapshot['user'],
+            '添加时间': snapshot['added_at'],
+            '共同群聊数量': snapshot['common_group_count'],
+            '当前场景': '与用户私聊',
+            '尚未发布的内部参考': context['unpublished_reference'],
+        },
+        ensure_ascii = False,
+    )
+
+
+class ReplyEngine:
+    """准备可使用工具，回复独立配置并校验内容与下一步。"""
+
+    def __init__(self, *, gateway: CompletionGateway, settings: Settings) -> None:
+        self.gateway = gateway
+        self.settings = settings
+
+    def model(self, *, context: dict, stage: str) -> ModelService:
+        role = context['snapshot']['role']
+        stored = context['snapshot']['models'][role[f'{stage}_model']]
+        return ModelService.model_validate(obj = stored)
+
+    async def prepare(
+        self, *, task_id: str, account_id: str, context: dict, previous: Preparation | None = None
+    ) -> Preparation:
+        model = self.model(context = context, stage = 'prepare')
+        role = context['snapshot']['role']
+        local_tools = [
+            {
+                'type': 'function',
+                'function': {
+                    'name': 'relationship',
+                    'description': '查询与当前对话者的添加时间、共同群数量与列表',
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {},
+                        'additionalProperties': False,
+                    },
+                },
+            },
+            {
+                'type': 'function',
+                'function': {
+                    'name': 'current_time',
+                    'description': '查询对话者时区的当前日期时间',
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {},
+                        'additionalProperties': False,
+                    },
+                },
+            },
+        ]
+        tools = list(local_tools)
+        if model.protocol == 'deepseek' and role['search_enabled']:
+            tools.append({'type': 'deepseek_web_search'})
+        if model.protocol == 'deepseek' and role['read_url_enabled']:
+            tools.append({'type': 'deepseek_read_url'})
+        if previous is None:
+            messages = [
+                {
+                    'role': 'system',
+                    'content': PREPARE_PROMPT + '\n' + character_context(context = context),
+                },
+                *history_messages(context = context),
+                {'role': 'user', 'content': '请准备本轮交流资料，按需核实。'},
+            ]
+        else:
+            messages = [
+                *previous.messages,
+                {
+                    'role': 'user',
+                    'content': '交流有新内容，请补充准备资料：\n'
+                    + json.dumps(obj = context['messages'], ensure_ascii = False),
+                },
+            ]
+        for _ in range(self.settings.chat.tool_round_limit):
+            message = await self.gateway.complete(
+                task_id = task_id,
+                account_id = account_id,
+                model = model,
+                stage = 'prepare',
+                messages = messages,
+                tools = tools,
+            )
+            messages.append(message)
+            calls = message.get('tool_calls', [])
+            if not calls:
+                text = message.get('content') or ''
+                if not text.strip():
+                    raise ModelFailure('准备材料为空')
+                if message.get('annotations'):
+                    text += '\n来源：' + json.dumps(obj = message['annotations'], ensure_ascii = False)
+                return Preparation(text = text, messages = messages)
+            for call in calls:
+                name = call['function']['name']
+                if name == 'relationship':
+                    result = {
+                        'added_at': context['snapshot']['added_at'],
+                        'common_group_count': 0,
+                        'common_groups': [],
+                    }
+                elif name == 'current_time':
+                    result = {
+                        'now': datetime.now(
+                            tz = ZoneInfo(key = context['snapshot']['user']['timezone'])
+                        ).isoformat()
+                    }
+                else:
+                    result = {'error': '未知工具'}
+                messages.append(
+                    {
+                        'role': 'tool',
+                        'tool_call_id': call['id'],
+                        'content': json.dumps(obj = result, ensure_ascii = False),
+                    }
+                )
+        raise ModelFailure('准备工具回合达到上限')
+
+    async def reply(
+        self, *, task_id: str, account_id: str, context: dict, preparation: Preparation
+    ) -> ReplyResult:
+        model = self.model(context = context, stage = 'reply')
+        messages = [
+            {'role': 'system', 'content': REPLY_PROMPT + '\n' + character_context(context = context)},
+            *history_messages(context = context),
+            {
+                'role': 'user',
+                'content': '本轮内部准备材料：\n' + preparation.text + '\n请以角色口吻回复 JSON。',
+            },
+        ]
+        result = await self.gateway.complete(
+            task_id = task_id,
+            account_id = account_id,
+            model = model,
+            stage = 'reply',
+            messages = messages,
+            json_mode = True,
+        )
+        messages.append(result)
+        try:
+            payload = json.loads(s = result.get('content') or '')
+            bubbles = ReplyMessages.model_validate(obj = payload)
+        except (ValueError, ValidationError) as error:
+            raise ModelFailure('回复消息格式无效') from error
+        for attempt in range(self.settings.chat.decision_attempts + 1):
+            try:
+                decision = NextAction.model_validate(obj = payload.get('next_action'))
+                return ReplyResult(messages = bubbles.messages, next_action = decision)
+            except ValidationError:
+                if attempt == self.settings.chat.decision_attempts:
+                    break
+                messages.append(
+                    {
+                        'role': 'user',
+                        'content': '已保留 messages，无需再次生成。只补充有效 JSON：{"next_action":{"kind":"wait","intent":"等待回应"}}；如选择 continue 必须包含 delay_seconds 和 intent。',
+                    }
+                )
+                repair = await self.gateway.complete(
+                    task_id = task_id,
+                    account_id = account_id,
+                    model = model,
+                    stage = 'decision',
+                    messages = messages,
+                    json_mode = True,
+                )
+                messages.append(repair)
+                try:
+                    payload = json.loads(s = repair.get('content') or '')
+                except ValueError:
+                    payload = {}
+        raise ModelFailure('下一步决策未能通过校验')
