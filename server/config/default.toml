@@ -1,0 +1,14 @@
+[server]
+host = '127.0.0.1'
+port = 8000
+data_dir = '../data'
+session_days = 30
+sync_page_size = 100
+heartbeat_seconds = 20
+login_attempts = 5
+login_cooldown_seconds = 60
+
+[catalog]
+models = []
+speech_to_text = []
+text_to_speech = []

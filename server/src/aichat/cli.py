@@ -1,0 +1,47 @@
+"""部署启动和管理员账号命令。"""
+
+import argparse
+from getpass import getpass
+from pathlib import Path
+
+import uvicorn
+
+from aichat.accounts import Accounts
+from aichat.app import LoginRequest
+from aichat.config import Settings
+from aichat.storage import Database
+
+
+def main() -> None:
+    """密码通过交互输入，避免进入命令历史或进程参数。"""
+    parser = argparse.ArgumentParser(description = 'AIChat server')
+    parser.add_argument('--config', type = Path, default = Path('config/default.toml'))
+    commands = parser.add_subparsers(dest = 'command', required = True)
+    commands.add_parser(name = 'serve')
+    create = commands.add_parser(name = 'create-account')
+    create.add_argument('--username', required = True)
+    create.add_argument('--nickname', required = True)
+    arguments = parser.parse_args()
+    settings = Settings.load(path = arguments.config)
+    if arguments.command == 'create-account':
+        password = getpass(prompt = 'Password: ')
+        if password != getpass(prompt = 'Confirm password: '):
+            parser.error(message = 'Passwords do not match')
+        LoginRequest(username = arguments.username, password = password, device_id = 'administrator')
+        account_id = Accounts(
+            database = Database(directory = settings.server.data_dir),
+            options = settings.server,
+        ).create(username = arguments.username, password = password, nickname = arguments.nickname)
+        print(account_id)
+    else:
+        from aichat.app import create_app
+        uvicorn.run(
+            app = create_app(settings = settings),
+            host = settings.server.host,
+            port = settings.server.port,
+            workers = 1,
+        )
+
+
+if __name__ == '__main__':
+    main()
