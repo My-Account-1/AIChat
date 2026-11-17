@@ -72,7 +72,9 @@ class ReplyEngine:
 
     def model(self, *, context: dict, stage: str) -> ModelService:
         role = context['snapshot']['role']
-        stored = context['snapshot']['models'][role[f'{stage}_model']]
+        stored = context['snapshot']['models'].get(role[f'{stage}_model'])
+        if stored is None:
+            raise ModelFailure('当前角色的模型已从服务目录移除，请修改好友设置')
         return ModelService.model_validate(obj = stored)
 
     async def prepare(

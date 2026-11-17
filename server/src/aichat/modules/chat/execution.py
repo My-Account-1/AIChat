@@ -7,8 +7,8 @@ import time
 
 from aichat.adapters.chat_completions import ModelFailure
 from aichat.config import Settings
-from aichat.modules.conversations import ChatStore
-from aichat.modules.replies import ReplyEngine
+from aichat.modules.chat.tasks import ReplyStore
+from aichat.modules.chat.replies import ReplyEngine
 from aichat.modules.sync import LiveSignals
 
 logger = logging.getLogger(__name__)
@@ -18,7 +18,7 @@ class ReplyWorker:
     """同角色串行、不同角色受控并发；任务输入始终留在数据库中。"""
 
     def __init__(
-        self, *, store: ChatStore, engine: ReplyEngine, settings: Settings, signals: LiveSignals
+        self, *, store: ReplyStore, engine: ReplyEngine, settings: Settings, signals: LiveSignals
     ) -> None:
         self.store = store
         self.engine = engine

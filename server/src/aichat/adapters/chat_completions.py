@@ -1,13 +1,13 @@
 """Chat Completions 协议与供应商用量记录。"""
 
 import os
+from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import uuid4
 
 import httpx
 
 from aichat.config import ModelService
-from aichat.modules.conversations import now_text
 from aichat.storage.database import Database
 from aichat.storage.tables import ModelCall
 
@@ -95,7 +95,7 @@ class CompletionGateway:
                     model_snapshot = model.model_dump(mode = 'json'),
                     request = request,
                     status = 'calling',
-                    created_at = now_text(),
+                    created_at = datetime.now(tz = UTC).isoformat(),
                 )
             )
         try:

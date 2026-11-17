@@ -13,9 +13,10 @@ from aichat.api.dependencies import Services
 from aichat.config import Settings
 from aichat.modules.accounts import AccountError, Accounts
 from aichat.modules.characters import Characters
-from aichat.modules.conversations import ChatStore
-from aichat.modules.execution import ReplyWorker
-from aichat.modules.replies import ReplyEngine
+from aichat.modules.chat.conversations import ChatStore
+from aichat.modules.chat.execution import ReplyWorker
+from aichat.modules.chat.replies import ReplyEngine
+from aichat.modules.chat.tasks import ReplyStore
 from aichat.modules.sync import LiveSignals, SyncLog
 from aichat.storage.database import Database
 
@@ -27,7 +28,8 @@ def create_app(
     actual = settings or Settings.load()
     database = Database(directory = actual.server.data_dir)
     account_module = Accounts(database = database, options = actual.server)
-    store = ChatStore(database = database, options = actual.chat)
+    chat = ChatStore(database = database)
+    store = ReplyStore(chat = chat, options = actual.chat)
     signals = LiveSignals()
     client = completion_client or httpx.AsyncClient(timeout = actual.chat.request_timeout_seconds)
     engine = ReplyEngine(
@@ -50,8 +52,8 @@ def create_app(
     app.state.services = Services(
         settings = actual,
         accounts = account_module,
-        characters = Characters(database = database, settings = actual, chat = store),
-        chat = store,
+        characters = Characters(database = database, settings = actual, chat = chat),
+        chat = chat,
         sync = SyncLog(database = database, page_size = actual.server.sync_page_size),
         signals = signals,
         server_id = database.server_id,

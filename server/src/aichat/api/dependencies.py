@@ -9,7 +9,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from aichat.config import Settings
 from aichat.modules.accounts import Accounts
 from aichat.modules.characters import Characters
-from aichat.modules.conversations import ChatStore
+from aichat.modules.chat.conversations import ChatStore
 from aichat.modules.sync import LiveSignals, SyncLog
 
 

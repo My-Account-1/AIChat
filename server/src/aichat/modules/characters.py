@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from aichat.modules.accounts import AccountError
 from aichat.modules.schemas import RoleConfig, RoleWrite
-from aichat.modules.conversations import ChatStore, now_text
+from aichat.modules.chat.conversations import ChatStore, now_text
 from aichat.config import Settings
 from aichat.storage.database import Database
 from aichat.modules.sync import emit

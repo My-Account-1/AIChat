@@ -1,16 +1,19 @@
-"""文本事实、任务输入归属与原子发布。"""
+"""回复任务认领、生成轮次与幂等发布。"""
 
 import math
 import time
-from datetime import datetime, timezone
 from uuid import UUID, uuid4, uuid5
 
 from sqlalchemy import func, select, update
-from sqlalchemy.orm import Session
 
-from aichat.modules.accounts import AccountError
 from aichat.config import ChatOptions
-from aichat.storage.database import Database
+from aichat.modules.chat.conversations import (
+    ACTIVE,
+    ChatStore,
+    message_payload,
+    now_text,
+    pending_messages,
+)
 from aichat.modules.sync import emit
 from aichat.storage.tables import (
     Account,
@@ -25,239 +28,19 @@ from aichat.storage.tables import (
     TaskInput,
 )
 
-ACTIVE = ('queued', 'preparing', 'replying', 'publishing')
-
-
-def now_text() -> str:
-    return datetime.now(tz = timezone.utc).isoformat()
-
-
-def message_payload(message: Message) -> dict:
-    return {
-        name: getattr(message, name)
-        for name in (
-            'id',
-            'seq',
-            'conversation_id',
-            'sender_id',
-            'sender_kind',
-            'sender_name',
-            'text',
-            'created_at',
-        )
-    }
-
 
 def estimate_tokens(*, text: str) -> int:
     """近期窗口采用中英文估算，实际计费使用供应商用量。"""
     return math.ceil(sum(1 if ord(character) > 127 else 0.35 for character in text))
 
 
-def pending_messages(*, conversation_id: str):
-    return select(Message).where(
-        Message.conversation_id == conversation_id,
-        Message.sender_kind == 'user',
-        Message.handled_by.is_(None),
-    )
+class ReplyStore:
+    """管理已入队任务与实际发布，复用会话投影与输入规则。"""
 
-
-class ChatStore:
-    """写入、输入认领、分段发布和恢复共用持久事务。"""
-
-    def __init__(self, *, database: Database, options: ChatOptions) -> None:
-        self.database = database
+    def __init__(self, *, chat: ChatStore, options: ChatOptions) -> None:
+        self.chat = chat
+        self.database = chat.database
         self.options = options
-
-    def conversation(
-        self, *, session: Session, conversation_id: str, account_id: str
-    ) -> Conversation:
-        conversation = session.scalar(
-            statement = select(Conversation).where(
-                Conversation.id == conversation_id, Conversation.account_id == account_id
-            )
-        )
-        if conversation is None:
-            raise AccountError(message = '会话不存在', status = 404)
-        return conversation
-
-    def emit_conversation(self, *, session: Session, conversation_id: str) -> dict:
-        session.flush()
-        conversation = session.get(entity = Conversation, ident = conversation_id)
-        role = session.get(entity = Role, ident = conversation.role_id)
-        last = session.scalar(
-            statement = select(Message)
-            .where(Message.conversation_id == conversation_id)
-            .order_by(Message.seq.desc())
-            .limit(1)
-        )
-        unread = session.scalar(
-            statement = select(func.count())
-            .select_from(Message)
-            .where(
-                Message.conversation_id == conversation_id,
-                Message.sender_kind == 'role',
-                Message.seq > conversation.read_seq,
-            )
-        )
-        value = {
-            'id': conversation.id,
-            'role_id': conversation.role_id,
-            'state': role.state,
-            'read_seq': conversation.read_seq,
-            'unread': unread,
-            'last_text': last.text if last else '',
-            'last_seq': last.seq if last else 0,
-            'last_at': last.created_at if last else role.added_at,
-            'reply_error': conversation.reply_error,
-        }
-        emit(
-            session = session,
-            account_id = conversation.account_id,
-            kind = 'conversation.upsert',
-            entity_id = conversation_id,
-            payload = value,
-        )
-        return value
-
-    def ensure_task(self, *, session: Session, conversation: Conversation) -> None:
-        active = session.scalar(
-            statement = select(ReplyTask.id).where(
-                ReplyTask.role_id == conversation.role_id, ReplyTask.status.in_(ACTIVE)
-            )
-        )
-        pending = session.scalar(
-            statement = pending_messages(conversation_id = conversation.id).limit(1)
-        )
-        role = session.get(entity = Role, ident = conversation.role_id)
-        if active is None and pending is not None and role.state == 'active':
-            session.add(
-                instance = ReplyTask(
-                    id = str(uuid4()),
-                    account_id = conversation.account_id,
-                    role_id = role.id,
-                    conversation_id = conversation.id,
-                    status = 'queued',
-                    created_at = time.time(),
-                )
-            )
-
-    def relationship_changed(self, *, session: Session, role: Role) -> None:
-        """停用在事务内撤销发布资格，恢复只重新判断用户待处理输入。"""
-        if role.state == 'active':
-            self.ensure_task(
-                session = session,
-                conversation = session.get(entity = Conversation, ident = role.conversation_id),
-            )
-        else:
-            session.execute(
-                statement = update(ReplyTask)
-                .where(ReplyTask.role_id == role.id, ReplyTask.status.in_(ACTIVE))
-                .values(status = 'paused')
-            )
-            session.execute(
-                statement = update(Appointment)
-                .where(Appointment.role_id == role.id, Appointment.status == 'scheduled')
-                .values(status = 'cancelled')
-            )
-        self.emit_conversation(session = session, conversation_id = role.conversation_id)
-
-    def send(self, *, account_id: str, conversation_id: str, message_id: str, text: str) -> dict:
-        """同一消息 ID 重试返回已发布事实，不再触发第二个输入。"""
-        with self.database.session(write = True) as session:
-            conversation = self.conversation(
-                session = session, conversation_id = conversation_id, account_id = account_id
-            )
-            existing = session.scalar(
-                statement = select(Message).where(
-                    Message.account_id == account_id, Message.id == message_id
-                )
-            )
-            if existing is not None:
-                if existing.conversation_id != conversation_id or existing.text != text:
-                    raise AccountError(message = '消息重试内容不一致', status = 409)
-                return message_payload(existing)
-            if session.get(entity = Role, ident = conversation.role_id).state != 'active':
-                raise AccountError(message = '当前联系已停用', status = 409)
-            name = session.get(entity = Account, ident = account_id).nickname
-            message = Message(
-                id = message_id,
-                account_id = account_id,
-                conversation_id = conversation_id,
-                sender_id = account_id,
-                sender_kind = 'user',
-                sender_name = name,
-                text = text,
-                created_at = now_text(),
-                received_at = time.time(),
-            )
-            session.add(instance = message)
-            session.flush()
-            value = message_payload(message)
-            emit(
-                session = session,
-                account_id = account_id,
-                kind = 'message.upsert',
-                entity_id = message_id,
-                payload = value,
-            )
-            session.execute(
-                statement = update(Appointment)
-                .where(
-                    Appointment.conversation_id == conversation_id,
-                    Appointment.status == 'scheduled',
-                )
-                .values(status = 'cancelled')
-            )
-            conversation.reply_error = None
-            self.ensure_task(session = session, conversation = conversation)
-            self.emit_conversation(session = session, conversation_id = conversation_id)
-            return value
-
-    def history(
-        self, *, account_id: str, conversation_id: str, before: int | None = None, limit: int = 100
-    ) -> list[dict]:
-        with self.database.session() as session:
-            conversation = self.conversation(
-                session = session, conversation_id = conversation_id, account_id = account_id
-            )
-            if session.get(entity = Role, ident = conversation.role_id).state == 'revoked':
-                raise AccountError(message = '该账号已注销', status = 410)
-            rows = list(
-                session.scalars(
-                    statement = select(Message)
-                    .where(
-                        Message.conversation_id == conversation_id,
-                        Message.seq < (before or 9223372036854775807),
-                    )
-                    .order_by(Message.seq.desc())
-                    .limit(limit)
-                )
-            )
-            return [message_payload(row) for row in reversed(rows)]
-
-    def mark_read(self, *, account_id: str, conversation_id: str, seq: int) -> dict:
-        with self.database.session(write = True) as session:
-            conversation = self.conversation(
-                session = session, conversation_id = conversation_id, account_id = account_id
-            )
-            latest = session.scalar(
-                statement = select(func.coalesce(func.max(Message.seq), 0)).where(
-                    Message.conversation_id == conversation_id
-                )
-            )
-            conversation.read_seq = max(conversation.read_seq, min(seq, latest))
-            return self.emit_conversation(session = session, conversation_id = conversation_id)
-
-    def retry(self, *, account_id: str, conversation_id: str) -> None:
-        with self.database.session(write = True) as session:
-            conversation = self.conversation(
-                session = session, conversation_id = conversation_id, account_id = account_id
-            )
-            if session.get(entity = Role, ident = conversation.role_id).state != 'active':
-                raise AccountError(message = '当前联系已停用', status = 409)
-            self.ensure_task(session = session, conversation = conversation)
-            conversation.reply_error = None
-            self.emit_conversation(session = session, conversation_id = conversation_id)
 
     def recover(self) -> None:
         """保留已发布事实，对未完成回合重新组织；在途调用标记结果不确定。"""
@@ -360,6 +143,17 @@ class ChatStore:
                 used += size
             cutoff = selected[-1].seq if selected else task.input_until
             selected_ids = {row.id for row in selected}
+            published = list(
+                session.scalars(
+                    statement = select(Message)
+                    .where(Message.task_id == task_id)
+                    .order_by(Message.seq)
+                )
+            )
+            # 重组和重启续接以本任务已经说过的话为准。
+            selected.extend(published)
+            selected_ids.update(row.id for row in published)
+            used += sum(estimate_tokens(text = row.text) for row in published)
             recent = session.scalars(
                 statement = select(Message)
                 .where(Message.conversation_id == task.conversation_id)
@@ -492,7 +286,7 @@ class ChatStore:
             round_record = session.get(entity = ReplyRound, ident = (task_id, generation))
             round_record.published = max(round_record.published, index + 1)
             task.protect_first = False
-            self.emit_conversation(session = session, conversation_id = task.conversation_id)
+            self.chat.emit_conversation(session = session, conversation_id = task.conversation_id)
             return 'published'
 
     def complete(self, *, task_id: str, decision: dict) -> None:
@@ -530,7 +324,7 @@ class ChatStore:
                     status = 'cancelled' if pending else 'scheduled',
                 )
             )
-            self.ensure_task(
+            self.chat.ensure_task(
                 session = session,
                 conversation = session.get(entity = Conversation, ident = task.conversation_id),
             )
@@ -545,4 +339,4 @@ class ChatStore:
             session.get(entity = Conversation, ident = task.conversation_id).reply_error = (
                 '回复暂未完成，请重试'
             )
-            self.emit_conversation(session = session, conversation_id = task.conversation_id)
+            self.chat.emit_conversation(session = session, conversation_id = task.conversation_id)
