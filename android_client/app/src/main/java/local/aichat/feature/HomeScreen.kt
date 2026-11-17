@@ -119,7 +119,8 @@ internal fun HomePage(
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        shortTime(conversation.lastAt),
+                                        messageTime(conversation.lastAt),
+                                        modifier = Modifier.padding(start = 8.dp),
                                         fontSize = 11.sp,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -165,7 +166,7 @@ internal fun HomePage(
                             modifier =
                                 Modifier.fillMaxWidth()
                                     .clickable { open(friend.id, false) }
-                                    .padding(16.dp),
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Avatar(size = 42, imageData = friend.avatar)
@@ -173,10 +174,13 @@ internal fun HomePage(
                                 friend.displayName,
                                 Modifier.weight(1f).padding(start = 16.dp),
                                 fontSize = 17.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                             if (friend.state == "inactive")
                                 Text(
                                     "已停用",
+                                    modifier = Modifier.padding(start = 8.dp),
                                     fontSize = 13.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )

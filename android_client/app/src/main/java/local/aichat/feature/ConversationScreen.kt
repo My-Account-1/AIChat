@@ -6,6 +6,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.*
@@ -15,8 +16,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.time.Duration
+import java.time.LocalDate
 import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -26,10 +33,17 @@ import local.aichat.data.ChatMessage
 import local.aichat.data.Friend
 import local.aichat.ui.*
 
-internal fun shortTime(value: String): String =
-    OffsetDateTime.parse(value)
-        .atZoneSameInstant(ZoneId.systemDefault())
-        .format(DateTimeFormatter.ofPattern("HH:mm"))
+/** 以设备的本地日期区分当天和跨日的消息。 */
+internal fun messageTime(value: String, includeTime: Boolean = false): String {
+    val local = OffsetDateTime.parse(value).atZoneSameInstant(ZoneId.systemDefault())
+    val today = LocalDate.now()
+    return when {
+        local.toLocalDate() == today -> local.format(DateTimeFormatter.ofPattern("HH:mm"))
+        includeTime -> local.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+        local.toLocalDate() == today.minusDays(1) -> "昨天"
+        else -> local.format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
+    }
+}
 
 internal fun shortDate(value: String): String =
     OffsetDateTime.parse(value)
@@ -68,7 +82,12 @@ internal fun ConversationPage(
             Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
         }
         Column(Modifier.weight(1f)) {
-            Text(friend.displayName, fontSize = 18.sp)
+            Text(
+                friend.displayName,
+                fontSize = 18.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (conversationId in state.typing && friend.state == "active")
                 Text(
                     "对方正在输入…",
@@ -106,28 +125,31 @@ internal fun ConversationPage(
                 val older = displayed.getOrNull(index + 1)
                 val timestamp =
                     older == null ||
-                        java.time.Duration.between(
+                        Duration.between(
                                 OffsetDateTime.parse(older.createdAt),
                                 OffsetDateTime.parse(message.createdAt),
                             )
                             .toMinutes() >= 5
-                if (timestamp)
-                    Box(
-                        Modifier.fillMaxWidth().padding(vertical = 14.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            shortTime(message.createdAt),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontSize = 12.sp,
-                        )
+                Column {
+                    if (timestamp) {
+                        Box(
+                            Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                messageTime(message.createdAt, includeTime = true),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontSize = 12.sp,
+                            )
+                        }
                     }
-                MessageRow(
-                    state = state,
-                    friend = friend,
-                    message = message,
-                    retry = { model.retryMessage(message.id) },
-                )
+                    MessageRow(
+                        state = state,
+                        friend = friend,
+                        message = message,
+                        retry = { model.retryMessage(message.id) },
+                    )
+                }
             }
         }
         summary?.replyError?.let { error ->
@@ -149,43 +171,60 @@ internal fun ConversationPage(
                 }
             }
         }
-        Row(
-            Modifier.fillMaxWidth()
-                .background(Color(0xFFF7F7F7))
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.Bottom,
-        ) {
-            OutlinedTextField(
-                value = text,
-                onValueChange = {
+        if (friend.state == "active") {
+            MessageComposer(
+                text = text,
+                change = {
                     text = it.take(8000)
                     model.draft(conversationId, text)
                 },
-                enabled = friend.state == "active",
-                modifier = Modifier.weight(1f),
-                maxLines = 5,
-                shape = RoundedCornerShape(6.dp),
-                colors =
-                    OutlinedTextFieldDefaults.colors(
-                        unfocusedBorderColor = Color.Transparent,
-                        focusedBorderColor = Color.Transparent,
-                        unfocusedContainerColor = Color.White,
-                        focusedContainerColor = Color.White,
-                    ),
-            )
-            Spacer(Modifier.width(10.dp))
-            Button(
-                onClick = {
+                send = {
                     val value = text
                     text = ""
                     model.send(conversationId, value)
                 },
-                enabled = text.isNotBlank() && friend.state == "active",
-                modifier = Modifier.height(52.dp),
-                shape = RoundedCornerShape(6.dp),
-            ) {
-                Text("发送")
-            }
+            )
+        }
+    }
+}
+
+@Composable
+private fun MessageComposer(text: String, change: (String) -> Unit, send: () -> Unit) {
+    HorizontalDivider(thickness = 0.5.dp)
+    Row(
+        Modifier.fillMaxWidth()
+            .background(Color(0xFFF7F7F7))
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.Bottom,
+    ) {
+        BasicTextField(
+            value = text,
+            onValueChange = change,
+            modifier = Modifier.weight(1f).semantics { contentDescription = "消息" },
+            textStyle = MaterialTheme.typography.bodyLarge.copy(color = Color(0xFF191919)),
+            cursorBrush = SolidColor(ChatGreen),
+            maxLines = 5,
+            decorationBox = { field ->
+                Box(
+                    Modifier.fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .background(Color.White, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    field()
+                }
+            },
+        )
+        Button(
+            onClick = send,
+            enabled = text.isNotBlank(),
+            modifier = Modifier.height(48.dp),
+            shape = RoundedCornerShape(10.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp),
+        ) {
+            Text("发送")
         }
     }
 }
