@@ -12,6 +12,7 @@ import local.aichat.feature.TabBar
 import local.aichat.feature.accounts.*
 import local.aichat.feature.characters.*
 import local.aichat.feature.chat.ConversationPage
+import local.aichat.feature.memory.MemoryScreen
 import local.aichat.ui.*
 import org.json.JSONObject
 
@@ -23,6 +24,8 @@ internal fun AppNavigation(model: AppViewModel) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var selectedFriend by rememberSaveable { mutableStateOf<String?>(null) }
     var friendReturn by rememberSaveable { mutableStateOf("home") }
+    var chatReturn by rememberSaveable { mutableStateOf("home") }
+    var memoryAnchor by rememberSaveable { mutableStateOf<String?>(null) }
     var serverReturn by rememberSaveable { mutableStateOf("home") }
     var editorMode by rememberSaveable { mutableStateOf("new_role") }
     var editorId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -43,6 +46,12 @@ internal fun AppNavigation(model: AppViewModel) {
             when (route) {
                 "nickname" -> "profile"
                 "friend" -> friendReturn
+                "chat" -> chatReturn
+                "memory" -> {
+                    memoryAnchor = null
+                    chatReturn = "home"
+                    "friend"
+                }
                 "server" -> serverReturn
                 "defaults" -> "settings"
                 "editor" ->
@@ -64,11 +73,13 @@ internal fun AppNavigation(model: AppViewModel) {
         route = "home"
         selectedFriend = null
         friendReturn = "home"
+        chatReturn = "home"
+        memoryAnchor = null
         serverReturn = "home"
         tab = 0
     }
     LaunchedEffect(friend?.state) {
-        if (friend?.state == "revoked" && route in listOf("friend", "chat", "editor"))
+        if (friend?.state == "revoked" && route in listOf("friend", "chat", "editor", "memory"))
             route = "home"
     }
     BackHandler(enabled = route != "home") { back() }
@@ -185,19 +196,39 @@ internal fun AppNavigation(model: AppViewModel) {
                             friend,
                             model,
                             back = { back() },
-                            chat = { route = "chat" },
+                            chat = {
+                                chatReturn = "home"
+                                route = "chat"
+                            },
                             edit = { edit("edit_role", friend.id, friend.config, friend.remark) },
+                            memory = {
+                                memoryAnchor = null
+                                route = "memory"
+                            },
+                        )
+                    route == "memory" && friend != null ->
+                        MemoryScreen(
+                            friend = friend,
+                            anchorId = memoryAnchor,
+                            model = model,
+                            back = { back() },
+                            select = { memoryAnchor = it },
+                            openChat = {
+                                chatReturn = "memory"
+                                route = "chat"
+                            },
                         )
                     route == "chat" && friend != null ->
                         ConversationPage(
                             state,
                             friend,
                             model,
-                            back = { route = "home" },
+                            back = { back() },
                             profile = {
                                 friendReturn = "chat"
                                 route = "friend"
                             },
+                            initialMessageId = if (chatReturn == "memory") memoryAnchor else null,
                         )
                     else ->
                         HomePage(
@@ -210,6 +241,7 @@ internal fun AppNavigation(model: AppViewModel) {
                             open = { id, chatting ->
                                 selectedFriend = id
                                 friendReturn = "home"
+                                chatReturn = "home"
                                 route = if (chatting) "chat" else "friend"
                             },
                         )

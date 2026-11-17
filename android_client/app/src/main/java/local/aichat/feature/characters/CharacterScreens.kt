@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
@@ -19,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -182,6 +184,13 @@ internal fun CharacterEditor(
         rememberSaveable(mode, seed) { mutableStateOf(initial.optBoolean("search_enabled")) }
     var readUrl by
         rememberSaveable(mode, seed) { mutableStateOf(initial.optBoolean("read_url_enabled")) }
+    var budget by
+        rememberSaveable(mode, seed) {
+            mutableStateOf(
+                if (initial.isNull("memory_budget")) ""
+                else initial.getInt("memory_budget").toString()
+            )
+        }
     var avatar by
         remember(mode, seed) {
             mutableStateOf(if (initial.isNull("avatar")) null else initial.optString("avatar"))
@@ -264,6 +273,19 @@ internal fun CharacterEditor(
         ModelPicker("回复模型", reply, available, !state.busy) { reply = it }
         if ("search" in capabilities) SwitchRow("联网搜索", search, !state.busy) { search = it }
         if ("read_url" in capabilities) SwitchRow("网址阅读", readUrl, !state.busy) { readUrl = it }
+        OutlinedTextField(
+            value = budget,
+            onValueChange = { value ->
+                if (value.isEmpty() || value.toIntOrNull()?.let { it in 0..8000 } == true)
+                    budget = value
+            },
+            label = { Text("记忆检索预算（token）") },
+            placeholder = { Text("服务器默认") },
+            enabled = !state.busy,
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        )
         PrimaryButton(
             text = if (mode == "new_role") "添加好友" else "保存",
             busy = state.busy,
@@ -281,7 +303,8 @@ internal fun CharacterEditor(
                         .put("prepare_model", prepare)
                         .put("reply_model", reply)
                         .put("search_enabled", search && "search" in capabilities)
-                        .put("read_url_enabled", readUrl && "read_url" in capabilities),
+                        .put("read_url_enabled", readUrl && "read_url" in capabilities)
+                        .put("memory_budget", budget.toIntOrNull() ?: JSONObject.NULL),
                     remark.trim(),
                 )
             },
@@ -313,6 +336,7 @@ internal fun FriendPage(
     back: () -> Unit,
     chat: () -> Unit,
     edit: () -> Unit,
+    memory: () -> Unit,
 ) {
     var confirmation by remember { mutableStateOf<JSONObject?>(null) }
     var remaining by remember { mutableIntStateOf(0) }
@@ -343,6 +367,7 @@ internal fun FriendPage(
         Spacer(Modifier.height(12.dp))
         SettingRow("添加时间", value = shortDate(friend.addedAt))
         SettingRow("共同群聊", value = "0")
+        SettingRow("记忆", click = memory)
         SettingRow("好友设置", click = edit)
         Row(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 20.dp)) {
             SwitchRow("停用联系", friend.state == "inactive", !state.busy) {

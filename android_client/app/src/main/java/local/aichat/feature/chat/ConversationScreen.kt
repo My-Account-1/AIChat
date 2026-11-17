@@ -48,6 +48,7 @@ internal fun ConversationPage(
     model: AppViewModel,
     back: () -> Unit,
     profile: () -> Unit,
+    initialMessageId: String? = null,
 ) {
     val conversationId = friend.conversationId
     var text by
@@ -57,13 +58,30 @@ internal fun ConversationPage(
     val messages = state.chat.messages.filter { it.conversationId == conversationId }
     val outbox = state.chat.outbox.filter { it.conversationId == conversationId }
     val displayed = (messages + outbox).reversed()
-    val list = rememberLazyListState()
+    val initialIndex = displayed.indexOfFirst { it.id == initialMessageId }
+    val list = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex.coerceAtLeast(0))
+    var pendingAnchor by remember(initialMessageId) { mutableStateOf(initialMessageId != null) }
+    var latestId by remember { mutableStateOf(displayed.firstOrNull()?.id) }
     val bottomVisible by remember { derivedStateOf { !list.canScrollBackward } }
     val summary = state.chat.conversations.firstOrNull { it.id == conversationId }
     val latest = messages.lastOrNull()?.seq ?: 0L
+    LaunchedEffect(initialIndex) {
+        if (pendingAnchor && initialIndex >= 0) {
+            list.scrollToItem(initialIndex)
+            pendingAnchor = false
+        }
+    }
     LaunchedEffect(displayed.firstOrNull()?.id) {
-        if (displayed.isNotEmpty() && (bottomVisible || list.firstVisibleItemIndex == 1))
+        val next = displayed.firstOrNull()?.id
+        if (
+            next != latestId &&
+                !pendingAnchor &&
+                next != null &&
+                (bottomVisible || list.firstVisibleItemIndex == 1)
+        ) {
             list.scrollToItem(0)
+        }
+        latestId = next
     }
     LaunchedEffect(latest, bottomVisible, summary?.readSeq, state.connected) {
         if (state.connected && bottomVisible && latest > (summary?.readSeq ?: 0))

@@ -32,6 +32,7 @@ data class AppState(
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val accounts = AccountRepository(local = LocalStore(application))
     private val chats = ChatRepository(accounts = accounts)
+    private val memory = MemoryRepository(accounts = accounts)
     private val guard = Mutex()
     private val projection = Mutex()
     private val localWrites = Channel<suspend () -> Unit>(Channel.UNLIMITED)
@@ -325,6 +326,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun retryReply(conversationId: String) =
         action(block = { chats.command("/v1/conversations/$conversationId/retry", "POST") })
+
+    suspend fun memoryPage(roleId: String, query: String, before: Long? = null): MemoryPageData =
+        withContext(Dispatchers.IO) {
+            if (query.isBlank()) memory.browse(roleId = roleId, before = before)
+            else memory.search(roleId = roleId, query = query)
+        }
+
+    suspend fun memoryNearby(roleId: String, messageId: String): List<MemoryRecord> =
+        withContext(Dispatchers.IO) { memory.nearby(roleId = roleId, messageId = messageId) }
 
     private suspend fun sync(notifiedCursor: Long? = null) {
         val changed =
