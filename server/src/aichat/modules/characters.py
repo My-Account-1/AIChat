@@ -61,6 +61,16 @@ class Characters:
             raise AccountError(message = '准备模型未提供联网搜索')
         if config.read_url_enabled and 'read_url' not in available:
             raise AccountError(message = '准备模型未提供网址阅读')
+        if config.file_reading and 'files' not in available:
+            raise AccountError(message = '准备模型未提供文件解析')
+        if config.stt_service and config.stt_service not in {service.id for service in self.settings.media.speech_to_text}:
+            raise AccountError(message = '请选择可用的语音识别服务')
+        if config.tts_service:
+            service = next((item for item in self.settings.media.text_to_speech if item.id == config.tts_service), None)
+            if service is None or config.tts_voice not in service.voices:
+                raise AccountError(message = '请选择可用的语音合成服务和声音')
+        elif config.tts_voice:
+            raise AccountError(message = '请先选择语音合成服务')
 
     def defaults(self, *, account_id: str) -> dict:
         with self.database.session() as session:

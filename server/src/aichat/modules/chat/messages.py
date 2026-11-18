@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from aichat.modules.media.assets import attached
 from aichat.storage.memory import MessageMention, MessageReference
 from aichat.storage.tables import Message
 
@@ -77,7 +78,7 @@ def directed_targets(*, session: Session, links: dict[str, Links]) -> dict[str, 
     return result
 
 
-def message_payload(message: Message, *, links: Links = Links()) -> dict:
+def message_payload(message: Message, *, links: Links = Links(), asset: dict | None = None) -> dict:
     value = {
         name: getattr(message, name)
         for name in (
@@ -96,6 +97,7 @@ def message_payload(message: Message, *, links: Links = Links()) -> dict:
         'reference_id': links.reference,
         'mentioned_ids': sorted(links.mentioned),
         'nudge_target_id': links.nudge,
+        'asset': asset,
     }
 
 
@@ -103,4 +105,5 @@ def message_payloads(*, session: Session, rows: list[Message]) -> list[dict]:
     if not rows:
         return []
     links = read_links(session = session, rows = rows)
-    return [message_payload(row, links = links[row.id]) for row in rows]
+    assets = attached(session = session, message_ids = [row.id for row in rows])
+    return [message_payload(row, links = links[row.id], asset = assets.get(row.id)) for row in rows]

@@ -29,6 +29,10 @@ class RoleConfig(BaseModel):
     reply_model: str
     search_enabled: bool = False
     read_url_enabled: bool = False
+    file_reading: bool = False
+    stt_service: str | None = None
+    tts_service: str | None = None
+    tts_voice: str | None = None
     memory_budget: int | None = Field(default = None, ge = 0, le = 8000)
 
     @field_validator('avatar')
@@ -51,7 +55,7 @@ class RoleWrite(BaseModel):
     remark: str = Field(default = '', max_length = 64)
 
 
-class SendText(BaseModel):
+class SendMessage(BaseModel):
     """客户端重试沿用同一消息 UUID。"""
 
     id: str = Field(min_length = 36, max_length = 36)
@@ -59,6 +63,7 @@ class SendText(BaseModel):
     mentioned_ids: set[UUID] = Field(default_factory = set, max_length = 100)
     reference_id: UUID | None = None
     nudge_target_id: UUID | None = None
+    asset_id: UUID | None = None
 
     @field_validator('id')
     @classmethod
@@ -68,9 +73,9 @@ class SendText(BaseModel):
     @model_validator(mode = 'after')
     def content(self):
         if self.nudge_target_id:
-            if self.text or self.mentioned_ids or self.reference_id:
+            if self.text or self.mentioned_ids or self.reference_id or self.asset_id:
                 raise ValueError('拍一拍作为单独消息发送')
-        elif not self.text.strip():
+        elif not self.text.strip() and self.asset_id is None:
             raise ValueError('消息不能为空')
         return self
 
@@ -90,19 +95,23 @@ class NextAction(BaseModel):
 
 
 class DirectedBubble(BaseModel):
-    """群角色可以引用或提及，拍一拍独立于普通文字。"""
+    """角色可选语音或表情，群聊另提供明确指向。"""
 
     text: str = Field(default = '', max_length = 4000)
     mentioned_ids: list[UUID] = Field(default_factory = list, max_length = 30)
     reference_id: UUID | None = None
     nudge_target_id: UUID | None = None
+    sticker_id: UUID | None = None
+    voice: bool = False
 
     @model_validator(mode = 'after')
     def content(self):
         if self.nudge_target_id:
-            if self.text or self.mentioned_ids or self.reference_id:
+            if self.text or self.mentioned_ids or self.reference_id or self.sticker_id or self.voice:
                 raise ValueError('拍一拍作为独立气泡')
-        elif not self.text.strip():
+        elif self.sticker_id and self.voice:
+            raise ValueError('一条气泡只能使用一种媒体')
+        elif not self.text.strip() and self.sticker_id is None:
             raise ValueError('请提供消息正文')
         return self
 

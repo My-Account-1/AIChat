@@ -19,6 +19,10 @@ def main() -> None:
     commands = parser.add_subparsers(dest = 'command', required = True)
     commands.add_parser(name = 'serve')
     commands.add_parser(name = 'rebuild-memory')
+    sticker = commands.add_parser(name = 'import-sticker')
+    sticker.add_argument('path', type = Path)
+    sticker.add_argument('--description', default = '')
+    sticker.add_argument('--tag', action = 'append', default = [])
     create = commands.add_parser(name = 'create-account')
     create.add_argument('--username', required = True)
     create.add_argument('--nickname', required = True)
@@ -46,6 +50,14 @@ def main() -> None:
         index = MemoryIndex(database = database, options = settings.memory, semantic = None)
         index.initialize(rebuild = True)
         print('Memory index cleared. Start the server to rebuild it.')
+        database.engine.dispose()
+    elif arguments.command == 'import-sticker':
+        from aichat.modules.media.assets import Assets
+
+        database = Database(directory = settings.server.data_dir)
+        assets = Assets(database = database, options = settings.media, annotate = settings.sticker_model() is not None)
+        value = assets.import_sticker(path = arguments.path, description = arguments.description, tags = arguments.tag)
+        print(value['id'])
         database.engine.dispose()
     else:
         from aichat.app import create_app

@@ -140,9 +140,22 @@ class ReplyWorker:
                             ),
                         )
                         await asyncio.sleep(delay = delay)
-                    result = self.store.publish(
-                        task_id = task_id, generation = generation, index = index, text = text
-                    )
+                    if not self.store.permitted(task_id = task_id):
+                        return
+                    voice = None
+                    if isinstance(text, DirectedBubble) and text.voice:
+                        voice = await self.engine.media.voice(
+                            task_id = task.id, account_id = task.account_id,
+                            role = context['snapshot']['role'], text = text.text,
+                        )
+                    try:
+                        result = self.store.publish(
+                            task_id = task_id, generation = generation, index = index, text = text,
+                            voice_id = voice['id'] if voice else None,
+                        )
+                    finally:
+                        if voice:
+                            self.engine.media.assets.discard_unpublished(asset_id = voice['id'])
                     if result == 'paused':
                         return
                     if result == 'reorganize':

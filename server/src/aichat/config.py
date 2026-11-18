@@ -9,6 +9,10 @@ from typing import Literal
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, model_validator
 
+PARSED_FORMATS = frozenset('.pdf .doc .docx .ppt .pptx .png .jpg .jpeg .webp .gif .bmp .tif .tiff'.split())
+PLAIN_FORMATS = frozenset(
+    '.txt .md .csv .tsv .json .xml .yaml .yml .log .py .js .ts .kt .java .c .cpp .h .rs .go .sql .sh .html .css .xlsx .xls .epub .mobi'.split()
+)
 
 class ServerOptions(BaseModel):
     """单实例服务器的部署及同步参数。"""
@@ -29,6 +33,7 @@ class ServiceEntry(BaseModel):
     id: str
     name: str
     capabilities: list[str] = []
+    voices: list[str] = []
 
 
 class Catalog(BaseModel):
@@ -37,6 +42,7 @@ class Catalog(BaseModel):
     models: list[ServiceEntry] = []
     speech_to_text: list[ServiceEntry] = []
     text_to_speech: list[ServiceEntry] = []
+    media_limits: dict = {}
 
 
 class ModelPrice(BaseModel):
@@ -65,6 +71,38 @@ class ModelService(BaseModel):
     max_tokens: int = Field(default = 1536, ge = 128)
     capabilities: list[str] = []
     price: ModelPrice
+
+
+class SpeechService(BaseModel):
+    """DeepSeek 与本机或第三方 OpenAI 兼容语音服务共用配置。"""
+
+    id: str
+    name: str
+    protocol: Literal['deepseek', 'openai']
+    base_url: str
+    api_key_env: str | None = None
+    model: str = ''
+    voices: list[str] = []
+    currency: str = 'CNY'
+    price_version: str = 'configured'
+    per_hour: Decimal = Field(default = Decimal('0'), ge = 0)
+    per_million_characters: Decimal = Field(default = Decimal('0'), ge = 0)
+
+
+class MediaOptions(BaseModel):
+    """上传上限、模型每轮输入量及实际启用的服务。"""
+
+    image_bytes: int = Field(default = 8 * 1024**2, ge = 1024, le = 32 * 1024**2)
+    file_bytes: int = Field(default = 32 * 1024**2, ge = 1024, le = 100 * 1024**2)
+    voice_bytes: int = Field(default = 8 * 1024**2, ge = 1024, le = 8 * 1024**2)
+    voice_seconds: int = Field(default = 120, ge = 1, le = 120)
+    images_per_round: int = Field(default = 3, ge = 1, le = 8)
+    files_per_round: int = Field(default = 2, ge = 1, le = 8)
+    annotation_model: str = 'deepseek-flash'
+    sticker_frames: int = Field(default = 3, ge = 1, le = 5)
+    document_price_per_page: Decimal | None = Field(default = None, ge = 0)
+    speech_to_text: list[SpeechService] = []
+    text_to_speech: list[SpeechService] = []
 
 
 class ChatOptions(BaseModel):
@@ -137,6 +175,7 @@ class Settings(BaseModel):
     chat: ChatOptions = ChatOptions()
     groups: GroupOptions = GroupOptions()
     memory: MemoryOptions = MemoryOptions()
+    media: MediaOptions = MediaOptions()
     env_file: Path | None = None
 
     @model_validator(mode = 'after')
@@ -145,7 +184,29 @@ class Settings(BaseModel):
             ServiceEntry(id = model.id, name = model.name, capabilities = model.capabilities)
             for model in self.models
         ]
+        self.catalog.speech_to_text = [
+            ServiceEntry(id = service.id, name = service.name)
+            for service in self.media.speech_to_text
+        ]
+        self.catalog.text_to_speech = [
+            ServiceEntry(id = service.id, name = service.name, voices = service.voices)
+            for service in self.media.text_to_speech
+        ]
+        self.catalog.media_limits = {
+            'image_bytes': self.media.image_bytes,
+            'file_bytes': self.media.file_bytes,
+            'voice_bytes': self.media.voice_bytes,
+            'voice_seconds': self.media.voice_seconds,
+            'file_formats': sorted(PARSED_FORMATS | PLAIN_FORMATS),
+        }
         return self
+
+    def sticker_model(self) -> ModelService | None:
+        return next(
+            (model for model in self.models if model.id == self.media.annotation_model
+             and 'vision' in model.capabilities and os.environ.get(model.api_key_env)),
+            None,
+        )
 
     @classmethod
     def load(cls, *, path: Path | None = None) -> 'Settings':

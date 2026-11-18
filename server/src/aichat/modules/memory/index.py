@@ -10,6 +10,7 @@ from sqlalchemy import delete, func, or_, select, text
 
 from aichat.adapters.dashscope import DashScope, RetrievalUnavailable
 from aichat.config import MemoryOptions
+from aichat.modules.media.assets import attached, memory_body
 from aichat.modules.memory.text import (
     Segment,
     group_segments,
@@ -20,6 +21,7 @@ from aichat.modules.memory.text import (
 )
 from aichat.storage.database import Database
 from aichat.storage.groups import GroupBoundary
+from aichat.storage.media import IndexDirty
 from aichat.storage.memory import ChunkSource, IndexProgress, IndexVersion, MemoryText, SearchChunk
 from aichat.storage.tables import Conversation, Message, Role
 
@@ -39,7 +41,7 @@ class MemoryIndex:
         semantic = self.options.semantic
         signature = json.dumps(
             obj = [
-                'conversation-v2',
+                'conversation-v3',
                 self.options.chunk_tokens,
                 self.options.overlap_messages,
                 self.options.gap_seconds,
@@ -55,9 +57,40 @@ class MemoryIndex:
             if not rebuild and current and current.signature == signature:
                 return
             session.execute(statement = text('DELETE FROM memory_fts'))
-            for table in (SearchChunk, MemoryText, IndexProgress):
+            for table in (SearchChunk, MemoryText, IndexProgress, IndexDirty):
                 session.execute(statement = delete(table))
             session.merge(instance = IndexVersion(id = 1, signature = signature))
+
+    def _reset_dirty(self) -> None:
+        """从包含派生文本变化的第一片段续建，保留前面的向量。"""
+        with self.database.session() as session:
+            if session.scalar(statement = select(IndexDirty.conversation_id).limit(1)) is None:
+                return
+        with self.database.session(write = True) as session:
+            for dirty in list(session.scalars(statement = select(IndexDirty))):
+                progress = session.get(entity = IndexProgress, ident = dirty.conversation_id)
+                if progress is not None and progress.last_seq >= dirty.from_seq:
+                    position = session.scalar(statement = select(func.min(SearchChunk.ordinal)).where(
+                        SearchChunk.conversation_id == dirty.conversation_id,
+                        SearchChunk.last_seq >= dirty.from_seq,
+                    ))
+                    if position is not None:
+                        cutoff = session.scalar(statement = select(func.coalesce(func.max(SearchChunk.last_seq), 0)).where(
+                            SearchChunk.conversation_id == dirty.conversation_id,
+                            SearchChunk.ordinal < position,
+                        ))
+                        session.execute(
+                            statement = text('DELETE FROM memory_fts WHERE rowid IN (SELECT id FROM search_chunks WHERE conversation_id = :conversation AND ordinal >= :position)'),
+                            params = {'conversation': dirty.conversation_id, 'position': position},
+                        )
+                        session.execute(statement = delete(SearchChunk).where(
+                            SearchChunk.conversation_id == dirty.conversation_id, SearchChunk.ordinal >= position,
+                        ))
+                        session.execute(statement = delete(MemoryText).where(MemoryText.message_id.in_(
+                            select(Message.id).where(Message.conversation_id == dirty.conversation_id, Message.seq > cutoff)
+                        )))
+                        progress.last_seq = cutoff
+                session.delete(instance = dirty)
 
     def _pending(self, *, immediate: bool):
         with self.database.session() as session:
@@ -84,6 +117,7 @@ class MemoryIndex:
 
     def index_once(self, *, immediate: bool = False) -> bool:
         """提交一批片段并推进游标，保留不变片段的向量。"""
+        self._reset_dirty()
         pending = self._pending(immediate = immediate)
         if pending is None:
             return False
@@ -131,7 +165,11 @@ class MemoryIndex:
                             whole = source.start == 0 and source.end == len(body),
                         )
                     )
-        texts = {row.id: normalize(row.text) for row in batch}
+            attachments = attached(session = session, message_ids = [row.id for row in batch])
+        texts = {
+            row.id: normalize(memory_body(text = row.text, asset = attachments.get(row.id)))
+            for row in batch
+        }
         parts = previous.copy()
         budget = self.options.chunk_tokens * 4
         for row in batch:

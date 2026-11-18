@@ -9,7 +9,7 @@ from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.orm import Session
 
 from aichat.storage.tables import Base, ServerIdentity
-from aichat.storage import groups, memory
+from aichat.storage import groups, media, memory
 
 
 class Database:

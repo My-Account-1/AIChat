@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from aichat.api.dependencies import ApiServices, CurrentAccount
-from aichat.modules.schemas import SendText
+from aichat.modules.schemas import SendMessage
 
 
 class ReadPosition(BaseModel):
@@ -21,7 +21,7 @@ router = APIRouter(prefix = '/v1/conversations')
 
 @router.post('/{conversation_id}/messages')
 async def send(
-    conversation_id: str, body: SendText, account_id: CurrentAccount, service: ApiServices
+    conversation_id: str, body: SendMessage, account_id: CurrentAccount, service: ApiServices
 ):
     value = await run_in_threadpool(
         service.chat.send,
@@ -32,6 +32,7 @@ async def send(
         mentioned_ids = frozenset(map(str, body.mentioned_ids)),
         reference_id = str(body.reference_id) if body.reference_id else None,
         nudge_target_id = str(body.nudge_target_id) if body.nudge_target_id else None,
+        asset_id = str(body.asset_id) if body.asset_id else None,
     )
     service.signals.notify(account_id = account_id)
     return value

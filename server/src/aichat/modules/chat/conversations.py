@@ -18,7 +18,9 @@ from aichat.modules.chat.messages import (
 )
 from aichat.modules.groups.relations import members, model_roster
 from aichat.modules.groups.routing import ensure_group_task
+from aichat.modules.media.assets import asset_payload, resolve_asset
 from aichat.storage.groups import GroupRoom
+from aichat.storage.media import Asset, MessageAsset
 from aichat.modules.sync import emit
 from aichat.storage.tables import (
     OPEN_REPLY_STATES,
@@ -83,6 +85,9 @@ class ChatStore:
                 Message.seq > conversation.read_seq,
             )
         )
+        preview = last.text if last else ''
+        if last and last.kind in ('image', 'voice', 'sticker', 'file'):
+            preview = {'image': '[图片]', 'voice': '[语音]', 'sticker': '[表情]', 'file': '[文件]'}[last.kind]
         return {
             'id': conversation.id,
             'role_id': conversation.role_id,
@@ -90,7 +95,7 @@ class ChatStore:
             'type': 'group' if room else 'private',
             'read_seq': conversation.read_seq,
             'unread': unread,
-            'last_text': last.text if last else '',
+            'last_text': preview,
             'last_seq': last.seq if last else 0,
             'last_at': last.created_at if last else room.created_at if room else role.added_at,
             'reply_error': conversation.reply_error,
@@ -172,6 +177,7 @@ class ChatStore:
         mentioned_ids: frozenset[str] = frozenset(),
         reference_id: str | None = None,
         nudge_target_id: str | None = None,
+        asset_id: str | None = None,
     ) -> dict:
         """同一消息 ID 重试返回同一条正式记录。"""
         links = Links(mentioned = mentioned_ids, reference = reference_id, nudge = nudge_target_id)
@@ -184,18 +190,20 @@ class ChatStore:
                 raise AccountError(message = '会话已关闭', status = 410)
             existing = session.scalar(statement = select(Message).where(Message.id == message_id))
             if existing is not None:
+                attachment = session.get(entity = MessageAsset, ident = existing.id)
                 if (
                     existing.account_id != account_id
                     or existing.conversation_id != conversation_id
                     or existing.sender_kind != 'user'
-                    or (existing.kind == 'text' and existing.text != text)
+                    or (existing.kind != 'nudge' and existing.text != text)
                     or (existing.kind == 'nudge') != bool(nudge_target_id)
+                    or (attachment.asset_id if attachment else None) != asset_id
                 ):
                     raise AccountError(message = '消息重试内容不一致', status = 409)
                 recorded = read_links(session = session, rows = [existing])[existing.id]
                 if recorded != links:
                     raise AccountError(message = '消息重试关联不一致', status = 409)
-                return message_payload(existing, links = links)
+                return message_payloads(session = session, rows = [existing])[0]
             if state != 'active':
                 raise AccountError(message = '当前会话已停用', status = 409)
 
@@ -220,6 +228,7 @@ class ChatStore:
                 is None
             ):
                 raise AccountError(message = '引用的消息不在此会话')
+            asset = resolve_asset(session = session, asset_id = asset_id, account_id = account_id) if asset_id else None
             message = Message(
                 id = message_id,
                 account_id = account_id,
@@ -227,13 +236,13 @@ class ChatStore:
                 sender_id = account_id,
                 sender_kind = 'user',
                 sender_name = names[account_id],
-                kind = 'nudge' if nudge_target_id else 'text',
+                kind = 'nudge' if nudge_target_id else asset.kind if asset else 'text',
                 nudge_target_id = nudge_target_id,
                 text = f'拍了拍{names[nudge_target_id]}' if nudge_target_id else text,
                 created_at = now_text(),
                 received_at = time.time(),
             )
-            value = self.publish_message(session = session, message = message, links = links)
+            value = self.publish_message(session = session, message = message, links = links, asset = asset)
             session.execute(
                 statement = update(Appointment)
                 .where(
@@ -249,12 +258,14 @@ class ChatStore:
             return value
 
     def publish_message(
-        self, *, session: Session, message: Message, links: Links = Links()
+        self, *, session: Session, message: Message, links: Links = Links(), asset: Asset | None = None
     ) -> dict:
         session.add(instance = message)
         session.flush()
         save_links(session = session, message_id = message.id, links = links)
-        value = message_payload(message, links = links)
+        if asset is not None:
+            session.add(instance = MessageAsset(message_id = message.id, asset_id = asset.id))
+        value = message_payload(message, links = links, asset = asset_payload(asset) if asset else None)
         emit(
             session = session,
             account_id = message.account_id,

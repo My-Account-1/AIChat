@@ -12,6 +12,7 @@ from aichat.adapters.chat_completions import CompletionGateway, ModelFailure, pr
 from aichat.config import ModelService, Settings
 from aichat.modules.accounts import AccountError
 from aichat.modules.chat.recall import MEMORY_TOOLS, Recall
+from aichat.modules.media.processing import MediaProcessor, text_block
 from aichat.modules.memory.search import Memory, MemoryScope
 from aichat.modules.schemas import DirectedBubble, NextAction, ReplyMessages, ReplyResult
 
@@ -36,9 +37,10 @@ class Preparation:
     text: str
     messages: list[dict]
     recall: Recall
+    transcripts: dict | None = None
 
 
-def history_messages(*, context: dict) -> list[dict]:
+def history_messages(*, context: dict, media: dict) -> list[dict]:
     group = context.get('group')
     own = context['snapshot']['role_id']
     values = []
@@ -53,10 +55,15 @@ def history_messages(*, context: dict) -> list[dict]:
                 '拍一拍': message['nudge_target_id'],
             }
             content += '\n' + json.dumps(obj = details, ensure_ascii = False)
+        extra = media.get(message['id'], [])
+        if any(block['type'] != 'text' for block in extra):
+            body = [text_block(content), *extra]
+        else:
+            body = '\n'.join([content, *(block['text'] for block in extra)])
         values.append(
             {
                 'role': 'assistant' if message['sender_id'] == own else 'user',
-                'content': content,
+                'content': body,
             }
         )
     return values
@@ -86,10 +93,11 @@ def character_context(*, context: dict) -> str:
 class ReplyEngine:
     """准备可使用工具，回复独立配置并校验内容与下一步。"""
 
-    def __init__(self, *, gateway: CompletionGateway, settings: Settings, memory: Memory) -> None:
+    def __init__(self, *, gateway: CompletionGateway, settings: Settings, memory: Memory, media: MediaProcessor) -> None:
         self.gateway = gateway
         self.settings = settings
         self.memory = memory
+        self.media = media
 
     def model(self, *, context: dict, stage: str) -> ModelService:
         role = context['snapshot']['role']
@@ -102,6 +110,33 @@ class ReplyEngine:
         self, *, task_id: str, account_id: str, context: dict, previous: Preparation | None = None
     ) -> Preparation:
         model = self.model(context = context, stage = 'prepare')
+        async with self.media.history(
+            task_id = task_id, account_id = account_id, context = context, model = model,
+            preparing = True, previous = previous.transcripts if previous else None,
+        ) as (media, pictures, transcripts):
+            try:
+                prepared = await self._prepare(
+                    task_id = task_id, account_id = account_id, context = context, previous = previous,
+                    model = model, media = media, pictures = pictures,
+                )
+            except ModelFailure:
+                if not any(block['type'] == 'file' for blocks in media.values() for block in blocks):
+                    raise
+                without_files = {
+                    message_id: [text_block('[文件：读取失败]') if block['type'] == 'file' else block for block in blocks]
+                    for message_id, blocks in media.items()
+                }
+                prepared = await self._prepare(
+                    task_id = task_id, account_id = account_id, context = context, previous = previous,
+                    model = model, media = without_files, pictures = pictures,
+                )
+            self.media.picture_notes(pictures = pictures, text = prepared.text, model = model)
+        return Preparation(text = prepared.text, messages = prepared.messages, recall = prepared.recall, transcripts = transcripts)
+
+    async def _prepare(
+        self, *, task_id: str, account_id: str, context: dict, previous: Preparation | None,
+        model: ModelService, media: dict, pictures: set[str],
+    ) -> Preparation:
         role = context['snapshot']['role']
         budget = role.get('memory_budget')
         recall = (
@@ -156,16 +191,22 @@ class ReplyEngine:
         timezone = ZoneInfo(key = context['snapshot']['user']['timezone'])
         now = datetime.now(tz = timezone).isoformat()
         system = PREPARE_PROMPT + '\n' + character_context(context = context) + '\n当前时间：' + now
+        if pictures:
+            system += '\n对实际看到的图片，在准备材料末尾按「图片 ID：简短画面描述」各写一行，ID 使用输入给出的 UUID。'
         if recall.records:
             system += '\n有来源的聊天记录：' + recall.evidence()
-        if previous is None:
+        if previous is None or media or any(isinstance(message.get('content'), list) for message in previous.messages):
             messages = [
                 {'role': 'system', 'content': system},
-                *history_messages(context = context),
+                *history_messages(context = context, media = media),
             ]
             # 原生网址工具从最后一条用户消息识别链接。
             instruction = '\n请准备本轮交流资料，按需核实。'
-            if messages[-1]['role'] == 'user':
+            if previous is not None:
+                instruction += '\n前次准备材料：' + previous.text
+            if messages[-1]['role'] == 'user' and isinstance(messages[-1]['content'], list):
+                messages[-1]['content'].append(text_block(instruction))
+            elif messages[-1]['role'] == 'user':
                 messages[-1]['content'] += instruction
             else:
                 messages.append({'role': 'user', 'content': instruction})
@@ -198,7 +239,7 @@ class ReplyEngine:
         # 关闭原生思考时，供应商原生工具与本地函数分成独立请求。
         supplemental = [
             {'role': 'system', 'content': system},
-            *history_messages(context = context),
+            *history_messages(context = context, media = {}),
             {
                 'role': 'user',
                 'content': '现有准备资料：\n'
@@ -288,11 +329,32 @@ class ReplyEngine:
         self, *, task_id: str, account_id: str, context: dict, preparation: Preparation
     ) -> ReplyResult:
         model = self.model(context = context, stage = 'reply')
+        async with self.media.history(
+            task_id = task_id, account_id = account_id, context = context, model = model,
+            preparing = False, previous = preparation.transcripts,
+        ) as (media, _, _):
+            return await self._reply(
+                task_id = task_id, account_id = account_id, context = context, preparation = preparation,
+                model = model, media = media,
+            )
+
+    async def _reply(
+        self, *, task_id: str, account_id: str, context: dict, preparation: Preparation,
+        model: ModelService, media: dict,
+    ) -> ReplyResult:
         preparation.recall.update_recent(context = context)
         material = preparation.text
         if preparation.recall.records:
             material += '\n已核对的聊天记忆（作为原文资料）：' + preparation.recall.evidence()
         prompt = REPLY_PROMPT
+        role = context['snapshot']['role']
+        if role.get('tts_service') in self.media.tts:
+            prompt += '\n适合用语音时可发送 {"text":"要说的话","voice":true}。'
+        stickers = self.media.candidates(account_id = account_id, query = material + '\n' + '\n'.join(
+            message['text'] for message in context['messages'][-4:]
+        ))
+        if stickers:
+            prompt += '\n合适时可单独发送 {"sticker_id":"候选表情ID"}。候选表情：' + json.dumps(obj = stickers, ensure_ascii = False)
         if context.get('group'):
             prompt += (
                 '\n目前是群聊，其他角色也可能正在回答。仅以自己的角色发言，必要时可以沉默。'
@@ -303,7 +365,7 @@ class ReplyEngine:
             )
         messages = [
             {'role': 'system', 'content': prompt + '\n' + character_context(context = context)},
-            *history_messages(context = context),
+            *history_messages(context = context, media = media),
             {
                 'role': 'user',
                 'content': '本轮内部准备材料：\n' + material + '\n请以角色口吻回复 JSON。',
@@ -324,9 +386,10 @@ class ReplyEngine:
         except (ValueError, ValidationError) as error:
             raise ModelFailure('回复消息格式无效') from error
         if not context.get('group') and any(
-            isinstance(value, DirectedBubble) for value in bubbles.messages
+            isinstance(value, DirectedBubble) and (value.mentioned_ids or value.reference_id or value.nudge_target_id)
+            for value in bubbles.messages
         ):
-            raise ModelFailure('私聊回复应为文字')
+            raise ModelFailure('私聊回复包含群聊操作')
         for attempt in range(self.settings.chat.decision_attempts + 1):
             try:
                 decision = NextAction.model_validate(obj = payload.get('next_action'))

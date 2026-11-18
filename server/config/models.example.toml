@@ -34,6 +34,31 @@ chunk_tokens = 400
 gap_seconds = 1200
 overlap_messages = 2
 
+[media]
+annotation_model = 'deepseek-flash'
+sticker_frames = 3
+images_per_round = 3
+files_per_round = 2
+
+[[media.speech_to_text]]
+id = 'deepseek-stt'
+name = 'DeepSeek 语音识别'
+protocol = 'deepseek'
+base_url = 'https://api.deepseek.com'
+api_key_env = 'DEEPSEEK_API_KEY'
+price_version = '2026-11-18-promotional'
+per_hour = 0.39
+
+[[media.text_to_speech]]
+id = 'deepseek-tts'
+name = 'DeepSeek 语音合成'
+protocol = 'deepseek'
+base_url = 'https://api.deepseek.com'
+api_key_env = 'DEEPSEEK_API_KEY'
+voices = ['stella', 'tide']
+price_version = '2026-11-18-promotional'
+per_million_characters = 150
+
 # 填写实际阿里端点并添加 DASHSCOPE_API_KEY 后启用语义检索。
 # [memory.semantic]
 # base_url = 'https://dashscope.aliyuncs.com/api/v1/services'
@@ -51,7 +76,7 @@ api_key_env = 'DEEPSEEK_API_KEY'
 protocol = 'deepseek'
 thinking = false
 max_tokens = 1536
-capabilities = ['text', 'search', 'read_url', 'vision']
+capabilities = ['text', 'search', 'read_url', 'vision', 'files']
 [models.price]
 version = '2026-11-18-configured-peak'
 currency = 'CNY'

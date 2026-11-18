@@ -1,0 +1,521 @@
+"""角色能力控制媒体解释，正式原文和派生内容分别保存。"""
+
+import asyncio
+import base64
+import json
+import logging
+import math
+import re
+import time
+from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import UTC, datetime
+from decimal import Decimal
+from io import BytesIO
+from pathlib import Path
+from uuid import uuid4
+
+import httpx
+from PIL import Image, ImageOps
+from sqlalchemy import select, update
+
+from aichat.adapters.chat_completions import CompletionGateway, ModelFailure
+from aichat.adapters.media import MediaFailure, MediaGateway
+from aichat.config import PLAIN_FORMATS, ModelService, Settings
+from aichat.modules.accounts import AccountError
+from aichat.modules.chat.messages import message_payloads
+from aichat.modules.media.assets import Assets, sticker_event
+from aichat.modules.memory.text import HAN, terms
+from aichat.modules.sync import LiveSignals, emit
+from aichat.storage.media import Asset, IndexDirty, MediaCall, MediaNote, MessageAsset
+from aichat.storage.tables import Message
+
+logger = logging.getLogger(__name__)
+PROVIDER_ERRORS = (httpx.HTTPError, MediaFailure, ValueError)
+PICTURE_NOTE = re.compile(r'^图片\s+([0-9a-f-]{36})\s*[：:]\s*(.{1,320})$', flags = re.M)
+
+
+def frames(*, path: Path, maximum: int) -> list[dict]:
+    """在动画全程均匀取帧，模型使用尺寸有限的 JPEG。"""
+    blocks = []
+    with Image.open(fp = path) as image:
+        count = getattr(image, 'n_frames', 1)
+        selected = min(count, maximum)
+        for number in range(selected):
+            image.seek(round(number * (count - 1) / max(1, selected - 1)))
+            rgba = ImageOps.exif_transpose(image).convert('RGBA')
+            rgba.thumbnail((1280, 1280))
+            rgb = Image.new(mode = 'RGB', size = rgba.size, color = 'white')
+            rgb.paste(rgba, mask = rgba.getchannel('A'))
+            with BytesIO() as output:
+                rgb.save(output, format = 'JPEG', quality = 82)
+                encoded = base64.b64encode(output.getvalue()).decode('ascii')
+            blocks.append(
+                {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' + encoded}}
+            )
+    return blocks
+
+
+def text_block(value: str) -> dict:
+    return {'type': 'text', 'text': value}
+
+
+class MediaProcessor:
+    """同一入口为准备、回复和素材自动标注解释附件。"""
+
+    def __init__(
+        self,
+        *,
+        assets: Assets,
+        settings: Settings,
+        gateway: MediaGateway,
+        completions: CompletionGateway,
+        signals: LiveSignals,
+    ):
+        self.assets = assets
+        self.database = assets.database
+        self.options = settings.media
+        self.annotation_model = settings.sticker_model()
+        self.gateway = gateway
+        self.completions = completions
+        self.signals = signals
+        self.stt = {service.id: service for service in self.options.speech_to_text}
+        self.tts = {service.id: service for service in self.options.text_to_speech}
+        self.locks = [asyncio.Lock() for _ in range(32)]
+
+    @asynccontextmanager
+    async def usage(
+        self,
+        *,
+        account_id: str,
+        task_id: str,
+        asset_id: str | None,
+        operation: str,
+        supplier: str,
+        price: dict,
+    ):
+        call_id = str(uuid4())
+        with self.database.session(write = True) as session:
+            session.add(
+                instance = MediaCall(
+                    id = call_id,
+                    account_id = account_id,
+                    task_id = task_id,
+                    asset_id = asset_id,
+                    operation = operation,
+                    service_id = supplier,
+                    price = price,
+                    status = 'calling',
+                    created_at = datetime.now(tz = UTC).isoformat(),
+                )
+            )
+        result = {'usage': None, 'cost': None}
+        try:
+            yield result
+        except PROVIDER_ERRORS as error:
+            with self.database.session(write = True) as session:
+                call = session.get(entity = MediaCall, ident = call_id)
+                call.status = 'uncertain' if isinstance(error, httpx.TransportError) else 'failed'
+                call.error = type(error).__name__
+            raise
+        else:
+            with self.database.session(write = True) as session:
+                call = session.get(entity = MediaCall, ident = call_id)
+                call.status = 'completed'
+                call.usage = result['usage']
+                call.estimated_cost = str(result['cost']) if result['cost'] is not None else None
+
+    def _changed(self, *, session, asset_id: str, index: bool) -> set[str]:
+        rows = list(
+            session.scalars(
+                statement = select(Message)
+                .join(MessageAsset, MessageAsset.message_id == Message.id)
+                .where(MessageAsset.asset_id == asset_id)
+            )
+        )
+        if index:
+            earliest = {}
+            for row in rows:
+                earliest[row.conversation_id] = min(
+                    earliest.get(row.conversation_id, row.seq), row.seq
+                )
+            for conversation, sequence in earliest.items():
+                dirty = session.get(entity = IndexDirty, ident = conversation)
+                if dirty is None:
+                    session.add(
+                        instance = IndexDirty(conversation_id = conversation, from_seq = sequence)
+                    )
+                else:
+                    dirty.from_seq = min(dirty.from_seq, sequence)
+        payloads = message_payloads(session = session, rows = rows)
+        for row, payload in zip(rows, payloads, strict = True):
+            emit(
+                session = session,
+                account_id = row.account_id,
+                kind = 'message.upsert',
+                entity_id = row.id,
+                payload = payload,
+            )
+        return {row.account_id for row in rows}
+
+    def note(self, *, asset_id: str, source: str, status: str, text: str = '') -> None:
+        with self.database.session(write = True) as session:
+            existing = session.get(entity = MediaNote, ident = (asset_id, source))
+            if existing is not None and (existing.status, existing.text) == (status, text):
+                return
+            session.merge(
+                instance = MediaNote(
+                    asset_id = asset_id,
+                    source = source,
+                    status = status,
+                    text = text,
+                    updated_at = time.time(),
+                )
+            )
+            session.flush()
+            accounts = self._changed(
+                session = session, asset_id = asset_id, index = status == 'ready' and bool(text)
+            )
+        for account_id in accounts:
+            self.signals.notify(account_id = account_id)
+
+    async def transcript(
+        self, *, task_id: str, account_id: str, asset: dict, service_id: str, requested: bool
+    ) -> str:
+        source = 'stt:' + service_id
+        async with self.locks[hash((asset['id'], service_id)) % len(self.locks)]:
+            with self.database.session() as session:
+                prior = session.get(entity = MediaNote, ident = (asset['id'], source))
+                if prior is not None and prior.status == 'ready':
+                    return '[语音转写] ' + prior.text if prior.text else '[语音：未识别到文字]'
+                if not requested:
+                    return (
+                        '[语音：识别失败]'
+                        if prior is not None and prior.status == 'failed'
+                        else '[语音]'
+                    )
+            service = self.stt.get(service_id)
+            if service is None:
+                return '[语音：识别服务不可用]'
+            self.note(asset_id = asset['id'], source = source, status = 'processing')
+            try:
+                async with self.usage(
+                    account_id = account_id,
+                    task_id = task_id,
+                    asset_id = asset['id'],
+                    operation = 'stt',
+                    supplier = service.id,
+                    price = {
+                        'version': service.price_version,
+                        'currency': service.currency,
+                        'per_hour': str(service.per_hour),
+                    },
+                ) as call:
+                    value = await self.gateway.transcribe(
+                        service = service, path = self.assets.path(asset_id = asset['id'])
+                    )
+                    duration = value.get('duration_ms', asset['duration_ms'])
+                    call['usage'] = {'duration_ms': duration, 'request_id': value.get('request_id')}
+                    call['cost'] = (
+                        Decimal(max(1, math.ceil(duration / 1000))) / 3600 * service.per_hour
+                    )
+                transcript = value['text'].strip()
+                self.note(asset_id = asset['id'], source = source, status = 'ready', text = transcript)
+                return '[语音转写] ' + transcript if transcript else '[语音：未识别到文字]'
+            except PROVIDER_ERRORS:
+                self.note(asset_id = asset['id'], source = source, status = 'failed')
+                return '[语音：识别失败]'
+
+    async def release(self, *, model: ModelService, file_id: str) -> None:
+        try:
+            await self.gateway.release_document(model = model, file_id = file_id)
+        except PROVIDER_ERRORS:
+            logger.warning('供应商文件回收未完成 %s', file_id)
+
+    async def document(
+        self,
+        *,
+        task_id: str,
+        account_id: str,
+        asset: dict,
+        model: ModelService,
+        stack: AsyncExitStack,
+    ) -> list[dict]:
+        purpose = (
+            'user_data'
+            if Path(asset['name']).suffix.casefold() in PLAIN_FORMATS
+            else 'text_recognition'
+        )
+        price = self.options.document_price_per_page
+        source = 'files:' + model.id
+        self.note(asset_id = asset['id'], source = source, status = 'processing')
+        try:
+            async with self.usage(
+                account_id = account_id,
+                task_id = task_id,
+                asset_id = asset['id'],
+                operation = 'file',
+                supplier = model.id,
+                price = {
+                    'currency': model.price.currency,
+                    'version': model.price.version,
+                    'per_page': None if price is None else str(price),
+                },
+            ) as call:
+                data = await self.gateway.upload_document(
+                    model = model,
+                    path = self.assets.path(asset_id = asset['id']),
+                    name = asset['name'],
+                    mime = asset['mime'],
+                    purpose = purpose,
+                )
+                stack.push_async_callback(self.release, model = model, file_id = data['id'])
+                pages = data.get('page_count')
+                call['usage'] = {
+                    'bytes': asset['size'],
+                    'pages': pages,
+                    'purpose': purpose,
+                    'file_id': data['id'],
+                }
+                call['cost'] = (
+                    Decimal(0)
+                    if purpose == 'user_data'
+                    else price * pages
+                    if price is not None and isinstance(pages, int)
+                    else None
+                )
+            self.note(asset_id = asset['id'], source = source, status = 'ready')
+            return [{'type': 'file', 'file_id': data['id']}]
+        except PROVIDER_ERRORS:
+            self.note(asset_id = asset['id'], source = source, status = 'failed')
+            return [text_block(f'[文件：{asset["name"]}，解析失败]')]
+
+    @asynccontextmanager
+    async def history(
+        self,
+        *,
+        task_id: str,
+        account_id: str,
+        context: dict,
+        model: ModelService,
+        preparing: bool,
+        previous: dict | None = None,
+    ):
+        role = context['snapshot']['role']
+        blocks = {}
+        pictures = set()
+        transcripts = previous.copy() if previous else {}
+        image_count = file_count = 0
+        inputs = set(context['input_ids'])
+        readable = inputs | {
+            message['reference_id'] for message in context['messages'] if message['id'] in inputs
+        }
+        async with AsyncExitStack() as stack:
+            for message in reversed(context['messages']):
+                asset = message['asset']
+                if asset is None:
+                    continue
+                kind = asset['kind']
+                if kind == 'image':
+                    extra = [text_block('[图片]')]
+                    if (
+                        'vision' in model.capabilities
+                        and image_count < self.options.images_per_round
+                    ):
+                        image_count += 1
+                        try:
+                            extra = [text_block(f'[图片 {asset["id"]}]')] + await asyncio.to_thread(
+                                frames,
+                                path = self.assets.path(asset_id = asset['id']),
+                                maximum = 1,
+                            )
+                            pictures.add(asset['id'])
+                        except (OSError, ValueError):
+                            extra = [text_block('[图片：读取失败]')]
+                elif kind == 'file':
+                    extra = [text_block(f'[文件：{asset["name"]}，未解析]')]
+                    if (
+                        preparing
+                        and role.get('file_reading')
+                        and 'files' in model.capabilities
+                        and message['id'] in readable
+                        and file_count < self.options.files_per_round
+                    ):
+                        file_count += 1
+                        extra = await self.document(
+                            task_id = task_id,
+                            account_id = account_id,
+                            asset = asset,
+                            model = model,
+                            stack = stack,
+                        )
+                        if extra[0]['type'] == 'file':
+                            extra.insert(0, text_block(f'[文件：{asset["name"]}]'))
+                elif kind == 'voice':
+                    value = '[语音]'
+                    if message['sender_kind'] == 'user' and role.get('stt_service'):
+                        value = transcripts.get(asset['id'])
+                        if value is None:
+                            value = await self.transcript(
+                                task_id = task_id,
+                                account_id = account_id,
+                                asset = asset,
+                                service_id = role['stt_service'],
+                                requested = message['id'] in readable,
+                            )
+                            if value != '[语音]':
+                                transcripts[asset['id']] = value
+                    extra = [text_block(value)]
+                else:
+                    detail = ' '.join(
+                        part for part in (asset['description'], '、'.join(asset['tags'])) if part
+                    )
+                    extra = [text_block(f'[表情：{detail}]' if detail else '[表情]')]
+                blocks[message['id']] = extra
+            yield blocks, pictures, transcripts
+
+    def picture_notes(self, *, pictures: set[str], text: str, model: ModelService) -> None:
+        for asset_id, description in PICTURE_NOTE.findall(text):
+            if asset_id in pictures:
+                self.note(
+                    asset_id = asset_id,
+                    source = 'vision:' + model.id,
+                    status = 'ready',
+                    text = description.strip(),
+                )
+
+    def candidates(self, *, account_id: str, query: str) -> list[dict]:
+        stickers = [
+            item
+            for item in self.assets.stickers(account_id = account_id)
+            if item['description'] or item['tags']
+        ]
+        if not stickers:
+            return []
+        query_terms = set(terms(query))
+        rated = sorted(
+            stickers,
+            key = lambda item: len(
+                query_terms.intersection(terms(' '.join([item['description'], *item['tags']])))
+            ),
+            reverse = True,
+        )
+        return [
+            {key: item[key] for key in ('id', 'name', 'description', 'tags')} for item in rated[:12]
+        ]
+
+    async def voice(self, *, task_id: str, account_id: str, role: dict, text: str) -> dict | None:
+        service = self.tts.get(role.get('tts_service'))
+        voice = role.get('tts_voice')
+        if service is None or voice not in service.voices:
+            return None
+        try:
+            async with self.usage(
+                account_id = account_id,
+                task_id = task_id,
+                asset_id = None,
+                operation = 'tts',
+                supplier = service.id,
+                price = {
+                    'version': service.price_version,
+                    'currency': service.currency,
+                    'per_million_characters': str(service.per_million_characters),
+                },
+            ) as call:
+                audio = await self.gateway.synthesize(
+                    service = service, voice = voice, text = text, limit = self.options.voice_bytes
+                )
+                characters = len(text) + (
+                    len(HAN.findall(text)) if service.protocol == 'deepseek' else 0
+                )
+                call['usage'] = {'characters': characters, 'voice': voice, 'bytes': len(audio)}
+                call['cost'] = Decimal(characters) / 1000000 * service.per_million_characters
+            return await asyncio.to_thread(
+                self.assets.save,
+                stream = BytesIO(audio),
+                asset_id = str(uuid4()),
+                account_id = account_id,
+                kind = 'voice',
+                name = '语音.wav',
+            )
+        except (*PROVIDER_ERRORS, AccountError):
+            return None
+
+    async def serve(self) -> None:
+        with self.database.session(write = True) as session:
+            session.execute(
+                statement = update(MediaCall)
+                .where(MediaCall.status == 'calling')
+                .values(status = 'uncertain')
+            )
+            session.execute(
+                statement = update(MediaNote)
+                .where(MediaNote.status == 'processing')
+                .values(status = 'failed')
+            )
+        model = self.annotation_model
+        if model is None:
+            return
+        while True:
+            with self.database.session() as session:
+                asset = session.scalar(
+                    statement = select(Asset)
+                    .where(
+                        Asset.kind == 'sticker',
+                        Asset.status.in_(('pending', 'unavailable')),
+                    )
+                    .order_by(Asset.created_at)
+                    .limit(1)
+                )
+            if asset is None:
+                await asyncio.sleep(delay = 1)
+                continue
+            await self.label(asset = asset, model = model)
+
+    async def label(self, *, asset: Asset, model: ModelService) -> None:
+        try:
+            images = await asyncio.to_thread(
+                frames,
+                path = self.assets.path(asset_id = asset.id),
+                maximum = self.options.sticker_frames,
+            )
+            response = await self.completions.complete(
+                task_id = None,
+                account_id = asset.owner_id,
+                asset_id = asset.id,
+                model = model,
+                stage = 'sticker_label',
+                json_mode = True,
+                messages = [
+                    {
+                        'role': 'user',
+                        'content': [
+                            text_block(
+                                '这些是同一个表情的代表帧。简述画面和情绪，给出使用场合的标签。返回 JSON：'
+                                '{"description":"生动简短的画面描述","tags":["标签"]}。',
+                            ),
+                            *images,
+                        ],
+                    }
+                ],
+            )
+            value = json.loads(s = response['content'])
+            description = value['description'].strip()[:320]
+            tags = list(
+                dict.fromkeys(
+                    tag.strip()[:32]
+                    for tag in value['tags']
+                    if isinstance(tag, str) and tag.strip()
+                )
+            )[:12]
+            status = 'ready' if description or tags else 'failed'
+        except (ModelFailure, OSError, ValueError, KeyError, TypeError, AttributeError):
+            description, tags, status = '', [], 'failed'
+        with self.database.session(write = True) as session:
+            stored = session.get(entity = Asset, ident = asset.id)
+            stored.description, stored.tags, stored.status = description, tags, status
+            sticker_event(session = session, asset = stored)
+            accounts = self._changed(session = session, asset_id = asset.id, index = status == 'ready')
+        if asset.owner_id is not None:
+            accounts.add(asset.owner_id)
+        for account_id in accounts:
+            self.signals.notify(account_id = account_id)

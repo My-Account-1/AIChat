@@ -12,6 +12,7 @@ from aichat.adapters.dashscope import DashScope, RetrievalUnavailable
 from aichat.config import MemoryOptions
 from aichat.modules.accounts import AccountError
 from aichat.modules.chat.messages import message_payloads
+from aichat.modules.media.assets import memory_body
 from aichat.modules.groups.relations import model_roster
 from aichat.modules.memory.scope import Access, MemoryScope, access, sources
 from aichat.storage.groups import GroupName
@@ -122,6 +123,7 @@ class Memory:
             else set()
         )
         for value in values:
+            value['text'] = memory_body(text = value['text'], asset = value['asset'])
             value['source'] = 'group_chat' if allowed.room else 'private_chat'
             value['source_title'] = allowed.room.title if allowed.room else '私聊'
             value['sender_revoked'] = value['sender_id'] in revoked

@@ -9,6 +9,7 @@ import httpx
 
 from aichat.config import ModelService
 from aichat.storage.database import Database
+from aichat.storage.media import MediaCall
 from aichat.storage.tables import ModelCall
 
 
@@ -63,13 +64,14 @@ class CompletionGateway:
     async def complete(
         self,
         *,
-        task_id: str,
-        account_id: str,
+        task_id: str | None,
+        account_id: str | None,
         model: ModelService,
         stage: str,
         messages: list[dict],
         tools: list[dict] | None = None,
         json_mode: bool = False,
+        asset_id: str | None = None,
     ) -> dict:
         request = {
             'model': model.model,
@@ -84,20 +86,30 @@ class CompletionGateway:
         if json_mode:
             request['response_format'] = {'type': 'json_object'}
         call_id = str(uuid4())
-        with self.database.session(write = True) as session:
-            session.add(
-                instance = ModelCall(
-                    id = call_id,
-                    account_id = account_id,
-                    task_id = task_id,
-                    stage = stage,
-                    model_id = model.id,
-                    model_snapshot = model.model_dump(mode = 'json'),
-                    request = request,
-                    status = 'calling',
-                    created_at = datetime.now(tz = UTC).isoformat(),
-                )
+        created = datetime.now(tz = UTC).isoformat()
+        if task_id is None:
+            record = MediaCall(
+                id = call_id, account_id = account_id, asset_id = asset_id,
+                operation = stage, service_id = model.id, price = model.price.model_dump(mode = 'json'),
+                status = 'calling', created_at = created,
             )
+        else:
+            # 请求审计保存消息结构，原图字节由附件目录承担。
+            recorded_messages = [
+                message | {'content': [
+                    {'type': 'image_url', 'image_url': {'url': '[附件图像]'}}
+                    if block.get('type') == 'image_url' else block
+                    for block in message['content']
+                ]} if isinstance(message.get('content'), list) else message
+                for message in messages
+            ]
+            record = ModelCall(
+                id = call_id, account_id = account_id, task_id = task_id,
+                stage = stage, model_id = model.id, model_snapshot = model.model_dump(mode = 'json'),
+                request = request | {'messages': recorded_messages}, status = 'calling', created_at = created,
+            )
+        with self.database.session(write = True) as session:
+            session.add(instance = record)
         try:
             key = os.environ.get(model.api_key_env)
             if not key:
@@ -111,14 +123,15 @@ class CompletionGateway:
             payload = response.json()
         except (httpx.HTTPError, ValueError, ModelFailure) as error:
             with self.database.session(write = True) as session:
-                call = session.get(entity = ModelCall, ident = call_id)
+                call = session.get(entity = type(record), ident = call_id)
                 call.status = 'uncertain' if isinstance(error, httpx.TransportError) else 'failed'
                 call.error = type(error).__name__ + ': ' + str(error)
             raise ModelFailure('模型服务暂未完成请求') from error
         usage = payload.get('usage')
         with self.database.session(write = True) as session:
-            call = session.get(entity = ModelCall, ident = call_id)
-            call.response = payload
+            call = session.get(entity = type(record), ident = call_id)
+            if isinstance(call, ModelCall):
+                call.response = payload
             call.usage = usage
             call.status = 'completed'
             call.estimated_cost = str(estimate_cost(model = model, usage = usage)) if usage else None

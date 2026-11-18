@@ -15,6 +15,7 @@ from aichat.modules.chat.conversations import (
 from aichat.modules.chat.messages import Links, message_payloads
 from aichat.modules.groups.relations import model_roster, shared_groups
 from aichat.modules.groups.routing import GroupRouter, ensure_group_task, inbox
+from aichat.modules.media.assets import resolve_asset
 from aichat.modules.schemas import DirectedBubble
 from aichat.storage.groups import GroupInput, GroupMember, GroupRoom
 from aichat.storage.tables import (
@@ -295,7 +296,8 @@ class ReplyStore:
                 task.status = 'publishing'
 
     def publish(
-        self, *, task_id: str, generation: int, index: int, text: str | DirectedBubble
+        self, *, task_id: str, generation: int, index: int, text: str | DirectedBubble,
+        voice_id: str | None = None,
     ) -> str:
         """检查打断、保存气泡和同步事件在同一认领事务完成。"""
         with self.database.session(write = True) as session:
@@ -331,14 +333,32 @@ class ReplyStore:
                 task.protect_first = True
                 return 'reorganize'
             links = Links()
+            bubble = text if isinstance(text, DirectedBubble) else None
+            asset = None
+            if bubble and bubble.sticker_id:
+                from aichat.modules.accounts import AccountError
+
+                try:
+                    candidate = resolve_asset(session = session, account_id = task.account_id, asset_id = str(bubble.sticker_id))
+                    if candidate.kind == 'sticker':
+                        asset = candidate
+                except AccountError:
+                    pass
+                if asset is None and not bubble.text:
+                    round_record = session.get(entity = ReplyRound, ident = (task_id, generation))
+                    round_record.published = max(round_record.published, index + 1)
+                    return 'skipped'
+            elif voice_id:
+                asset = resolve_asset(session = session, account_id = task.account_id, asset_id = voice_id)
+            text = bubble.text if bubble else text
             nickname = task.config_snapshot['role']['nickname']
             if room:
                 roster = model_roster(session = session, room = room, account_id = task.account_id)
                 names = {item['id']: item['name'] for item in roster}
                 member = session.get(entity = GroupMember, ident = (room.id, role.id))
                 nickname = member.nickname or nickname
-                if isinstance(text, DirectedBubble):
-                    reference = str(text.reference_id) if text.reference_id else None
+                if bubble:
+                    reference = str(bubble.reference_id) if bubble.reference_id else None
                     if (
                         reference
                         and session.scalar(
@@ -350,18 +370,18 @@ class ReplyStore:
                         is None
                     ):
                         reference = None
-                    nudge = str(text.nudge_target_id) if text.nudge_target_id else None
+                    nudge = str(bubble.nudge_target_id) if bubble.nudge_target_id else None
                     if nudge and (nudge not in names or nudge == role.id):
                         round_record = session.get(entity = ReplyRound, ident = (task_id, generation))
                         round_record.published = max(round_record.published, index + 1)
                         return 'skipped'
                     links = Links(
-                        mentioned = frozenset(str(item) for item in text.mentioned_ids)
+                        mentioned = frozenset(str(item) for item in bubble.mentioned_ids)
                         & (names.keys() - {role.id}),
                         reference = reference,
                         nudge = nudge,
                     )
-                    text = f'拍了拍{names[nudge]}' if nudge else text.text
+                    text = f'拍了拍{names[nudge]}' if nudge else bubble.text
                 member.last_spoke = time.time()
             message = Message(
                 id = message_id,
@@ -370,7 +390,7 @@ class ReplyStore:
                 sender_id = role.id,
                 sender_kind = 'role',
                 sender_name = nickname,
-                kind = 'nudge' if links.nudge else 'text',
+                kind = 'nudge' if links.nudge else asset.kind if asset else 'text',
                 nudge_target_id = links.nudge,
                 text = text,
                 created_at = now_text(),
@@ -379,7 +399,7 @@ class ReplyStore:
                 generation = generation,
                 bubble_index = index,
             )
-            self.chat.publish_message(session = session, message = message, links = links)
+            self.chat.publish_message(session = session, message = message, links = links, asset = asset)
             round_record = session.get(entity = ReplyRound, ident = (task_id, generation))
             round_record.published = max(round_record.published, index + 1)
             task.protect_first = False

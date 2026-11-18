@@ -11,6 +11,7 @@ from aichat.modules.accounts import Accounts
 from aichat.modules.characters import Characters
 from aichat.modules.chat.conversations import ChatStore
 from aichat.modules.groups.relations import Groups
+from aichat.modules.media.assets import Assets
 from aichat.modules.memory.search import Memory
 from aichat.modules.sync import LiveSignals, SyncLog
 
@@ -24,6 +25,7 @@ class Services:
     characters: Characters
     chat: ChatStore
     groups: Groups
+    assets: Assets
     memory: Memory
     sync: SyncLog
     signals: LiveSignals
