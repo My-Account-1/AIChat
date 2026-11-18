@@ -1,7 +1,7 @@
 [server]
 host = '127.0.0.1'
 port = 8000
-data_dir = '../data/phase6'
+data_dir = '../data/phase7'
 session_days = 30
 sync_page_size = 100
 heartbeat_seconds = 20

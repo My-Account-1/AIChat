@@ -21,6 +21,7 @@ from aichat.modules.media.assets import resolve_asset
 from aichat.modules.schemas import DirectedBubble
 from aichat.storage.activity import RetrievalCall
 from aichat.storage.groups import GroupInput, GroupMember, GroupRoom
+from aichat.storage.moments import MomentEvent
 from aichat.storage.tables import (
     OPEN_REPLY_STATES,
     RUNNING_REPLY_STATES,
@@ -100,6 +101,12 @@ class ReplyStore:
             Message.handled_by.is_(None),
             Conversation.role_id.is_not(None),
         ).correlate(ReplyTask).exists()
+        moment_input = select(MomentEvent.comment_id).where(
+            ReplyTask.scene == 'moments',
+            MomentEvent.role_id == ReplyTask.role_id,
+            MomentEvent.user_input.is_(True),
+            MomentEvent.handled.is_(False),
+        ).correlate(ReplyTask).exists()
         continuation = select(Appointment.id).where(
             Appointment.id == ReplyTask.wake_id,
             Appointment.status == 'scheduled',
@@ -112,7 +119,7 @@ class ReplyStore:
                     .where(ReplyTask.status == 'queued')
                     .order_by(
                         case(
-                            (or_(private_input, priority == 0), 0),
+                            (or_(private_input, priority == 0, moment_input), 0),
                             (continuation, 1),
                             else_ = func.coalesce(priority, 4),
                         ),

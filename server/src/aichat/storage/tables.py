@@ -152,7 +152,7 @@ class ReplyTask(Base):
     id: Mapped[str] = mapped_column(primary_key = True)
     account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
     role_id: Mapped[str] = mapped_column(ForeignKey('roles.id'))
-    conversation_id: Mapped[str] = mapped_column(ForeignKey('conversations.id'))
+    conversation_id: Mapped[str | None] = mapped_column(ForeignKey('conversations.id'))
     status: Mapped[str]
     created_at: Mapped[float]
     config_snapshot: Mapped[dict | None] = mapped_column(JSON)
@@ -163,6 +163,7 @@ class ReplyTask(Base):
     wake_id: Mapped[str | None]
     autonomous: Mapped[bool | None]
     scene: Mapped[str | None]
+    activity_kind: Mapped[str | None]
     activity_after: Mapped[float] = mapped_column(default = 0)
     quiet_gate: Mapped[dict | None] = mapped_column(JSON(none_as_null = True))
     error: Mapped[str | None]
@@ -180,6 +181,13 @@ Index(
     ReplyTask.role_id,
     unique = True,
     sqlite_where = ReplyTask.status.in_(RUNNING_REPLY_STATES),
+)
+
+Index(
+    'one_open_moments_task',
+    ReplyTask.role_id,
+    unique = True,
+    sqlite_where = (ReplyTask.scene == 'moments') & ReplyTask.status.in_(OPEN_REPLY_STATES),
 )
 
 

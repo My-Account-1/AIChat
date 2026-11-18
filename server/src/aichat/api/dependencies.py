@@ -14,6 +14,7 @@ from aichat.modules.chat.conversations import ChatStore
 from aichat.modules.groups.relations import Groups
 from aichat.modules.media.assets import Assets
 from aichat.modules.memory.search import Memory
+from aichat.modules.moments.store import Moments
 from aichat.modules.sync import LiveSignals, SyncLog
 
 
@@ -29,6 +30,7 @@ class Services:
     groups: Groups
     assets: Assets
     memory: Memory
+    moments: Moments
     sync: SyncLog
     signals: LiveSignals
     server_id: str

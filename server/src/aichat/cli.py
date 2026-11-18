@@ -45,10 +45,12 @@ def main() -> None:
         print(account_id)
     elif arguments.command == 'rebuild-memory':
         from aichat.modules.memory.index import MemoryIndex
+        from aichat.modules.moments.memory import MomentMemory
 
         database = Database(directory = settings.server.data_dir)
         index = MemoryIndex(database = database, options = settings.memory, semantic = None)
         index.initialize(rebuild = True)
+        MomentMemory(database = database, options = settings.memory, semantic = None).clear()
         print('Memory index cleared. Start the server to rebuild it.')
         database.engine.dispose()
     elif arguments.command == 'import-sticker':

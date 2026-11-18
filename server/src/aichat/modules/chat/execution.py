@@ -9,6 +9,7 @@ from aichat.adapters.chat_completions import ModelFailure
 from aichat.config import Settings
 from aichat.modules.chat.tasks import ReplyStore
 from aichat.modules.chat.replies import ReplyEngine
+from aichat.modules.moments.activities import MomentActivity
 from aichat.modules.schemas import DirectedBubble
 from aichat.modules.sync import LiveSignals
 
@@ -19,21 +20,25 @@ class ReplyWorker:
     """同角色串行、不同角色受控并发；任务输入始终留在数据库中。"""
 
     def __init__(
-        self, *, store: ReplyStore, engine: ReplyEngine, settings: Settings, signals: LiveSignals
+        self, *, store: ReplyStore, engine: ReplyEngine, settings: Settings, signals: LiveSignals,
+        moments: MomentActivity,
     ) -> None:
         self.store = store
         self.engine = engine
         self.settings = settings
         self.signals = signals
+        self.moments = moments
         self.models = {model.id: model.model_dump(mode = 'json') for model in settings.models}
         self.running: dict[str, tuple[str, asyncio.Task]] = {}
 
     async def serve(self) -> None:
         self.store.recover()
+        self.moments.recover(now = time.time())
         try:
             while True:
                 self.store.groups.route_due()
                 self.store.activity.pump(now = time.time())
+                self.moments.pump(now = time.time())
                 for task_id, (_, task) in list(self.running.items()):
                     if task.done():
                         self.running.pop(task_id)
@@ -46,15 +51,21 @@ class ReplyWorker:
                         break
                     if task.role_id in busy_roles:
                         continue
-                    if not self.store.is_group(conversation_id = task.conversation_id) and (
-                        self.store.ready_at(conversation_id = task.conversation_id) > time.time()
-                    ):
-                        continue
-                    if not self.store.claim(task_id = task.id, models = self.models):
-                        continue
+                    if task.scene == 'moments':
+                        if not self.moments.claim(task_id = task.id, models = self.models, now = time.time()):
+                            continue
+                        execute = self.moments.execute
+                    else:
+                        if not self.store.is_group(conversation_id = task.conversation_id) and (
+                            self.store.ready_at(conversation_id = task.conversation_id) > time.time()
+                        ):
+                            continue
+                        if not self.store.claim(task_id = task.id, models = self.models):
+                            continue
+                        execute = self.execute
                     self.running[task.id] = (
                         task.role_id,
-                        asyncio.create_task(coro = self.execute(task_id = task.id)),
+                        asyncio.create_task(coro = execute(task_id = task.id)),
                     )
                     busy_roles.add(task.role_id)
                 await asyncio.sleep(delay = self.settings.chat.poll_seconds)

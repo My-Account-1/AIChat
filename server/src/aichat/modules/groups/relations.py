@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from aichat.config import Settings
 from aichat.modules.accounts import AccountError
+from aichat.modules.moments.access import freeze_on_loss
 from aichat.modules.activity.schedule import cancel_wakes
 from aichat.modules.sync import emit
 from aichat.storage.groups import GroupBoundary, GroupInput, GroupMember, GroupName, GroupRoom
@@ -248,10 +249,11 @@ class Groups:
             active = {
                 member.role_id: member for member, _ in members(session = session, group_id = group_id)
             }
-            for role_id in active.keys() - role_ids:
-                leave(session = session, member = active[role_id], sequence = sequence)
-            for role_id in sorted(role_ids - active.keys()):
-                enter(session = session, room = room, role_id = role_id, sequence = sequence)
+            with freeze_on_loss(session = session, account_id = account_id):
+                for role_id in active.keys() - role_ids:
+                    leave(session = session, member = active[role_id], sequence = sequence)
+                for role_id in sorted(role_ids - active.keys()):
+                    enter(session = session, room = room, role_id = role_id, sequence = sequence)
             return emit_group(session = session, room = room, account_id = account_id)
 
     def nickname(self, *, account_id: str, group_id: str, role_id: str, nickname: str) -> dict:
@@ -293,11 +295,13 @@ class Groups:
             if state == 'dissolved':
                 if confirmation_id != room.confirmation_id or time.time() < room.confirmation_after:
                     raise AccountError(message = '请完成解散确认', status = 409)
-                sequence = last_sequence(session = session, group_id = group_id)
-                for member, _ in members(session = session, group_id = group_id):
-                    leave(session = session, member = member, sequence = sequence)
-                pause_tasks(session = session, group_id = group_id)
-                room.confirmation_id = room.confirmation_after = None
+                with freeze_on_loss(session = session, account_id = account_id):
+                    sequence = last_sequence(session = session, group_id = group_id)
+                    for member, _ in members(session = session, group_id = group_id):
+                        leave(session = session, member = member, sequence = sequence)
+                    pause_tasks(session = session, group_id = group_id)
+                    room.state = state
+                    room.confirmation_id = room.confirmation_after = None
             elif state == 'inactive':
                 pause_tasks(session = session, group_id = group_id)
                 room.activity_after_seq = last_sequence(session = session, group_id = group_id)

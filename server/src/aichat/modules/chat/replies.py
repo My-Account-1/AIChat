@@ -77,6 +77,7 @@ def character_context(*, context: dict) -> str:
     if wake:
         activity = {
             'private_default': '主动联系检查。根据当下情况决定是否开启新话题。',
+            'moment_chat': '你想私下聊一聊朋友圈看到的内容。结合先前意图和现在的交流决定是否联系。',
             'group_default': '群聊目前安静，判断是否由你自然地开启一个话题，可以保持沉默。',
             'continue': '先前计划在此时继续，结合已有交流重新判断。',
             'wait': '此前设置的等待时间已到，结合现况决定是否接话。',

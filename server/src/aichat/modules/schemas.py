@@ -49,6 +49,8 @@ class RoleConfig(BaseModel):
     memory_budget: int | None = Field(default = None, ge = 0, le = 8000)
     proactive_private: bool = False
     unanswered_followup: bool = False
+    browse_moments: bool = False
+    publish_moments: bool = False
     quiet_hours: QuietHours | None = None
 
     @field_validator('avatar')

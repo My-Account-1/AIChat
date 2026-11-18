@@ -53,7 +53,7 @@ router = APIRouter(prefix = '/v1')
 
 @router.get('/server')
 def server_info(service: ApiServices):
-    return {'server_id': service.server_id, 'protocol_version': 5, 'name': 'AIChat'}
+    return {'server_id': service.server_id, 'protocol_version': 6, 'name': 'AIChat'}
 
 
 @router.post('/auth/login')

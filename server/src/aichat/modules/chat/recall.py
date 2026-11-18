@@ -28,7 +28,7 @@ class NameQuery(BaseModel):
 
 
 class SourceQuery(BaseModel):
-    """列出当前角色的私聊和群聊来源。"""
+    """列出当前角色的私聊、群聊和朋友圈来源。"""
 
 
 def _function(name: str, description: str, schema: type[BaseModel]) -> dict:
@@ -45,12 +45,12 @@ def _function(name: str, description: str, schema: type[BaseModel]) -> dict:
 MEMORY_TOOLS = [
     _function(
         'search_memory',
-        '检索角色可见的聊天原文，可指定会话和作者、提及、引用、时间。留空 query 按时间查询。',
+        '检索角色可见的聊天或朋友圈原文，可按来源、作者、提及、引用及时间筛选。留空 query 按时间查询。',
         SearchRequest,
     ),
     _function('expand_memory', '按原消息 ID 展开附近记录，适合确认问答和话题背景。', NearbyQuery),
     _function('resolve_memory_name', '按昵称或曾用名查找会话参与者的稳定 ID。', NameQuery),
-    _function('list_memory_sources', '列出当前角色可检索的私聊及群聊 ID。', SourceQuery),
+    _function('list_memory_sources', '列出当前角色可检索的私聊、群聊及朋友圈来源 ID。', SourceQuery),
 ]
 
 
@@ -94,6 +94,9 @@ class Recall:
             }
             if raw['reference_id']:
                 entry['reference_id'] = raw['reference_id']
+            if raw.get('post_id'):
+                entry['post_id'] = raw['post_id']
+                entry['record_type'] = raw['kind']
             if raw['mentioned_ids']:
                 entry['mentioned_ids'] = raw['mentioned_ids']
             if raw['sender_revoked']:

@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from aichat.adapters.chat_completions import CompletionGateway
 from aichat.adapters.dashscope import DashScope
 from aichat.adapters.media import MediaGateway
-from aichat.api import accounts, characters, chats, groups, media, memory, realtime
+from aichat.api import accounts, characters, chats, groups, media, memory, moments, realtime
 from aichat.api.dependencies import Services
 from aichat.config import Settings
 from aichat.modules.accounts import AccountError, Accounts
@@ -27,6 +27,8 @@ from aichat.modules.media.assets import Assets
 from aichat.modules.media.processing import MediaProcessor
 from aichat.modules.memory.index import MemoryIndex
 from aichat.modules.memory.search import Memory
+from aichat.modules.moments.activities import MomentActivity
+from aichat.modules.moments.store import Moments
 from aichat.modules.sync import LiveSignals, SyncLog
 from aichat.storage.database import Database
 
@@ -78,11 +80,18 @@ def create_app(
         memory = memories,
         media = processing,
     )
-    worker = ReplyWorker(store = store, engine = engine, settings = actual, signals = signals)
+    moment_store = Moments(database = database)
+    moment_activity = MomentActivity(
+        moments = moment_store, schedule = activity, settings = actual,
+        gateway = completions, memory = memories, media = processing, signals = signals,
+    )
+    worker = ReplyWorker(store = store, engine = engine, settings = actual, signals = signals, moments = moment_activity)
 
     @asynccontextmanager
     async def lifespan(app):
-        tasks = [asyncio.create_task(coro = method()) for method in (processing.serve, worker.serve, index.serve)]
+        tasks = [asyncio.create_task(coro = method()) for method in (
+            processing.serve, worker.serve, index.serve, memories.moments.serve,
+        )]
         try:
             yield
         finally:
@@ -104,6 +113,7 @@ def create_app(
         groups = Groups(chat = chat, settings = actual),
         assets = assets,
         memory = memories,
+        moments = moment_store,
         sync = SyncLog(database = database, page_size = actual.server.sync_page_size),
         signals = signals,
         server_id = database.server_id,
@@ -120,6 +130,7 @@ def create_app(
         groups.router,
         media.router,
         memory.router,
+        moments.router,
         realtime.router,
     ):
         app.include_router(router = router)

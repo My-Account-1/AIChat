@@ -9,7 +9,7 @@ from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.orm import Session
 
 from aichat.storage.tables import Base, ServerIdentity
-from aichat.storage import activity, groups, media, memory
+from aichat.storage import activity, groups, media, memory, moments
 
 
 class Database:
@@ -45,19 +45,18 @@ class Database:
             )
 
         schema = inspect(self.engine)
-        if schema.has_table('conversations'):
-            role_column = next(
-                column
-                for column in schema.get_columns('conversations')
-                if column['name'] == 'role_id'
-            )
-            if not role_column['nullable']:
+        if schema.has_table('reply_tasks'):
+            fields = {column['name'] for column in schema.get_columns('reply_tasks')}
+            if 'activity_kind' not in fields:
                 self.engine.dispose()
-                raise RuntimeError('当前数据库为私聊结构。请为群聊版本指定新的 data_dir。')
+                raise RuntimeError('当前数据库为早期结构。请为朋友圈版本指定新的 data_dir。')
         Base.metadata.create_all(bind = self.engine)
         with self.engine.begin() as connection:
             connection.exec_driver_sql(
                 'CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(tokens, tokenize = "unicode61")'
+            )
+            connection.exec_driver_sql(
+                'CREATE VIRTUAL TABLE IF NOT EXISTS moment_fts USING fts5(tokens, tokenize = "unicode61")'
             )
         with self.session(write = True) as session:
             identity = session.get(entity = ServerIdentity, ident = 'server_id')

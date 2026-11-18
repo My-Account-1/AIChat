@@ -9,6 +9,7 @@ from sqlalchemy import bindparam, column, func, literal_column, select, table
 from sqlalchemy.orm import Session
 
 from aichat.adapters.dashscope import DashScope, RetrievalUnavailable
+from aichat.modules.moments.memory import SOURCE, MomentMemory
 from aichat.config import MemoryOptions
 from aichat.modules.accounts import AccountError
 from aichat.modules.chat.messages import message_payloads
@@ -102,10 +103,12 @@ class Memory:
         self.database = database
         self.options = options
         self.semantic = semantic
+        self.moments = MomentMemory(database = database, options = options, semantic = semantic)
 
     def sources(self, *, scope: MemoryScope) -> list[dict]:
         with self.database.session() as session:
-            return sources(session = session, scope = scope)
+            result = sources(session = session, scope = scope)
+        return [*result, {'id': SOURCE, 'title': '朋友圈', 'source': SOURCE, 'state': 'active'}]
 
     def _records(self, *, session: Session, rows: list[Message], allowed: Access) -> list[dict]:
         values = message_payloads(session = session, rows = rows)
@@ -133,6 +136,8 @@ class Memory:
         self, *, scope: MemoryScope, request: SearchRequest, excluded: set[str] | None = None
     ) -> dict:
         """浏览本角色正式记录，索引进度独立返回。"""
+        if scope.conversation_id == SOURCE:
+            return self.moments.page(scope = scope, request = request, excluded = excluded)
         with self.database.session() as session:
             allowed = access(session = session, scope = scope)
             statement = allowed.messages().where(*request.predicates())
@@ -161,6 +166,8 @@ class Memory:
         self, *, scope: MemoryScope, message_id: str, before: int = 5, after: int = 5
     ) -> dict:
         """以原消息 ID 定位同会话邻近记录。"""
+        if scope.conversation_id == SOURCE:
+            return self.moments.expand(scope = scope, message_id = message_id, before = before, after = after)
         with self.database.session() as session:
             allowed = access(session = session, scope = scope)
             query = allowed.messages()
@@ -188,6 +195,8 @@ class Memory:
 
     def resolve_name(self, *, scope: MemoryScope, name: str) -> list[dict]:
         """在同一范围内读取名称快照与群昵称历史。"""
+        if scope.conversation_id == SOURCE:
+            return self.moments.resolve_name(scope = scope, name = name)
         with self.database.session() as session:
             allowed = access(session = session, scope = scope)
             names: dict[str, list[str]] = {}
@@ -407,6 +416,8 @@ class Memory:
         """融合词项、向量和重排，以原消息 ID 还原和去重。"""
         if request.conversation_id is not None:
             scope = replace(scope, conversation_id = request.conversation_id)
+        if scope.conversation_id == SOURCE:
+            return await self.moments.search(scope = scope, request = request, excluded = excluded, task_id = task_id)
         query = normalize(request.query)
         if not query:
             return await asyncio.to_thread(
@@ -464,6 +475,8 @@ class Memory:
 
     def available(self, *, scope: MemoryScope, excluded: set[str] | None = None) -> bool:
         """只有可检索的片段才需要发起外部查询。"""
+        if scope.conversation_id == SOURCE:
+            return self.moments.available(scope = scope, excluded = excluded)
         with self.database.session() as session:
             allowed = access(session = session, scope = scope)
             query = (

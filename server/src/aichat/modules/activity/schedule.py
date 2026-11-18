@@ -64,13 +64,18 @@ class ActivitySchedule:
         self.participation_seconds = participation_seconds
         self.next_scan = 0.0
 
-    def _interval(self, *, scene: str, unanswered: int = 0) -> float:
-        base = self.options.group_seconds if scene == 'group' else self.options.private_seconds
+    def interval(self, *, scene: str, unanswered: int = 0) -> float:
+        base = {
+            'group': self.options.group_seconds,
+            'private': self.options.private_seconds,
+            'browse': self.options.moment_browse_seconds,
+            'publish': self.options.moment_publish_seconds,
+        }[scene]
         factor = min(self.options.unanswered_max_factor, 1 + unanswered * self.options.unanswered_step)
         jitter = self.options.jitter_fraction
         return base * factor * random.uniform(1 - jitter, 1 + jitter)
 
-    def _spread(self, *, key: str) -> float:
+    def spread(self, *, key: str) -> float:
         # 稳定抖动使重复检查共享同一个可执行时刻。
         seed = int.from_bytes(hashlib.blake2s(key.encode(), digest_size = 4).digest()) / 0xFFFFFFFF
         return self.options.resume_min_seconds + seed * (
@@ -112,6 +117,23 @@ class ActivitySchedule:
             ),
         )
 
+    def private_from_moment(self, *, session: Session, task: ReplyTask, role: Role, intent: str) -> None:
+        """跨到私聊的意图交给私聊按自己的规则启动。"""
+        if role.state != 'active' or not role.config.get('proactive_private'):
+            return
+        conversation_id = role.conversation_id
+        existing = session.scalar(statement = select(Appointment).where(
+            Appointment.conversation_id == conversation_id,
+            Appointment.status == 'scheduled',
+            Appointment.decision['kind'].as_string() != 'private_default',
+        ).limit(1))
+        if existing is None and session.scalar(statement = self._active(conversation_id = conversation_id).limit(1)) is None:
+            self._new_wake(
+                session = session, conversation_id = conversation_id, account_id = task.account_id,
+                decision = {'kind': 'moment_chat', 'intent': intent},
+                when = time.time(), role_id = role.id, source_task = task.id,
+            )
+
     def recover(self, *, session: Session, now: float) -> None:
         """保留明确预约，错过的默认周期从恢复时刻重新计时。"""
         overdue = session.scalars(
@@ -122,10 +144,10 @@ class ActivitySchedule:
         )
         for wake in overdue:
             kind = wake.decision['kind']
-            spread = self._spread(key = wake.id)
+            spread = self.spread(key = wake.id)
             if kind in ('private_default', 'group_default'):
                 scene = 'group' if kind == 'group_default' else 'private'
-                wake.due_at = now + self._interval(scene = scene) + spread
+                wake.due_at = now + self.interval(scene = scene) + spread
                 wake.decision = {'kind': kind}
                 # 已开始的默认批次按原任务恢复，新的周期由完成后重新决定。
                 running = session.scalar(statement = self._active(conversation_id = wake.conversation_id)
@@ -141,7 +163,7 @@ class ActivitySchedule:
             ),
         ):
             if task.wake_id is None or task.config_snapshot is not None:
-                task.activity_after = max(task.activity_after, now + self._spread(key = task.id))
+                task.activity_after = max(task.activity_after, now + self.spread(key = task.id))
 
     def _active(self, *, conversation_id: str, role_id: str | None = None):
         query = select(ReplyTask).where(
@@ -180,7 +202,7 @@ class ActivitySchedule:
             self._new_wake(
                 session = session, conversation_id = role.conversation_id, account_id = role.account_id,
                 role_id = role.id, decision = {'kind': 'private_default'},
-                when = now + self._interval(scene = 'private') + self._spread(key = role.id),
+                when = now + self.interval(scene = 'private') + self.spread(key = role.id),
             )
         rooms = session.execute(
             statement = select(GroupRoom, Conversation.account_id)
@@ -198,7 +220,7 @@ class ActivitySchedule:
             self._new_wake(
                 session = session, conversation_id = room.id, account_id = account_id,
                 decision = {'kind': 'group_default'},
-                when = now + self._interval(scene = 'group') + self._spread(key = room.id),
+                when = now + self.interval(scene = 'group') + self.spread(key = room.id),
             )
 
     def pump(self, *, now: float) -> None:
@@ -260,7 +282,7 @@ class ActivitySchedule:
 
     def _reset_group(self, *, wake: Appointment, now: float) -> None:
         wake.decision = {'kind': 'group_default'}
-        wake.due_at = now + self._interval(scene = 'group')
+        wake.due_at = now + self.interval(scene = 'group')
         wake.deferred_until = 0
 
     def eligibility_at(
@@ -275,7 +297,7 @@ class ActivitySchedule:
             task.quiet_gate = gate = None
         until = quiet_until(config = role_config, timezone = zone, now = now)
         if until and (not gate or gate['until'] < until):
-            task.quiet_gate = gate = {'setting': key, 'until': until + self._spread(key = task.id)}
+            task.quiet_gate = gate = {'setting': key, 'until': until + self.spread(key = task.id)}
         limit = self.billing.earliest(
             session = session, account_id = task.account_id, scene = task.scene,
             continuing = continuing, now = now,
@@ -421,7 +443,7 @@ class ActivitySchedule:
         when = now + decision['delay_seconds'] if kind != 'end' and decision.get('delay_seconds') else None
         if scene == 'private' and kind == 'end' and task.config_snapshot['role'].get('proactive_private'):
             unanswered = self._unanswered(session = session, conversation_id = task.conversation_id)
-            when = now + self._interval(scene = scene, unanswered = unanswered)
+            when = now + self.interval(scene = scene, unanswered = unanswered)
             decision = {'kind': 'private_default'}
         if scene == 'private' or when is not None:
             self._new_wake(

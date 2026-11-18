@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aichat.modules.accounts import AccountError
+from aichat.modules.moments.store import Moments
 from aichat.modules.groups.relations import remove_revoked, shared_groups
 from aichat.modules.schemas import RoleConfig, RoleWrite
 from aichat.modules.chat.conversations import ChatStore, now_text
@@ -51,6 +52,7 @@ class Characters:
         self.database = database
         self.settings = settings
         self.chat = chat
+        self.moments = Moments(database = database)
 
     def validate_config(self, *, config: RoleConfig) -> None:
         models = {model.id: model for model in self.settings.models}
@@ -188,13 +190,14 @@ class Characters:
                     raise AccountError(message = '请先确认注销', status = 409)
                 if time.time() < role.confirmation_after:
                     raise AccountError(message = '请等待确认倒计时结束', status = 409)
-            role.state = state
-            role.revoked_at = now_text() if state == 'revoked' else None
-            role.confirmation_id = None
-            role.confirmation_after = None
-            self.chat.relationship_changed(session = session, role = role)
-            if state == 'revoked':
-                remove_revoked(session = session, role = role)
+            with self.moments.role_change(session = session, role = role):
+                role.state = state
+                role.revoked_at = now_text() if state == 'revoked' else None
+                role.confirmation_id = None
+                role.confirmation_after = None
+                self.chat.relationship_changed(session = session, role = role)
+                if state == 'revoked':
+                    remove_revoked(session = session, role = role)
             result = role_payload(session = session, role = role)
             emit(
                 session = session,

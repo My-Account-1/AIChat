@@ -3,7 +3,7 @@ env_file = '../.env'
 [server]
 host = '0.0.0.0'
 port = 18084
-data_dir = '../data/phase6'
+data_dir = '../data/phase7'
 
 [chat]
 quiet_seconds = 1
@@ -31,6 +31,9 @@ max_members = 30
 [activity]
 scan_seconds = 1
 private_seconds = 21600
+moment_browse_seconds = 10800
+moment_publish_seconds = 86400
+moment_batch = 6
 group_seconds = 14400
 jitter_fraction = 0.25
 unanswered_step = 0.5
