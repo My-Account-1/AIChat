@@ -4,9 +4,11 @@ import math
 import time
 from uuid import UUID, uuid4, uuid5
 
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, or_, select, update
 
-from aichat.config import ChatOptions, GroupOptions
+from aichat.config import ActivityOptions, ChatOptions, GroupOptions
+from aichat.modules.activity.billing import ActivityBilling
+from aichat.modules.activity.schedule import ActivitySchedule
 from aichat.modules.chat.conversations import (
     ChatStore,
     now_text,
@@ -17,6 +19,7 @@ from aichat.modules.groups.relations import model_roster, shared_groups
 from aichat.modules.groups.routing import GroupRouter, ensure_group_task, inbox
 from aichat.modules.media.assets import resolve_asset
 from aichat.modules.schemas import DirectedBubble
+from aichat.storage.activity import RetrievalCall
 from aichat.storage.groups import GroupInput, GroupMember, GroupRoom
 from aichat.storage.tables import (
     OPEN_REPLY_STATES,
@@ -43,12 +46,22 @@ class ReplyStore:
     """管理已入队任务与实际发布，复用会话投影与输入规则。"""
 
     def __init__(
-        self, *, chat: ChatStore, options: ChatOptions, groups: GroupRouter | None = None
+        self, *, chat: ChatStore, options: ChatOptions, groups: GroupRouter | None = None,
+        activity: ActivitySchedule | None = None,
     ) -> None:
         self.chat = chat
         self.database = chat.database
         self.options = options
         self.groups = groups or GroupRouter(database = self.database, options = GroupOptions())
+        if activity is None:
+            defaults = ActivityOptions()
+            activity = ActivitySchedule(
+                database = self.database,
+                options = defaults,
+                billing = ActivityBilling(database = self.database, options = defaults),
+                participation_seconds = self.groups.options.participation_seconds,
+            )
+        self.activity = activity
 
     def recover(self) -> None:
         """保留已发布事实，对未完成回合重新组织；在途调用标记结果不确定。"""
@@ -59,10 +72,16 @@ class ReplyStore:
                 .values(status = 'uncertain', error = '服务重启时调用结果未确认')
             )
             session.execute(
+                statement = update(RetrievalCall)
+                .where(RetrievalCall.status == 'calling')
+                .values(status = 'uncertain')
+            )
+            session.execute(
                 statement = update(ReplyTask)
                 .where(ReplyTask.status.in_(RUNNING_REPLY_STATES))
                 .values(status = 'queued', protect_first = True)
             )
+            self.activity.recover(session = session, now = time.time())
 
     def ready(self) -> list[ReplyTask]:
         priority = (
@@ -75,12 +94,30 @@ class ReplyStore:
             .correlate(ReplyTask)
             .scalar_subquery()
         )
+        private_input = select(Message.id).join(Conversation, Conversation.id == Message.conversation_id).where(
+            Message.conversation_id == ReplyTask.conversation_id,
+            Message.sender_kind == 'user',
+            Message.handled_by.is_(None),
+            Conversation.role_id.is_not(None),
+        ).correlate(ReplyTask).exists()
+        continuation = select(Appointment.id).where(
+            Appointment.id == ReplyTask.wake_id,
+            Appointment.status == 'scheduled',
+            Appointment.decision['kind'].as_string().in_(('continue', 'wait')),
+        ).correlate(ReplyTask).exists()
         with self.database.session() as session:
             return list(
                 session.scalars(
                     statement = select(ReplyTask)
                     .where(ReplyTask.status == 'queued')
-                    .order_by(func.coalesce(priority, 0), ReplyTask.created_at)
+                    .order_by(
+                        case(
+                            (or_(private_input, priority == 0), 0),
+                            (continuation, 1),
+                            else_ = func.coalesce(priority, 4),
+                        ),
+                        ReplyTask.created_at,
+                    )
                 )
             )
 
@@ -140,7 +177,9 @@ class ReplyStore:
             if running is not None:
                 return False
             room = session.get(entity = GroupRoom, ident = task.conversation_id)
-            if room and self.groups.discard_expired(session = session, task = task):
+            if not self.activity.claim(
+                session = session, task = task, room = room, role = role, now = time.time(),
+            ):
                 return False
             if task.config_snapshot is None:
                 user = session.get(entity = Account, ident = task.account_id)
@@ -208,7 +247,7 @@ class ReplyStore:
             )
             for row in recent:
                 if row.id in selected_ids or (
-                    not room and row.sender_kind == 'user' and row.seq > cutoff
+                    not room and row.sender_kind == 'user' and row.handled_by is None and row.seq > cutoff
                 ):
                     continue
                 size = estimate_tokens(text = row.text)
@@ -238,6 +277,7 @@ class ReplyStore:
                 }
             return {
                 'snapshot': task.config_snapshot,
+                'wake': self.activity.input_context(session = session, task = task),
                 'messages': message_payloads(session = session, rows = selected),
                 'group': group,
                 'input_ids': [row.id for row in pending if row.seq <= cutoff],
@@ -316,6 +356,14 @@ class ReplyStore:
                     role_id = role.id,
                     after = task.observed_until,
                 )
+                if not interrupted and self.activity.searching(session = session, task = task):
+                    interrupted = session.scalar(
+                        statement = select(Message.id).where(
+                            Message.conversation_id == room.id,
+                            Message.seq > task.observed_until,
+                            Message.sender_id != role.id,
+                        ).limit(1),
+                    ) is not None
             else:
                 interrupted = (
                     session.scalar(
@@ -400,6 +448,7 @@ class ReplyStore:
                 bubble_index = index,
             )
             self.chat.publish_message(session = session, message = message, links = links, asset = asset)
+            self.activity.published(session = session, task = task)
             round_record = session.get(entity = ReplyRound, ident = (task_id, generation))
             round_record.published = max(round_record.published, index + 1)
             task.protect_first = False
@@ -412,6 +461,9 @@ class ReplyStore:
             if task.status not in OPEN_REPLY_STATES:
                 return
             task.status = 'done'
+            spoke = session.scalar(
+                statement = select(Message.id).where(Message.task_id == task.id).limit(1),
+            ) is not None
             room = session.get(entity = GroupRoom, ident = task.conversation_id)
             if room:
                 round_record = session.get(entity = ReplyRound, ident = (task_id, task.generation))
@@ -426,9 +478,6 @@ class ReplyStore:
                     .values(handled_by = task_id)
                 )
                 member = session.get(entity = GroupMember, ident = (room.id, task.role_id))
-                spoke = session.scalar(
-                    statement = select(Message.id).where(Message.task_id == task.id).limit(1)
-                )
                 member.silent_until = (
                     0 if spoke else time.time() + self.groups.options.silence_seconds
                 )
@@ -447,22 +496,8 @@ class ReplyStore:
                 )
                 remaining = pending_messages(conversation_id = task.conversation_id)
             pending = session.scalar(statement = remaining.limit(1))
-            due_at = (
-                time.time() + decision['delay_seconds']
-                if decision['kind'] != 'end' and decision.get('delay_seconds')
-                else None
-            )
-            session.add(
-                instance = Appointment(
-                    id = str(uuid4()),
-                    account_id = task.account_id,
-                    role_id = task.role_id,
-                    conversation_id = task.conversation_id,
-                    task_id = task_id,
-                    decision = decision,
-                    due_at = due_at,
-                    status = 'cancelled' if pending else 'scheduled',
-                )
+            self.activity.finish(
+                session = session, task = task, decision = decision, spoke = spoke, pending = pending is not None,
             )
             if room:
                 ensure_group_task(session = session, group_id = room.id, role_id = task.role_id)
@@ -479,6 +514,10 @@ class ReplyStore:
                 return
             task.status = 'failed'
             task.error = error
+            spoke = session.scalar(
+                statement = select(Message.id).where(Message.task_id == task.id).limit(1),
+            ) is not None
+            self.activity.finish(session = session, task = task, decision = None, spoke = spoke, pending = False)
             session.get(entity = Conversation, ident = task.conversation_id).reply_error = (
                 '回复暂未完成，请重试'
             )

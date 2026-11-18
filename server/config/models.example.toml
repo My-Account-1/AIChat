@@ -3,7 +3,7 @@ env_file = '../.env'
 [server]
 host = '0.0.0.0'
 port = 18084
-data_dir = '../data/phase4'
+data_dir = '../data/phase6'
 
 [chat]
 quiet_seconds = 1
@@ -27,6 +27,25 @@ expected_extra = 1
 silence_seconds = 30
 participation_seconds = 300
 max_members = 30
+
+[activity]
+scan_seconds = 1
+private_seconds = 21600
+group_seconds = 14400
+jitter_fraction = 0.25
+unanswered_step = 0.5
+unanswered_max_factor = 4
+group_candidates = 3
+recovery_seconds = 86400
+resume_min_seconds = 30
+resume_max_seconds = 180
+debt_delay_seconds = 120
+debt_max_seconds = 3600
+
+[activity.limits]
+private = '0.25'
+group = '0.75'
+moments = '0.25'
 
 [memory]
 context_budget = 1200
@@ -66,6 +85,9 @@ per_million_characters = 150
 # embedding_model = 'qwen3.7-text-embedding'
 # dimension = 2560
 # rerank_model = 'qwen3.7-text-rerank'
+# price_version = '2026-11-18-configured'
+# embedding_per_million = 0.5
+# rerank_per_million = 0.5
 
 [[models]]
 id = 'deepseek-flash'

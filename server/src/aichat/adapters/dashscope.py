@@ -1,12 +1,17 @@
 """DashScope 文本编码和候选重排协议。"""
 
 import os
+from datetime import UTC, datetime
+from decimal import Decimal
 from math import isfinite
+from uuid import uuid4
 
 import httpx
 from sqlite_vec import serialize_float32
 
 from aichat.config import SemanticSearch
+from aichat.storage.activity import RetrievalCall
+from aichat.storage.database import Database
 
 
 class RetrievalUnavailable(Exception):
@@ -16,14 +21,26 @@ class RetrievalUnavailable(Exception):
 class DashScope:
     """只收发用于检索的正文、查询和候选位置。"""
 
-    def __init__(self, *, config: SemanticSearch, client: httpx.AsyncClient) -> None:
+    def __init__(self, *, config: SemanticSearch, client: httpx.AsyncClient, database: Database) -> None:
         self.config = config
         self.client = client
+        self.database = database
 
-    async def _request(self, *, route: str, body: dict) -> dict:
+    async def _request(
+        self, *, route: str, body: dict, account_id: str, task_id: str | None,
+        operation: str, unit_price: Decimal,
+    ) -> dict:
         key = os.getenv(self.config.api_key_env)
         if not key:
             raise RetrievalUnavailable('未配置语义服务凭据')
+        call_id = str(uuid4())
+        with self.database.session(write = True) as session:
+            session.add(instance = RetrievalCall(
+                id = call_id, account_id = account_id, task_id = task_id,
+                operation = operation, model_id = body['model'],
+                price = {'currency': 'CNY', 'version': self.config.price_version, 'per_million_tokens': str(unit_price)},
+                status = 'calling', created_at = datetime.now(tz = UTC).isoformat(),
+            ))
         try:
             response = await self.client.post(
                 url = f'{self.config.base_url.rstrip("/")}/{route}',
@@ -32,14 +49,27 @@ class DashScope:
                 timeout = self.config.timeout_seconds,
             )
             response.raise_for_status()
-            return response.json()['output']
+            payload = response.json()
+            output = payload['output']
         except (httpx.HTTPError, ValueError, KeyError) as error:
+            with self.database.session(write = True) as session:
+                call = session.get(entity = RetrievalCall, ident = call_id)
+                call.status = 'uncertain' if isinstance(error, httpx.TransportError) else 'failed'
             raise RetrievalUnavailable('语义服务请求失败') from error
+        with self.database.session(write = True) as session:
+            call = session.get(entity = RetrievalCall, ident = call_id)
+            call.status = 'completed'
+            call.usage = payload.get('usage')
+            if call.usage and 'total_tokens' in call.usage:
+                call.estimated_cost = str(Decimal(call.usage['total_tokens']) * unit_price / 1000000)
+        return output
 
-    async def embed(self, *, texts: list[str], kind: str) -> list[bytes]:
+    async def embed(self, *, texts: list[str], kind: str, account_id: str, task_id: str | None) -> list[bytes]:
         """分别使用 document 与 query 编码，按输入位置归还向量。"""
         output = await self._request(
             route = 'embeddings/text-embedding/text-embedding',
+            account_id = account_id, task_id = task_id,
+            operation = 'embedding_' + kind, unit_price = self.config.embedding_per_million,
             body = {
                 'model': self.config.embedding_model,
                 'input': {'texts': texts},
@@ -64,10 +94,14 @@ class DashScope:
         except (KeyError, TypeError, ValueError, OverflowError) as error:
             raise RetrievalUnavailable('语义服务返回无效向量') from error
 
-    async def rerank(self, *, query: str, texts: list[str]) -> dict[int, float]:
+    async def rerank(
+        self, *, query: str, texts: list[str], account_id: str, task_id: str | None,
+    ) -> dict[int, float]:
         """返回候选位置与相关性，调用方负责恢复实际来源。"""
         output = await self._request(
             route = 'rerank/text-rerank/text-rerank',
+            account_id = account_id, task_id = task_id,
+            operation = 'rerank', unit_price = self.config.rerank_per_million,
             body = {
                 'model': self.config.rerank_model,
                 'input': {'query': query, 'documents': texts},

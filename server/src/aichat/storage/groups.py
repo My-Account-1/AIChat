@@ -17,6 +17,7 @@ class GroupRoom(Base):
     user_nickname: Mapped[str] = mapped_column(default = '')
     allow_autonomy: Mapped[bool] = mapped_column(default = True)
     routed_seq: Mapped[int] = mapped_column(default = 0)
+    activity_after_seq: Mapped[int] = mapped_column(default = 0)
     confirmation_id: Mapped[str | None]
     confirmation_after: Mapped[float | None]
 

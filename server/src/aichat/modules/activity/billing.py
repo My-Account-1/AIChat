@@ -1,0 +1,98 @@
+"""按账号和场景计算自主费用允许的最早执行时间。"""
+
+from datetime import UTC, datetime
+from decimal import Decimal
+
+from sqlalchemy import select, union_all
+from sqlalchemy.orm import Session
+
+from aichat.config import ActivityOptions, SceneLimits
+from aichat.modules.sync import emit
+from aichat.storage.activity import ActivityLimits, RetrievalCall
+from aichat.storage.database import Database
+from aichat.storage.media import MediaCall
+from aichat.storage.tables import ModelCall, ReplyTask
+
+
+class ActivityBilling:
+    """从三类实际调用取用量，普通用户回应仅留下费用记录。"""
+
+    def __init__(self, *, database: Database, options: ActivityOptions):
+        self.database = database
+        self.options = options
+
+    def limits(self, *, session: Session, account_id: str) -> SceneLimits:
+        saved = session.get(entity = ActivityLimits, ident = account_id)
+        return SceneLimits.model_validate(obj = saved.limits) if saved else self.options.limits
+
+    def get(self, *, account_id: str) -> dict:
+        with self.database.session() as session:
+            return self.limits(session = session, account_id = account_id).model_dump(mode = 'json')
+
+    def save(self, *, account_id: str, limits: SceneLimits) -> dict:
+        value = limits.model_dump(mode = 'json')
+        with self.database.session(write = True) as session:
+            session.merge(instance = ActivityLimits(account_id = account_id, limits = value))
+            emit(
+                session = session,
+                account_id = account_id,
+                kind = 'activity_limits.upsert',
+                entity_id = account_id,
+                payload = value | {'id': account_id},
+            )
+        return value
+
+    def _charges(self, *, session: Session, account_id: str, scene: str, since: float):
+        cutoff = datetime.fromtimestamp(since, tz = UTC).isoformat()
+        rows = union_all(*(
+            select(call.created_at, call.estimated_cost)
+            .join(ReplyTask, ReplyTask.id == call.task_id)
+            .where(
+                call.account_id == account_id,
+                call.created_at > cutoff,
+                call.estimated_cost.is_not(None),
+                ReplyTask.autonomous.is_(True),
+                ReplyTask.scene == scene,
+            )
+            for call in (ModelCall, MediaCall, RetrievalCall)
+        ))
+        return [
+            (datetime.fromisoformat(created).timestamp(), amount)
+            for created, cost in session.execute(statement = rows)
+            if (amount := Decimal(cost)) > 0
+        ]
+
+    def earliest(
+        self, *, session: Session, account_id: str, scene: str, continuing: bool, now: float
+    ) -> float:
+        """用量在恢复期内线性归还，续聊按最近一次计费时刻锚定透支间隔。"""
+        limit = getattr(self.limits(session = session, account_id = account_id), scene)
+        if not limit:
+            return float('inf')
+        recovery = self.options.recovery_seconds
+        charges = self._charges(session = session, account_id = account_id, scene = scene, since = now - recovery)
+
+        def used(at: float) -> Decimal:
+            return sum(
+                (amount * Decimal(str(max(0.0, 1 - (at - charged) / recovery))) for charged, amount in charges),
+                start = Decimal('0'),
+            )
+
+        debt = used(now)
+        if debt < limit:
+            return now
+        recent = max(charged for charged, _ in charges)
+        if continuing:
+            delay = min(
+                self.options.debt_max_seconds,
+                self.options.debt_delay_seconds * float(debt / limit),
+            )
+            return max(now, recent + delay)
+        left, right = now, recent + recovery
+        while right - left > 0.01:
+            middle = (left + right) / 2
+            if used(middle) < limit:
+                right = middle
+            else:
+                left = middle
+        return right

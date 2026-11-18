@@ -72,6 +72,17 @@ def history_messages(*, context: dict, media: dict) -> list[dict]:
 def character_context(*, context: dict) -> str:
     snapshot = context['snapshot']
     role = snapshot['role']
+    wake = context.get('wake')
+    activity = None
+    if wake:
+        activity = {
+            'private_default': '主动联系检查。根据当下情况决定是否开启新话题。',
+            'group_default': '群聊目前安静，判断是否由你自然地开启一个话题，可以保持沉默。',
+            'continue': '先前计划在此时继续，结合已有交流重新判断。',
+            'wait': '此前设置的等待时间已到，结合现况决定是否接话。',
+        }[wake['kind']]
+        if wake['kind'] == 'private_default' and not wake['followup']:
+            activity += '请勿追问尚未得到回答的上一轮消息。'
     return json.dumps(
         obj = {
             '角色': {
@@ -84,6 +95,7 @@ def character_context(*, context: dict) -> str:
             '添加时间': snapshot['added_at'],
             '共同群聊数量': snapshot['common_group_count'],
             '当前场景': context.get('group') or '与用户私聊',
+            '本次唤醒': {'原因': activity, '先前意图': wake['intent']} if wake else None,
             '尚未发布的内部参考': context['unpublished_reference'],
         },
         ensure_ascii = False,
@@ -151,6 +163,7 @@ class ReplyEngine:
                     include_dissolved = True,
                 ),
                 budget = self.settings.memory.context_budget if budget is None else budget,
+                task_id = task_id,
             )
         )
         await recall.automatic(context = context)

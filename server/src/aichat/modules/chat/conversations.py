@@ -8,6 +8,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from aichat.modules.accounts import AccountError
+from aichat.modules.activity.schedule import cancel_wakes
 from aichat.storage.database import Database
 from aichat.modules.chat.messages import (
     Links,
@@ -25,7 +26,6 @@ from aichat.modules.sync import emit
 from aichat.storage.tables import (
     OPEN_REPLY_STATES,
     Account,
-    Appointment,
     Conversation,
     Message,
     ReplyTask,
@@ -152,14 +152,7 @@ class ChatStore:
                 )
                 .values(status = 'paused')
             )
-            session.execute(
-                statement = update(Appointment)
-                .where(
-                    Appointment.conversation_id == role.conversation_id,
-                    Appointment.status == 'scheduled',
-                )
-                .values(status = 'cancelled')
-            )
+            cancel_wakes(session = session, conversation_id = role.conversation_id)
         self.emit_conversation(session = session, conversation_id = role.conversation_id)
 
     def interaction_state(self, *, session: Session, conversation: Conversation) -> str:
@@ -243,13 +236,9 @@ class ChatStore:
                 received_at = time.time(),
             )
             value = self.publish_message(session = session, message = message, links = links, asset = asset)
-            session.execute(
-                statement = update(Appointment)
-                .where(
-                    Appointment.conversation_id == conversation_id,
-                    Appointment.status == 'scheduled',
-                )
-                .values(status = 'cancelled')
+            cancel_wakes(
+                session = session, conversation_id = conversation_id,
+                group_default = conversation.role_id is None,
             )
             conversation.reply_error = None
             if conversation.role_id is not None:

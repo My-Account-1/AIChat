@@ -1,0 +1,426 @@
+"""持久预约、默认活动和任务启动资格。"""
+
+import hashlib
+import random
+import time
+from datetime import datetime, time as day_time, timedelta
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import func, select, update
+from sqlalchemy.orm import Session
+
+from aichat.config import ActivityOptions
+from aichat.modules.activity.billing import ActivityBilling
+from aichat.storage.database import Database
+from aichat.storage.groups import GroupInput, GroupMember, GroupRoom
+from aichat.storage.tables import (
+    OPEN_REPLY_STATES, Account, Appointment, Conversation, Message, ReplyTask, Role,
+)
+
+
+def cancel_wakes(
+    *, session: Session, conversation_id: str, role_id: str | None = None, group_default: bool = False,
+) -> None:
+    """输入或关系变化可替代相关的预约。"""
+    change = update(Appointment).where(
+        Appointment.conversation_id == conversation_id,
+        Appointment.status.in_(('scheduled', 'waiting')),
+    )
+    if group_default:
+        change = change.where(Appointment.role_id.is_(None))
+    elif role_id is not None:
+        change = change.where(Appointment.role_id == role_id)
+    session.execute(statement = change.values(status = 'cancelled'))
+
+
+def quiet_until(*, config: dict, timezone: str, now: float) -> float:
+    """跨午夜的静默持续到本地次日的结束时间。"""
+    hours = config.get('quiet_hours')
+    if hours is None:
+        return 0
+    start, end = hours['start'], hours['end']
+    zone = ZoneInfo(key = timezone)
+    local = datetime.fromtimestamp(now, tz = zone)
+    minute = local.hour * 60 + local.minute
+    active = start <= minute < end if start < end else minute >= start or minute < end
+    if not active:
+        return 0
+    day = local.date() + timedelta(days = int(start > end and minute >= start))
+    ending = datetime.combine(day, day_time(end // 60, end % 60), tzinfo = zone)
+    return ending.replace(fold = local.fold if day == local.date() else 0).timestamp()
+
+
+class ActivitySchedule:
+    """预约提供检查机会，统一由任务认领取得实际执行资格。"""
+
+    def __init__(
+        self, *, database: Database, options: ActivityOptions, billing: ActivityBilling,
+        participation_seconds: float,
+    ):
+        self.database = database
+        self.options = options
+        self.billing = billing
+        self.participation_seconds = participation_seconds
+        self.next_scan = 0.0
+
+    def _interval(self, *, scene: str, unanswered: int = 0) -> float:
+        base = self.options.group_seconds if scene == 'group' else self.options.private_seconds
+        factor = min(self.options.unanswered_max_factor, 1 + unanswered * self.options.unanswered_step)
+        jitter = self.options.jitter_fraction
+        return base * factor * random.uniform(1 - jitter, 1 + jitter)
+
+    def _spread(self, *, key: str) -> float:
+        # 稳定抖动使重复检查共享同一个可执行时刻。
+        seed = int.from_bytes(hashlib.blake2s(key.encode(), digest_size = 4).digest()) / 0xFFFFFFFF
+        return self.options.resume_min_seconds + seed * (
+            self.options.resume_max_seconds - self.options.resume_min_seconds
+        )
+
+    def _last_user(self, *, session: Session, conversation_id: str) -> Message | None:
+        return session.scalar(
+            statement = select(Message)
+            .where(Message.conversation_id == conversation_id, Message.sender_kind == 'user')
+            .order_by(Message.seq.desc())
+            .limit(1),
+        )
+
+    def _unanswered(self, *, session: Session, conversation_id: str) -> int:
+        user = self._last_user(session = session, conversation_id = conversation_id)
+        return session.scalar(
+            statement = select(func.count(func.distinct(Message.task_id))).where(
+                Message.conversation_id == conversation_id,
+                Message.seq > (user.seq if user else 0),
+                Message.sender_kind == 'role',
+            ),
+        )
+
+    def _new_wake(
+        self, *, session: Session, conversation_id: str, account_id: str, decision: dict,
+        when: float | None, role_id: str | None = None, source_task: str | None = None,
+    ) -> None:
+        session.add(
+            instance = Appointment(
+                id = str(uuid4()),
+                conversation_id = conversation_id,
+                account_id = account_id,
+                role_id = role_id,
+                task_id = source_task,
+                decision = decision,
+                due_at = when,
+                status = 'scheduled' if when is not None else 'waiting' if decision['kind'] == 'wait' else 'done',
+            ),
+        )
+
+    def recover(self, *, session: Session, now: float) -> None:
+        """保留明确预约，错过的默认周期从恢复时刻重新计时。"""
+        overdue = session.scalars(
+            statement = select(Appointment).where(
+                Appointment.status == 'scheduled',
+                Appointment.due_at <= now,
+            ),
+        )
+        for wake in overdue:
+            kind = wake.decision['kind']
+            spread = self._spread(key = wake.id)
+            if kind in ('private_default', 'group_default'):
+                scene = 'group' if kind == 'group_default' else 'private'
+                wake.due_at = now + self._interval(scene = scene) + spread
+                wake.decision = {'kind': kind}
+                # 已开始的默认批次按原任务恢复，新的周期由完成后重新决定。
+                running = session.scalar(statement = self._active(conversation_id = wake.conversation_id)
+                    .where(ReplyTask.wake_id == wake.id, ReplyTask.config_snapshot.is_not(None)).limit(1))
+                if running is not None:
+                    running.wake_id = None
+                    running.activity_after = now + spread
+            else:
+                wake.deferred_until = max(wake.deferred_until, now + spread)
+        for task in session.scalars(
+            statement = select(ReplyTask).where(
+                ReplyTask.status == 'queued',
+            ),
+        ):
+            if task.wake_id is None or task.config_snapshot is not None:
+                task.activity_after = max(task.activity_after, now + self._spread(key = task.id))
+
+    def _active(self, *, conversation_id: str, role_id: str | None = None):
+        query = select(ReplyTask).where(
+            ReplyTask.conversation_id == conversation_id, ReplyTask.status.in_(OPEN_REPLY_STATES),
+        )
+        return query.where(ReplyTask.role_id == role_id) if role_id is not None else query
+
+    def _group_last(self, *, session: Session, group_id: str) -> tuple[int, float]:
+        row = session.execute(
+            statement = select(Message.seq, Message.received_at)
+            .where(Message.conversation_id == group_id)
+            .order_by(Message.seq.desc())
+            .limit(1),
+        ).first()
+        return tuple(row) if row else (0, 0.0)
+
+    def _seed_defaults(self, *, session: Session, now: float) -> None:
+        work = select(ReplyTask.id).where(
+            ReplyTask.conversation_id == Conversation.id,
+            ReplyTask.status.in_(OPEN_REPLY_STATES),
+        )
+        positions = select(Appointment.id).where(
+            Appointment.conversation_id == Conversation.id,
+            Appointment.status.in_(('scheduled', 'waiting')),
+        )
+        roles = session.scalars(
+            statement = select(Role)
+            .join(Conversation, Conversation.id == Role.conversation_id)
+            .where(
+                Role.state == 'active', Role.config['proactive_private'].as_boolean().is_(True),
+                ~positions.exists(),
+                ~work.exists(),
+            ),
+        )
+        for role in roles:
+            self._new_wake(
+                session = session, conversation_id = role.conversation_id, account_id = role.account_id,
+                role_id = role.id, decision = {'kind': 'private_default'},
+                when = now + self._interval(scene = 'private') + self._spread(key = role.id),
+            )
+        rooms = session.execute(
+            statement = select(GroupRoom, Conversation.account_id)
+            .join(Conversation, Conversation.id == GroupRoom.id)
+            .where(
+                GroupRoom.state == 'active', GroupRoom.allow_autonomy.is_(True),
+                ~positions.where(Appointment.role_id.is_(None)).exists(),
+                ~work.exists(),
+                select(GroupMember.role_id).where(
+                    GroupMember.group_id == GroupRoom.id, GroupMember.active.is_(True),
+                ).exists(),
+            ),
+        )
+        for room, account_id in rooms:
+            self._new_wake(
+                session = session, conversation_id = room.id, account_id = account_id,
+                decision = {'kind': 'group_default'},
+                when = now + self._interval(scene = 'group') + self._spread(key = room.id),
+            )
+
+    def pump(self, *, now: float) -> None:
+        """群检查一次只将一个候选交给执行器。"""
+        if now < self.next_scan:
+            return
+        self.next_scan = now + self.options.scan_seconds
+        with self.database.session(write = True) as session:
+            self._seed_defaults(session = session, now = now)
+            due = list(session.scalars(
+                statement = select(Appointment).where(
+                    Appointment.status == 'scheduled', Appointment.due_at <= now,
+                    Appointment.deferred_until <= now,
+                ).order_by(Appointment.due_at),
+            ))
+            for wake in due:
+                active = self._active(conversation_id = wake.conversation_id)
+                if session.scalar(statement = active.where(ReplyTask.wake_id == wake.id).limit(1)):
+                    continue
+                role_id = wake.role_id if wake.role_id else self._probe(session = session, wake = wake, now = now)
+                if role_id is None or session.scalar(statement = active.where(ReplyTask.role_id == role_id).limit(1)):
+                    continue
+                session.add(
+                    instance = ReplyTask(
+                        id = str(uuid4()), account_id = wake.account_id, role_id = role_id,
+                        conversation_id = wake.conversation_id, wake_id = wake.id,
+                        status = 'queued', created_at = now,
+                    ),
+                )
+                session.flush()
+
+    def _probe(self, *, session: Session, wake: Appointment, now: float) -> str | None:
+        room = session.get(entity = GroupRoom, ident = wake.conversation_id)
+        if room.state != 'active' or not room.allow_autonomy:
+            wake.status = 'cancelled'
+            return None
+        seq, last_seen = self._group_last(session = session, group_id = room.id)
+        if now - last_seen <= self.participation_seconds or wake.decision.get('after', seq) != seq:
+            self._reset_group(wake = wake, now = max(now, last_seen + self.participation_seconds))
+            return None
+        if session.scalar(statement = self._active(conversation_id = room.id).limit(1)):
+            return None
+        candidates = wake.decision.get('candidates')
+        if candidates is None:
+            roles = list(session.scalars(
+                statement = select(GroupMember.role_id).where(
+                    GroupMember.group_id == room.id, GroupMember.active.is_(True),
+                ).order_by(GroupMember.role_id),
+            ))
+            candidates = random.sample(population = roles, k = min(len(roles), self.options.group_candidates))
+        while candidates:
+            member = session.get(entity = GroupMember, ident = (room.id, candidates[0]))
+            if member.active:
+                wake.decision = {'kind': 'group_default', 'after': seq, 'candidates': candidates}
+                return candidates[0]
+            candidates = candidates[1:]
+        self._reset_group(wake = wake, now = now)
+        return None
+
+    def _reset_group(self, *, wake: Appointment, now: float) -> None:
+        wake.decision = {'kind': 'group_default'}
+        wake.due_at = now + self._interval(scene = 'group')
+        wake.deferred_until = 0
+
+    def eligibility_at(
+        self, *, session: Session, task: ReplyTask, role_config: dict, preferred_at: float,
+        continuing: bool, now: float,
+    ) -> float:
+        """跨场景共用的静默与额度入口，保留角色的预期时刻。"""
+        zone = session.get(entity = Account, ident = task.account_id).timezone
+        key = [zone, role_config.get('quiet_hours')]
+        gate = task.quiet_gate
+        if gate and gate['setting'] != key:
+            task.quiet_gate = gate = None
+        until = quiet_until(config = role_config, timezone = zone, now = now)
+        if until and (not gate or gate['until'] < until):
+            task.quiet_gate = gate = {'setting': key, 'until': until + self._spread(key = task.id)}
+        limit = self.billing.earliest(
+            session = session, account_id = task.account_id, scene = task.scene,
+            continuing = continuing, now = now,
+        )
+        return max(preferred_at, gate['until'] if gate else 0, limit)
+
+    def claim(
+        self, *, session: Session, task: ReplyTask, room: GroupRoom | None, role: Role, now: float,
+    ) -> bool:
+        """每次启动重读参与、静默和费用，用户输入优先取得执行机会。"""
+        scene = 'group' if room else 'private'
+        user = self._last_user(session = session, conversation_id = task.conversation_id)
+        wake = session.get(entity = Appointment, ident = task.wake_id) if task.wake_id else None
+        inputs = []
+        if room:
+            inputs = list(session.execute(
+                statement = select(Message.sender_kind, GroupInput.priority)
+                .join(GroupInput, GroupInput.message_id == Message.id)
+                .where(
+                    GroupInput.group_id == room.id, GroupInput.role_id == role.id,
+                    GroupInput.handled_by.is_(None),
+                ),
+            ))
+            direct = any(sender == 'user' for sender, _ in inputs)
+        else:
+            direct = user is not None and user.handled_by is None
+        if direct or (inputs and user is not None and now - user.received_at <= self.participation_seconds):
+            if wake and wake.status == 'scheduled':
+                wake.status = 'cancelled'
+            task.wake_id = None
+            task.autonomous = False if task.autonomous is None else task.autonomous
+            task.scene = scene
+            return True
+        if wake and wake.status != 'scheduled':
+            task.wake_id = None
+            wake = None
+        if not (wake or inputs or task.config_snapshot):
+            task.status = 'paused'
+            return False
+        if room and not room.allow_autonomy:
+            return False
+        kind = wake.decision['kind'] if wake else ''
+        if wake and room and kind == 'group_default':
+            seq, _ = self._group_last(session = session, group_id = room.id)
+            # 重启时尚未领取的过期探测重新等待当前周期。
+            if 'after' not in wake.decision:
+                task.status = 'paused'
+                return False
+            if seq != wake.decision['after']:
+                self._reset_group(wake = wake, now = now)
+                task.status = 'paused'
+                return False
+        if not room:
+            unanswered = self._unanswered(session = session, conversation_id = task.conversation_id)
+            setting = 'unanswered_followup' if unanswered and kind in ('continue', 'wait') else 'proactive_private'
+            if not role.config.get(setting):
+                if wake is not None:
+                    wake.status = 'cancelled'
+                task.status = 'paused'
+                return False
+        due = max(task.activity_after, (wake.due_at or 0) if wake else 0, wake.deferred_until if wake else 0)
+        if due > now:
+            return False
+        continued = kind in ('continue', 'wait') or any(priority == 1 for _, priority in inputs)
+        task.scene = scene
+        if self.eligibility_at(
+            session = session, task = task, role_config = role.config,
+            preferred_at = due, continuing = continued, now = now,
+        ) > now:
+            if kind == 'group_default' and task.quiet_gate and task.quiet_gate['until'] > now:
+                self._advance_probe(wake = wake, now = now, spoke = False, deferred = task.quiet_gate['until'])
+                task.status = 'paused'
+            return False
+        if inputs and wake and kind == 'group_default':
+            wake.status = 'cancelled'
+            task.wake_id = None
+        task.autonomous = True if task.autonomous is None else task.autonomous
+        return True
+
+    def input_context(self, *, session: Session, task: ReplyTask) -> dict | None:
+        """模型只得到唤醒原因和意图。"""
+        if task.wake_id is None:
+            return None
+        wake = session.get(entity = Appointment, ident = task.wake_id)
+        if wake.role_id is None:
+            if wake.decision.get('opened_by'):
+                return None
+            seq, _ = self._group_last(session = session, group_id = task.conversation_id)
+            if seq != wake.decision['after']:
+                return None
+        elif wake.status != 'scheduled':
+            return None
+        return {
+            'kind': wake.decision['kind'],
+            'intent': wake.decision.get('intent', ''),
+            'followup': task.config_snapshot['role'].get('unanswered_followup', False),
+        }
+
+    def searching(self, *, session: Session, task: ReplyTask) -> bool:
+        """群默认任务发出第一句以后转入常规交流。"""
+        if task.wake_id is None:
+            return False
+        wake = session.get(entity = Appointment, ident = task.wake_id)
+        return wake.role_id is None and not wake.decision.get('opened_by')
+
+    def published(self, *, session: Session, task: ReplyTask) -> None:
+        if self.searching(session = session, task = task):
+            wake = session.get(entity = Appointment, ident = task.wake_id)
+            wake.decision = wake.decision | {'opened_by': task.id}
+
+    def _advance_probe(
+        self, *, wake: Appointment, now: float, spoke: bool, deferred: float | None = None,
+    ) -> None:
+        remaining = wake.decision['candidates'][1:]
+        if spoke or not remaining:
+            self._reset_group(wake = wake, now = now)
+            if deferred is not None:
+                wake.due_at = max(wake.due_at, deferred)
+        else:
+            wake.decision = wake.decision | {'candidates': remaining}
+
+    def finish(
+        self, *, session: Session, task: ReplyTask, decision: dict | None, spoke: bool, pending: bool,
+    ) -> None:
+        """批次提交后推进群候选，或保存当前角色的新预约。"""
+        now = time.time()
+        if task.wake_id:
+            wake = session.get(entity = Appointment, ident = task.wake_id)
+            if wake.status == 'scheduled':
+                if wake.role_id is None:
+                    self._advance_probe(wake = wake, now = now, spoke = spoke)
+                else:
+                    wake.status = 'used'
+        if decision is None or pending:
+            return
+        scene = task.scene
+        cancel_wakes(session = session, conversation_id = task.conversation_id, role_id = task.role_id)
+        kind = decision['kind']
+        when = now + decision['delay_seconds'] if kind != 'end' and decision.get('delay_seconds') else None
+        if scene == 'private' and kind == 'end' and task.config_snapshot['role'].get('proactive_private'):
+            unanswered = self._unanswered(session = session, conversation_id = task.conversation_id)
+            when = now + self._interval(scene = scene, unanswered = unanswered)
+            decision = {'kind': 'private_default'}
+        if scene == 'private' or when is not None:
+            self._new_wake(
+                session = session, conversation_id = task.conversation_id, account_id = task.account_id,
+                role_id = task.role_id, source_task = task.id, decision = decision, when = when,
+            )

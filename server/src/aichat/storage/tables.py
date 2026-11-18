@@ -160,6 +160,11 @@ class ReplyTask(Base):
     input_until: Mapped[int] = mapped_column(default = 0)
     observed_until: Mapped[int] = mapped_column(default = 0)
     protect_first: Mapped[bool] = mapped_column(default = False)
+    wake_id: Mapped[str | None]
+    autonomous: Mapped[bool | None]
+    scene: Mapped[str | None]
+    activity_after: Mapped[float] = mapped_column(default = 0)
+    quiet_gate: Mapped[dict | None] = mapped_column(JSON(none_as_null = True))
     error: Mapped[str | None]
 
 
@@ -203,6 +208,7 @@ class ModelCall(Base):
     """保存原始调用、用量与计费时价格，重启中的在途结果可标记不确定。"""
 
     __tablename__ = 'model_calls'
+    __table_args__ = (Index('model_calls_account_created', 'account_id', 'created_at'),)
     id: Mapped[str] = mapped_column(primary_key = True)
     account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
     task_id: Mapped[str] = mapped_column(ForeignKey('reply_tasks.id'))
@@ -219,14 +225,16 @@ class ModelCall(Base):
 
 
 class Appointment(Base):
-    """先保存下一步意图，主动执行由后续阶段接通。"""
+    """私聊、群成员预约及群默认检查占同一类持久位置。"""
 
     __tablename__ = 'appointments'
+    __table_args__ = (Index('appointments_status_due', 'status', 'due_at'),)
     id: Mapped[str] = mapped_column(primary_key = True)
     account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
-    role_id: Mapped[str] = mapped_column(ForeignKey('roles.id'))
+    role_id: Mapped[str | None] = mapped_column(ForeignKey('roles.id'))
     conversation_id: Mapped[str] = mapped_column(ForeignKey('conversations.id'))
-    task_id: Mapped[str] = mapped_column(ForeignKey('reply_tasks.id'))
+    task_id: Mapped[str | None] = mapped_column(ForeignKey('reply_tasks.id'))
     decision: Mapped[dict] = mapped_column(JSON)
     due_at: Mapped[float | None]
+    deferred_until: Mapped[float] = mapped_column(default = 0)
     status: Mapped[str]

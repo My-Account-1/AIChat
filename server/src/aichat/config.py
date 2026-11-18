@@ -49,7 +49,7 @@ class ModelPrice(BaseModel):
     """按配置价表估算，计费时保存版本与单价。"""
 
     version: str
-    currency: str = 'CNY'
+    currency: Literal['CNY'] = 'CNY'
     input_per_million: Decimal = Field(ge = 0)
     cached_input_per_million: Decimal = Field(ge = 0)
     output_per_million: Decimal = Field(ge = 0)
@@ -83,7 +83,7 @@ class SpeechService(BaseModel):
     api_key_env: str | None = None
     model: str = ''
     voices: list[str] = []
-    currency: str = 'CNY'
+    currency: Literal['CNY'] = 'CNY'
     price_version: str = 'configured'
     per_hour: Decimal = Field(default = Decimal('0'), ge = 0)
     per_million_characters: Decimal = Field(default = Decimal('0'), ge = 0)
@@ -125,7 +125,7 @@ class ChatOptions(BaseModel):
 
 
 class GroupOptions(BaseModel):
-    """用户参与的群聊合并窗口和候选规则。"""
+    """群聊合并窗口和候选规则。"""
 
     quiet_seconds: float = Field(default = 2, ge = 0)
     merge_max_seconds: float = Field(default = 6, ge = 0)
@@ -133,6 +133,40 @@ class GroupOptions(BaseModel):
     silence_seconds: float = Field(default = 30, ge = 0)
     participation_seconds: float = Field(default = 300, gt = 0)
     max_members: int = Field(default = 30, ge = 1, le = 100)
+
+
+class SceneLimits(BaseModel):
+    """账号各场景的人民币软额度，零表示暂停该场景的自主任务。"""
+
+    private: Decimal = Field(default = Decimal('0.25'), ge = 0, le = 10000, decimal_places = 4)
+    group: Decimal = Field(default = Decimal('0.75'), ge = 0, le = 10000, decimal_places = 4)
+    moments: Decimal = Field(default = Decimal('0.25'), ge = 0, le = 10000, decimal_places = 4)
+
+
+class ActivityOptions(BaseModel):
+    """自主检查节奏和费用恢复规则。"""
+
+    limits: SceneLimits = SceneLimits()
+    scan_seconds: float = Field(default = 1, gt = 0)
+    private_seconds: float = Field(default = 21600, gt = 0)
+    group_seconds: float = Field(default = 14400, gt = 0)
+    jitter_fraction: float = Field(default = 0.25, ge = 0, lt = 1)
+    unanswered_step: float = Field(default = 0.5, ge = 0)
+    unanswered_max_factor: float = Field(default = 4, ge = 1)
+    group_candidates: int = Field(default = 3, ge = 1, le = 30)
+    recovery_seconds: float = Field(default = 86400, gt = 0)
+    resume_min_seconds: float = Field(default = 30, ge = 0)
+    resume_max_seconds: float = Field(default = 180, ge = 0)
+    debt_delay_seconds: float = Field(default = 120, gt = 0)
+    debt_max_seconds: float = Field(default = 3600, gt = 0)
+
+    @model_validator(mode = 'after')
+    def verify_ranges(self):
+        if self.resume_min_seconds > self.resume_max_seconds:
+            raise ValueError('恢复延迟的下限应小于或等于上限')
+        if self.debt_delay_seconds > self.debt_max_seconds:
+            raise ValueError('透支延迟的基础值应小于或等于上限')
+        return self
 
 
 class SemanticSearch(BaseModel):
@@ -145,6 +179,9 @@ class SemanticSearch(BaseModel):
     rerank_model: str = 'qwen3.7-text-rerank'
     batch_size: int = Field(default = 8, ge = 1, le = 10)
     timeout_seconds: float = Field(default = 6, gt = 0)
+    price_version: str = 'configured'
+    embedding_per_million: Decimal = Field(default = Decimal('0'), ge = 0)
+    rerank_per_million: Decimal = Field(default = Decimal('0'), ge = 0)
 
 
 class MemoryOptions(BaseModel):
@@ -174,6 +211,7 @@ class Settings(BaseModel):
     models: list[ModelService] = []
     chat: ChatOptions = ChatOptions()
     groups: GroupOptions = GroupOptions()
+    activity: ActivityOptions = ActivityOptions()
     memory: MemoryOptions = MemoryOptions()
     media: MediaOptions = MediaOptions()
     env_file: Path | None = None

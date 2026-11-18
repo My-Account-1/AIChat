@@ -25,6 +25,7 @@ class ReplyWorker:
         self.engine = engine
         self.settings = settings
         self.signals = signals
+        self.models = {model.id: model.model_dump(mode = 'json') for model in settings.models}
         self.running: dict[str, tuple[str, asyncio.Task]] = {}
 
     async def serve(self) -> None:
@@ -32,6 +33,7 @@ class ReplyWorker:
         try:
             while True:
                 self.store.groups.route_due()
+                self.store.activity.pump(now = time.time())
                 for task_id, (_, task) in list(self.running.items()):
                     if task.done():
                         self.running.pop(task_id)
@@ -47,6 +49,8 @@ class ReplyWorker:
                     if not self.store.is_group(conversation_id = task.conversation_id) and (
                         self.store.ready_at(conversation_id = task.conversation_id) > time.time()
                     ):
+                        continue
+                    if not self.store.claim(task_id = task.id, models = self.models):
                         continue
                     self.running[task.id] = (
                         task.role_id,
@@ -77,9 +81,6 @@ class ReplyWorker:
             await asyncio.sleep(delay = min(delay, self.settings.chat.poll_seconds))
 
     async def execute(self, *, task_id: str) -> None:
-        models = {model.id: model.model_dump(mode = 'json') for model in self.settings.models}
-        if not self.store.claim(task_id = task_id, models = models):
-            return
         task = self.store.task(task_id = task_id)
         group = self.store.is_group(conversation_id = task.conversation_id)
         try:

@@ -10,12 +10,12 @@ from sqlalchemy.orm import Session
 
 from aichat.config import Settings
 from aichat.modules.accounts import AccountError
+from aichat.modules.activity.schedule import cancel_wakes
 from aichat.modules.sync import emit
 from aichat.storage.groups import GroupBoundary, GroupInput, GroupMember, GroupName, GroupRoom
 from aichat.storage.tables import (
     OPEN_REPLY_STATES,
     Account,
-    Appointment,
     Conversation,
     Message,
     ReplyTask,
@@ -107,14 +107,10 @@ def pause_tasks(*, session: Session, group_id: str, role_id: str | None = None) 
         ReplyTask.conversation_id == group_id,
         ReplyTask.status.in_(OPEN_REPLY_STATES),
     )
-    appointment = update(Appointment).where(
-        Appointment.conversation_id == group_id, Appointment.status == 'scheduled'
-    )
     if role_id:
         task = task.where(ReplyTask.role_id == role_id)
-        appointment = appointment.where(Appointment.role_id == role_id)
     session.execute(statement = task.values(status = 'paused'))
-    session.execute(statement = appointment.values(status = 'cancelled'))
+    cancel_wakes(session = session, conversation_id = group_id, role_id = role_id)
 
 
 def enter(*, session: Session, room: GroupRoom, role_id: str, sequence: int) -> None:
@@ -240,6 +236,8 @@ class Groups:
                 )
             if allow_autonomy is not None:
                 room.allow_autonomy = allow_autonomy
+                if not allow_autonomy:
+                    cancel_wakes(session = session, conversation_id = room.id, group_default = True)
             return emit_group(session = session, room = room, account_id = account_id)
 
     def set_members(self, *, account_id: str, group_id: str, role_ids: set[str]) -> dict:
@@ -298,9 +296,18 @@ class Groups:
                 sequence = last_sequence(session = session, group_id = group_id)
                 for member, _ in members(session = session, group_id = group_id):
                     leave(session = session, member = member, sequence = sequence)
+                pause_tasks(session = session, group_id = group_id)
                 room.confirmation_id = room.confirmation_after = None
             elif state == 'inactive':
                 pause_tasks(session = session, group_id = group_id)
+                room.activity_after_seq = last_sequence(session = session, group_id = group_id)
+                session.execute(statement = update(GroupInput).where(
+                    GroupInput.group_id == group_id,
+                    GroupInput.handled_by.is_(None),
+                    GroupInput.message_id.in_(select(Message.id).where(
+                        Message.conversation_id == group_id, Message.sender_kind == 'role',
+                    )),
+                ).values(handled_by = 'closed'))
             room.state = state
             if state == 'active':
                 from aichat.modules.groups.routing import ensure_group_task

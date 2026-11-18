@@ -1,11 +1,11 @@
-"""用户参与期间的群消息合并、候选抽样和明确事件。"""
+"""群消息合并、候选抽样和明确事件。"""
 
 import random
 import time
 from dataclasses import dataclass
 from uuid import uuid4
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from aichat.config import GroupOptions
@@ -53,19 +53,9 @@ def ensure_group_task(*, session: Session, group_id: str, role_id: str) -> None:
         )
 
 
-def user_recent(*, session: Session, group_id: str, now: float, window: float) -> bool:
-    latest = session.scalar(
-        statement = select(func.max(Message.received_at)).where(
-            Message.conversation_id == group_id,
-            Message.sender_kind == 'user',
-        )
-    )
-    return latest is not None and now - latest <= window
-
-
 @dataclass(frozen = True)
 class Events:
-    """本次读取的用户事件和 AI 明确事件，普通 AI 消息只提供背景。"""
+    """本次读取的事件、明确指向及可触发新任务的消息。"""
 
     rows: list[Message]
     targets: dict[str, set[str]]
@@ -102,15 +92,18 @@ class GroupRouter:
             )
         )
         eligible = []
+        activity_after = session.get(entity = GroupRoom, ident = group_id).activity_after_seq
+        origins = dict(session.execute(statement = select(ReplyTask.id, ReplyTask.autonomous).where(
+            ReplyTask.id.in_({row.task_id for row in rows if row.task_id is not None}),
+        )).all())
         for row in rows:
             if row.sender_kind == 'user':
                 last_user = row.received_at
                 eligible.append(row)
-            elif (
-                targets[row.id]
-                and last_user is not None
-                and (row.received_at - last_user <= self.options.participation_seconds)
-            ):
+            elif row.seq > activity_after and (targets[row.id] or (row.task_id and (
+                origins[row.task_id] or last_user is None
+                or row.received_at - last_user > self.options.participation_seconds
+            ))):
                 eligible.append(row)
         return Events(rows = rows, targets = targets, eligible = eligible)
 
@@ -200,7 +193,7 @@ class GroupRouter:
                     if row.seq > member.joined_after and row.sender_id != role.id
                 ]
                 explicit = [row for row in usable if role.id in events.targets[row.id]]
-                ordinary = [row for row in usable if row.sender_kind == 'user']
+                ordinary = usable
                 if explicit:
                     participants.append((role.id, ordinary, explicit, 1))
                 elif ordinary and member.silent_until <= now:
@@ -209,13 +202,14 @@ class GroupRouter:
                         or member.waiting
                         or now - member.last_spoke <= self.options.participation_seconds
                     ):
-                        participants.append((role.id, ordinary, [], 1))
+                        priority = 2 if any(row.sender_kind == 'user' for row in ordinary) else 1
+                        participants.append((role.id, ordinary, [], priority))
                     else:
                         peripherals.append((role.id, ordinary))
             if peripherals:
                 chance = min(1, self.options.expected_extra / len(peripherals))
                 participants.extend(
-                    (role_id, ordinary, [], 2)
+                    (role_id, ordinary, [], 3)
                     for role_id, ordinary in peripherals
                     if random.random() < chance
                 )
@@ -227,41 +221,11 @@ class GroupRouter:
                             group_id = group_id,
                             role_id = role_id,
                             message_id = row.id,
-                            priority = (
-                                0 if row.id in direct and row.sender_kind == 'user' else priority
-                            ),
+                            priority = 0 if row.id in direct and row.sender_kind == 'user'
+                            else 1 if row.id in direct else priority,
                         )
                     )
                 assigned.add(role_id)
             room.routed_seq = batch[-1].seq
             for role_id in sorted(assigned):
                 ensure_group_task(session = session, group_id = group_id, role_id = role_id)
-
-    def discard_expired(self, *, session: Session, task: ReplyTask) -> bool:
-        """阶段 4 的纯 AI 衍生任务只在用户参与窗口启动。"""
-        has_user = session.scalar(
-            statement = inbox(
-                group_id = task.conversation_id,
-                role_id = task.role_id,
-            )
-            .where(Message.sender_kind == 'user')
-            .limit(1)
-        )
-        if has_user is not None or user_recent(
-            session = session,
-            group_id = task.conversation_id,
-            now = time.time(),
-            window = self.options.participation_seconds,
-        ):
-            return False
-        task.status = 'paused'
-        session.execute(
-            statement = update(GroupInput)
-            .where(
-                GroupInput.group_id == task.conversation_id,
-                GroupInput.role_id == task.role_id,
-                GroupInput.handled_by.is_(None),
-            )
-            .values(handled_by = 'expired')
-        )
-        return True

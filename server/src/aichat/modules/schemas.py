@@ -19,6 +19,19 @@ def avatar_text(value: str | None) -> str | None:
     return value
 
 
+class QuietHours(BaseModel):
+    """按账号时区重复，起止值为当天零时以来的分钟数。"""
+
+    start: int = Field(ge = 0, lt = 1440)
+    end: int = Field(ge = 0, lt = 1440)
+
+    @model_validator(mode = 'after')
+    def distinct_times(self):
+        if self.start == self.end:
+            raise ValueError('静默的开始和结束时间应不同')
+        return self
+
+
 class RoleConfig(BaseModel):
     """预设只负责预填，创建角色时独立保存此配置。"""
 
@@ -34,6 +47,9 @@ class RoleConfig(BaseModel):
     tts_service: str | None = None
     tts_voice: str | None = None
     memory_budget: int | None = Field(default = None, ge = 0, le = 8000)
+    proactive_private: bool = False
+    unanswered_followup: bool = False
+    quiet_hours: QuietHours | None = None
 
     @field_validator('avatar')
     @classmethod
@@ -81,7 +97,7 @@ class SendMessage(BaseModel):
 
 
 class NextAction(BaseModel):
-    """下一步先保存预约，主动执行在后续阶段接通。"""
+    """记录继续的意图、等待事件或结束交流。"""
 
     kind: Literal['continue', 'wait', 'end']
     delay_seconds: int | None = Field(default = None, ge = 1, le = 2592000)

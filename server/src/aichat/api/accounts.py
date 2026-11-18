@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from aichat.api.dependencies import ApiServices, BearerToken, CurrentAccount
+from aichat.config import SceneLimits
 from aichat.modules.schemas import avatar_text
 
 
@@ -52,7 +53,7 @@ router = APIRouter(prefix = '/v1')
 
 @router.get('/server')
 def server_info(service: ApiServices):
-    return {'server_id': service.server_id, 'protocol_version': 4, 'name': 'AIChat'}
+    return {'server_id': service.server_id, 'protocol_version': 5, 'name': 'AIChat'}
 
 
 @router.post('/auth/login')
@@ -84,3 +85,15 @@ async def update_me(body: ProfilePatch, account_id: CurrentAccount, service: Api
 @router.get('/catalog')
 def catalog(account_id: CurrentAccount, service: ApiServices):
     return service.settings.catalog
+
+
+@router.get('/activity-limits')
+def activity_limits(account_id: CurrentAccount, service: ApiServices):
+    return service.billing.get(account_id = account_id)
+
+
+@router.put('/activity-limits')
+async def save_activity_limits(body: SceneLimits, account_id: CurrentAccount, service: ApiServices):
+    value = await run_in_threadpool(service.billing.save, account_id = account_id, limits = body)
+    service.signals.notify(account_id = account_id)
+    return value

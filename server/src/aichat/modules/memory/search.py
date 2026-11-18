@@ -401,7 +401,8 @@ class Memory:
             return result
 
     async def search(
-        self, *, scope: MemoryScope, request: SearchRequest, excluded: set[str] | None = None
+        self, *, scope: MemoryScope, request: SearchRequest, excluded: set[str] | None = None,
+        task_id: str | None = None,
     ) -> dict:
         """融合词项、向量和重排，以原消息 ID 还原和去重。"""
         if request.conversation_id is not None:
@@ -417,7 +418,9 @@ class Memory:
         vector = None
         if self.semantic is not None:
             try:
-                (vector,) = await self.semantic.embed(texts = [query], kind = 'query')
+                (vector,) = await self.semantic.embed(
+                    texts = [query], kind = 'query', account_id = scope.account_id, task_id = task_id,
+                )
             except RetrievalUnavailable:
                 pass
         candidate_parts, lexical = await asyncio.to_thread(
@@ -439,6 +442,8 @@ class Memory:
                 scores = await self.semantic.rerank(
                     query = query,
                     texts = ['\n'.join(item.excerpt for item in parts) for parts in candidate_parts],
+                    account_id = scope.account_id,
+                    task_id = task_id,
                 )
                 ranked = [
                     candidate_parts[index]

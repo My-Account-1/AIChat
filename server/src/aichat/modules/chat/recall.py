@@ -57,9 +57,10 @@ MEMORY_TOOLS = [
 class Recall:
     """自动与按需查询共用一轮预算和已提供的原文。"""
 
-    def __init__(self, *, memory: Memory, scope: MemoryScope, budget: int):
+    def __init__(self, *, memory: Memory, scope: MemoryScope, budget: int, task_id: str):
         self.memory = memory
         self.scope = scope
+        self.task_id = task_id
         self.budget = budget * 4
         self.recent: set[str] = set()
         self.records: dict[str, dict] = {}
@@ -123,6 +124,7 @@ class Recall:
         if query.strip():
             try:
                 result = await self.memory.search(
+                    task_id = self.task_id,
                     scope = self.scope,
                     request = SearchRequest(query = query[-1500:], limit = 4),
                     excluded = self.recent | self.records.keys(),
@@ -171,6 +173,7 @@ class Recall:
                 }
             request = SearchRequest.model_validate_json(json_data = arguments)
             result = await self.memory.search(
+                task_id = self.task_id,
                 scope = self.scope,
                 request = request,
                 excluded = self.recent | self.records.keys(),

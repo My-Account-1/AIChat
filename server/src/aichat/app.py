@@ -14,6 +14,8 @@ from aichat.api import accounts, characters, chats, groups, media, memory, realt
 from aichat.api.dependencies import Services
 from aichat.config import Settings
 from aichat.modules.accounts import AccountError, Accounts
+from aichat.modules.activity.billing import ActivityBilling
+from aichat.modules.activity.schedule import ActivitySchedule
 from aichat.modules.characters import Characters
 from aichat.modules.chat.conversations import ChatStore
 from aichat.modules.chat.execution import ReplyWorker
@@ -42,17 +44,23 @@ def create_app(
     assets = Assets(database = database, options = actual.media, annotate = actual.sticker_model() is not None)
     account_module = Accounts(database = database, options = actual.server)
     chat = ChatStore(database = database)
+    billing = ActivityBilling(database = database, options = actual.activity)
+    activity = ActivitySchedule(
+        database = database, options = actual.activity, billing = billing,
+        participation_seconds = actual.groups.participation_seconds,
+    )
     store = ReplyStore(
         chat = chat,
         options = actual.chat,
         groups = GroupRouter(database = database, options = actual.groups),
+        activity = activity,
     )
     signals = LiveSignals()
     client = completion_client or httpx.AsyncClient(timeout = actual.chat.request_timeout_seconds)
     media_http = media_client or httpx.AsyncClient(timeout = 180)
     retrieval_http = retrieval_client or httpx.AsyncClient()
     semantic = (
-        DashScope(config = actual.memory.semantic, client = retrieval_http)
+        DashScope(config = actual.memory.semantic, client = retrieval_http, database = database)
         if actual.memory.semantic is not None
         else None
     )
@@ -90,6 +98,7 @@ def create_app(
     app.state.services = Services(
         settings = actual,
         accounts = account_module,
+        billing = billing,
         characters = Characters(database = database, settings = actual, chat = chat),
         chat = chat,
         groups = Groups(chat = chat, settings = actual),

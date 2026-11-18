@@ -8,6 +8,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from aichat.config import Settings
 from aichat.modules.accounts import Accounts
+from aichat.modules.activity.billing import ActivityBilling
 from aichat.modules.characters import Characters
 from aichat.modules.chat.conversations import ChatStore
 from aichat.modules.groups.relations import Groups
@@ -22,6 +23,7 @@ class Services:
 
     settings: Settings
     accounts: Accounts
+    billing: ActivityBilling
     characters: Characters
     chat: ChatStore
     groups: Groups

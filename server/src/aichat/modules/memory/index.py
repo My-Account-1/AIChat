@@ -243,13 +243,12 @@ class MemoryIndex:
             )
         return True
 
-    def _unencoded(self, *, limit: int) -> list[tuple[int, str]]:
+    def _unencoded(self, *, limit: int) -> list[tuple[int, str, str, str | None]]:
         with self.database.session() as session:
-            return [
-                (row.id, row.body)
-                for row in session.scalars(
-                    statement = select(SearchChunk)
+            return list(session.execute(
+                    statement = select(SearchChunk.id, SearchChunk.body, Conversation.account_id, Message.task_id)
                     .join(Conversation, Conversation.id == SearchChunk.conversation_id)
+                    .join(Message, Message.seq == SearchChunk.last_seq)
                     .outerjoin(Role, Role.id == Conversation.role_id)
                     .where(
                         or_(Conversation.role_id.is_(None), Role.state != 'revoked'),
@@ -257,8 +256,7 @@ class MemoryIndex:
                     )
                     .order_by(SearchChunk.id)
                     .limit(limit)
-                )
-            ]
+            ))
 
     def _write_vectors(self, *, entries: list[tuple[int, str]], vectors: list[bytes]) -> None:
         with self.database.session(write = True) as session:
@@ -272,8 +270,12 @@ class MemoryIndex:
         entries = await asyncio.to_thread(self._unencoded, limit = self.semantic.config.batch_size)
         if not entries:
             return False
-        vectors = await self.semantic.embed(texts = [body for _, body in entries], kind = 'document')
-        await asyncio.to_thread(self._write_vectors, entries = entries, vectors = vectors)
+        account_id, task_id = entries[0][2:]
+        batch = [(entry[0], entry[1]) for entry in entries if entry[2:] == (account_id, task_id)]
+        vectors = await self.semantic.embed(
+            texts = [body for _, body in batch], kind = 'document', account_id = account_id, task_id = task_id,
+        )
+        await asyncio.to_thread(self._write_vectors, entries = batch, vectors = vectors)
         return True
 
     async def serve(self) -> None:
