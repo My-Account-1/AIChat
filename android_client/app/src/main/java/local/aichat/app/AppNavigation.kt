@@ -20,6 +20,8 @@ import local.aichat.feature.groups.CommonGroups
 import local.aichat.feature.groups.GroupSettings
 import local.aichat.feature.groups.SelectGroupMembers
 import local.aichat.feature.memory.MemoryScreen
+import local.aichat.feature.moments.MomentsPage
+import local.aichat.feature.moments.PublishMomentPage
 import local.aichat.ui.ChatTheme
 import local.aichat.ui.PageGray
 import org.json.JSONObject
@@ -35,6 +37,8 @@ private sealed interface Page : Serializable {
     data object ChoosePreset : Page
     data object Presets : Page
     data object NewGroup : Page
+    data object Moments : Page
+    data object PublishMoment : Page
     data class Role(val id: String, val fromGroup: Boolean = false) : Page
     data class PrivateChat(val roleId: String, val anchor: String? = null) : Page
     data class GroupChat(val id: String, val anchor: String? = null) : Page
@@ -123,6 +127,7 @@ internal fun AppNavigation(model: AppViewModel) {
         val valid = prefix.map { item ->
             val memory = item.page
             if (memory is Page.Memory && memory.source != null &&
+                memory.source != "moments" &&
                 !state.chat.groups.any { it.id == memory.source && it.state != "dissolved" }
             ) item.copy(page = memory.copy(source = null, anchor = null)) else item
         }
@@ -163,6 +168,19 @@ internal fun AppNavigation(model: AppViewModel) {
                                 },
                                 createGroup = { push(Page.NewGroup) },
                                 openGroup = { push(Page.GroupChat(it)) },
+                                moments = { push(Page.Moments) },
+                            )
+                            Page.Moments -> MomentsPage(
+                                state = state,
+                                model = model,
+                                back = ::back,
+                                publish = { push(Page.PublishMoment) },
+                            )
+                            Page.PublishMoment -> PublishMomentPage(
+                                state = state,
+                                model = model,
+                                back = ::back,
+                                saved = { if (stack.last().key == entry.key) back() },
                             )
                             Page.Profile -> ProfilePage(state, model, nickname = { push(Page.Nickname) }, back = ::back)
                             Page.Nickname -> NicknamePage(state, save = model::nickname, back = ::back)

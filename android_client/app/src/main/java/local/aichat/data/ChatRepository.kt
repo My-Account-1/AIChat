@@ -26,6 +26,7 @@ class ChatRepository(private val accounts: AccountRepository) {
             catalog = local.cache(session).catalog ?: JSONObject(),
             groups = local.entities(session, "group").map(GroupInfo::from),
             stickers = local.entities(session, "sticker").map(MediaAsset::from),
+            moments = local.entities(session, "moment").map(MomentPost::from).sortedByDescending { it.seq },
         )
     }
 

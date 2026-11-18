@@ -377,13 +377,14 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                             "server_id = ? AND account_id = ?",
                             arrayOf(session.serverId, session.accountId),
                         )
-                    "preset.deleted" ->
+                    "preset.deleted", "moment.hidden" ->
                         db.delete(
                             "entities",
-                            "server_id = ? AND account_id = ? AND kind = 'preset' AND id = ?",
+                            "server_id = ? AND account_id = ? AND kind = ? AND id = ?",
                             arrayOf(
                                 session.serverId,
                                 session.accountId,
+                                event.getString("kind").substringBefore('.'),
                                 event.getString("entity_id"),
                             ),
                         )
@@ -393,6 +394,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                     "sticker.upsert",
                     "message.upsert",
                     "preset.upsert",
+                    "moment.upsert",
                     "activity_limits.upsert",
                     "defaults.upsert" -> {
                         val kind = event.getString("kind").substringBefore('.')

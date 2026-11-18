@@ -67,7 +67,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         val identity = remote.request(address = address, path = "/v1/server")
         val id = identity.opt("server_id") as? String
         require(!id.isNullOrBlank()) { "该地址未返回 AIChat 服务器信息" }
-        require(identity.optInt("protocol_version") == 5) { "服务器版本暂不支持" }
+        require(identity.optInt("protocol_version") == 6) { "服务器版本暂不支持" }
         return id
     }
 

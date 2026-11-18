@@ -103,6 +103,7 @@ data class ChatData(
     val catalog: JSONObject = JSONObject(),
     val groups: List<GroupInfo> = emptyList(),
     val stickers: List<MediaAsset> = emptyList(),
+    val moments: List<MomentPost> = emptyList(),
 )
 
 internal fun JSONObject.optionalString(name: String): String? =

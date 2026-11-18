@@ -382,6 +382,54 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun retryReply(conversationId: String) =
         action(block = { chats.command("/v1/conversations/$conversationId/retry", "POST") })
 
+    fun publishMoment(
+        id: String,
+        text: String,
+        audience: Set<String>?,
+        images: List<Pair<String, () -> MediaInput>>,
+        saved: () -> Unit,
+    ) = action(
+        block = {
+            val attachments = images.map { (key, input) ->
+                val assetId = UUID.nameUUIDFromBytes("$id:$key".toByteArray()).toString()
+                media.upload(kind = "image", input = input(), id = assetId).id
+            }
+            chats.command(
+                path = "/v1/moments",
+                method = "POST",
+                body = JSONObject().put("id", id).put("text", text)
+                    .put("image_ids", JSONArray(attachments))
+                    .put("audience", audience?.let { JSONArray(it.toList()) } ?: JSONObject.NULL),
+            )
+        },
+        completed = saved,
+    )
+
+    fun momentLike(id: String, liked: Boolean) =
+        action(block = {
+            chats.command("/v1/moments/$id/like", "PUT", JSONObject().put("liked", liked))
+        })
+
+    fun momentComment(
+        postId: String,
+        id: String,
+        text: String,
+        replyTo: String?,
+        mentions: Set<String>,
+        saved: () -> Unit,
+    ) = action(
+        block = {
+            chats.command(
+                path = "/v1/moments/$postId/comments",
+                method = "POST",
+                body = JSONObject().put("id", id).put("text", text)
+                    .put("reply_to_comment_id", replyTo ?: JSONObject.NULL)
+                    .put("mentioned_ids", JSONArray(mentions.toList())),
+            )
+        },
+        completed = saved,
+    )
+
     fun createGroup(title: String, roles: Set<String>, saved: (String) -> Unit) {
         var groupId = ""
         action(

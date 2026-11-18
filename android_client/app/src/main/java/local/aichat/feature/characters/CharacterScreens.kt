@@ -224,6 +224,8 @@ internal fun CharacterEditor(
     val initialHours = remember(seed) { initial.optJSONObject("quiet_hours") }
     var proactive by rememberSaveable(mode, seed) { mutableStateOf(initial.optBoolean("proactive_private")) }
     var followup by rememberSaveable(mode, seed) { mutableStateOf(initial.optBoolean("unanswered_followup")) }
+    var browseMoments by rememberSaveable(mode, seed) { mutableStateOf(initial.optBoolean("browse_moments")) }
+    var publishMoments by rememberSaveable(mode, seed) { mutableStateOf(initial.optBoolean("publish_moments")) }
     var quiet by rememberSaveable(mode, seed) { mutableStateOf(initialHours != null) }
     var quietStart by rememberSaveable(mode, seed) { mutableIntStateOf(initialHours?.getInt("start") ?: 1380) }
     var quietEnd by rememberSaveable(mode, seed) { mutableIntStateOf(initialHours?.getInt("end") ?: 480) }
@@ -359,6 +361,8 @@ internal fun CharacterEditor(
         Column {
             SwitchRow("主动私聊", proactive, !state.busy) { proactive = it }
             SwitchRow("未回应时追问", followup, !state.busy) { followup = it }
+            SwitchRow("主动浏览朋友圈", browseMoments, !state.busy) { browseMoments = it }
+            SwitchRow("主动发布朋友圈", publishMoments, !state.busy) { publishMoments = it }
             SwitchRow("静默时段", quiet, !state.busy) { quiet = it }
             if (quiet) {
                 QuietTimeRow("开始", quietStart, !state.busy) { quietStart = it }
@@ -405,6 +409,8 @@ internal fun CharacterEditor(
                         .put("memory_budget", budget.toIntOrNull() ?: JSONObject.NULL)
                         .put("proactive_private", proactive)
                         .put("unanswered_followup", followup)
+                        .put("browse_moments", browseMoments)
+                        .put("publish_moments", publishMoments)
                         .put(
                             "quiet_hours",
                             if (quiet) JSONObject().put("start", quietStart).put("end", quietEnd)

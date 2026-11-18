@@ -79,7 +79,7 @@ class MediaRepository(
     private val directory: File,
     private val remote: RemoteApi,
 ) {
-    fun upload(kind: String, input: MediaInput): MediaAsset {
+    fun upload(kind: String, input: MediaInput, id: String = UUID.randomUUID().toString()): MediaAsset {
         val uploader = accounts.session!!
         accounts.local.cache(uploader).catalog?.optJSONObject("media_limits")?.let { limits ->
             val limit =
@@ -97,7 +97,7 @@ class MediaRepository(
             }
         }
         val asset =
-            MediaAsset.from(remote.upload(uploader, UUID.randomUUID().toString(), kind, input))
+            MediaAsset.from(remote.upload(uploader, id, kind, input))
         if (kind == "sticker") accounts.pullEvents()
         return asset
     }

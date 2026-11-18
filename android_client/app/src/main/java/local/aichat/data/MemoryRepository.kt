@@ -57,7 +57,7 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
             MemorySource(
                 value.getString("id"),
                 value.getString("title"),
-                value.getString("source") == "group_chat",
+                value.getString("source") != "private_chat",
                 value.getString("state") == "left",
             )
         }
@@ -87,6 +87,6 @@ data class MemoryRecord(
     val revoked: Boolean = false,
 )
 
-data class MemorySource(val id: String, val title: String, val group: Boolean, val left: Boolean)
+data class MemorySource(val id: String, val title: String, val separate: Boolean, val left: Boolean)
 
 data class MemoryPageData(val records: List<MemoryRecord>, val nextBefore: Long? = null)

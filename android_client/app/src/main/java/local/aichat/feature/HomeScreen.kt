@@ -80,6 +80,7 @@ internal fun HomePage(
     open: (String, Boolean) -> Unit,
     createGroup: () -> Unit,
     openGroup: (String) -> Unit,
+    moments: () -> Unit,
 ) {
     val titles = listOf("消息", "联系人", "发现", "我")
     var menu by remember { mutableStateOf(false) }
@@ -246,7 +247,7 @@ internal fun HomePage(
         }
         2 -> {
             Spacer(Modifier.height(10.dp))
-            SettingRow(title = "朋友圈", icon = Icons.Outlined.CameraAlt)
+            SettingRow(title = "朋友圈", icon = Icons.Outlined.CameraAlt, click = moments)
         }
         3 -> {
             Row(

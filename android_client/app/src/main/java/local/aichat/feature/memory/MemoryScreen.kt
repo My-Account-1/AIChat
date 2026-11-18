@@ -103,6 +103,11 @@ internal fun MemoryScreen(
         return
     }
 
+    val sourceTitle = when (conversationId) {
+        null -> "私聊"
+        "moments" -> "朋友圈"
+        else -> "群聊"
+    }
     Header(title = "记忆", back = back)
     Column(Modifier.fillMaxSize().imePadding()) {
         if (sources.size > 1) {
@@ -114,7 +119,7 @@ internal fun MemoryScreen(
                 items(sources, key = { it.id }) { source ->
                     FilterChip(
                         selected = (conversationId ?: friend.conversationId) == source.id,
-                        onClick = { selectSource(if (source.group) source.id else null) },
+                        onClick = { selectSource(source.id.takeIf { source.separate }) },
                         label = {
                             Text(if (source.left) "${source.title} · 已退出" else source.title)
                         },
@@ -131,7 +136,7 @@ internal fun MemoryScreen(
             OutlinedTextField(
                 value = text,
                 onValueChange = { text = it.take(1500) },
-                label = { Text(if (conversationId == null) "搜索私聊记录" else "搜索群聊记录") },
+                label = { Text("搜索${sourceTitle}记录") },
                 singleLine = true,
                 modifier = Modifier.weight(1f),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
@@ -142,7 +147,7 @@ internal fun MemoryScreen(
             }
         }
         Text(
-            text = if (query.isNotBlank()) "搜索结果" else if (conversationId == null) "私聊" else "群聊",
+            text = if (query.isNotBlank()) "搜索结果" else sourceTitle,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             style = MaterialTheme.typography.labelLarge,
@@ -152,7 +157,7 @@ internal fun MemoryScreen(
             if (records.isEmpty() && !loading && !failed) {
                 item {
                     Text(
-                        if (query.isBlank()) "还没有聊天记录" else "没有找到相关记录",
+                        if (query.isBlank()) "暂无记录" else "没有找到相关记录",
                         modifier = Modifier.padding(20.dp),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -209,7 +214,7 @@ private fun NearbyPage(
     } else if (records.isEmpty()) {
         LinearProgressIndicator(Modifier.fillMaxWidth())
     } else {
-        SettingRow(title = "在聊天中查看", click = openChat)
+        if (conversationId != "moments") SettingRow(title = "在聊天中查看", click = openChat)
         Spacer(Modifier.height(8.dp))
         LazyColumn(Modifier.fillMaxSize()) {
             items(records, key = { it.id }) { row ->
