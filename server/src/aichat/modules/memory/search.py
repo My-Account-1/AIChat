@@ -1,4 +1,4 @@
-"""共享私聊检索、身份过滤和原始记录展开。"""
+"""私聊与群聊检索、身份过滤和附近记录展开。"""
 
 import asyncio
 from dataclasses import dataclass, replace

@@ -1,4 +1,4 @@
-"""可重建私聊索引及独立的原始消息关联。"""
+"""可重建聊天索引及独立的原始消息关联。"""
 
 from sqlalchemy import ForeignKey, Index, LargeBinary, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
