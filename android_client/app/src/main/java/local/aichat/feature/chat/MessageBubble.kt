@@ -38,6 +38,7 @@ internal fun MessageRow(
     nudgeActor: (() -> Unit)?,
     mentionActor: (() -> Unit)?,
     retry: () -> Unit,
+    attachment: (@Composable () -> Unit)? = null,
 ) {
     val own = message.senderKind == "user"
     val bubbleActions =
@@ -107,25 +108,32 @@ internal fun MessageRow(
                     modifier = Modifier.padding(bottom = 3.dp),
                 )
             }
+            val picture =
+                message.links.asset?.kind in setOf("image", "sticker") && message.text.isBlank()
             val fill = if (own) OutgoingBubble else MaterialTheme.colorScheme.surface
-            Box(
-                Modifier.drawBehind {
-                        val edge = if (own) size.width else 0f
-                        val tip = edge + (if (own) 1 else -1) * 5.dp.toPx()
-                        val tail =
-                            Path().apply {
-                                moveTo(edge, 11.dp.toPx())
-                                lineTo(tip, 15.dp.toPx())
-                                lineTo(edge, 19.dp.toPx())
-                                close()
-                            }
-                        drawPath(tail, fill)
-                    }
-                    .background(fill, RoundedCornerShape(7.dp))
-                    .then(bubbleActions)
-                    .padding(horizontal = 11.dp, vertical = 9.dp)
-            ) {
-                Text(message.text, style = MaterialTheme.typography.bodyLarge)
+            val background =
+                if (picture) Modifier
+                else
+                    Modifier.drawBehind {
+                            val edge = if (own) size.width else 0f
+                            val tip = edge + (if (own) 1 else -1) * 5.dp.toPx()
+                            val tail =
+                                Path().apply {
+                                    moveTo(edge, 11.dp.toPx())
+                                    lineTo(tip, 15.dp.toPx())
+                                    lineTo(edge, 19.dp.toPx())
+                                    close()
+                                }
+                            drawPath(tail, fill)
+                        }
+                        .background(fill, RoundedCornerShape(7.dp))
+                        .padding(horizontal = 11.dp, vertical = 9.dp)
+            Column(bubbleActions.then(background)) {
+                if (attachment != null) attachment()
+                if (message.text.isNotBlank()) {
+                    if (attachment != null) Spacer(Modifier.height(5.dp))
+                    Text(message.text, style = MaterialTheme.typography.bodyLarge)
+                }
             }
             if (reference != null) {
                 Text(

@@ -4,6 +4,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AddCircleOutline
+import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.material.icons.outlined.MicNone
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -24,6 +28,10 @@ internal fun MessageComposer(
     change: (TextFieldValue) -> Unit,
     send: () -> Unit,
     focus: FocusRequester,
+    busy: Boolean,
+    toggleVoice: () -> Unit,
+    attach: () -> Unit,
+    voice: (@Composable () -> Unit)?,
 ) {
     HorizontalDivider(thickness = 0.5.dp)
     Row(
@@ -31,41 +39,68 @@ internal fun MessageComposer(
         horizontalArrangement = Arrangement.spacedBy(7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        BasicTextField(
-            value = value,
-            onValueChange = change,
-            modifier =
-                Modifier.weight(1f).focusRequester(focus).semantics { contentDescription = "消息" },
-            textStyle =
-                MaterialTheme.typography.bodyLarge.copy(
-                    color = MaterialTheme.colorScheme.onSurface
-                ),
-            cursorBrush = SolidColor(ChatGreen),
-            maxLines = 5,
-            decorationBox = { field ->
-                Box(
-                    Modifier.fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(7.dp))
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    field()
-                }
-            },
-        )
-        Button(
-            onClick = send,
-            enabled = value.text.isNotBlank(),
-            modifier = Modifier.height(48.dp),
-            shape = RoundedCornerShape(7.dp),
-            colors =
-                ButtonDefaults.buttonColors(
-                    disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant
-                ),
-            contentPadding = PaddingValues(horizontal = 14.dp),
-        ) {
-            Text("发送")
+        IconButton(enabled = !busy, onClick = toggleVoice) {
+            Icon(
+                if (voice == null) Icons.Outlined.MicNone else Icons.Outlined.Keyboard,
+                contentDescription = if (voice == null) "切换语音" else "切换键盘",
+            )
+        }
+        if (voice != null) {
+            Box(
+                Modifier.weight(1f)
+                    .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(7.dp))
+            ) {
+                voice()
+            }
+        } else
+            BasicTextField(
+                value = value,
+                onValueChange = change,
+                enabled = !busy,
+                modifier =
+                    Modifier.weight(1f).focusRequester(focus).semantics {
+                        contentDescription = "消息"
+                    },
+                textStyle =
+                    MaterialTheme.typography.bodyLarge.copy(
+                        color = MaterialTheme.colorScheme.onSurface
+                    ),
+                cursorBrush = SolidColor(ChatGreen),
+                maxLines = 5,
+                decorationBox = { field ->
+                    Box(
+                        Modifier.fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(7.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        field()
+                    }
+                },
+            )
+        if (voice == null && value.text.isNotBlank())
+            Button(
+                onClick = send,
+                enabled = !busy,
+                modifier = Modifier.height(48.dp),
+                shape = RoundedCornerShape(7.dp),
+                colors =
+                    ButtonDefaults.buttonColors(
+                        disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant
+                    ),
+                contentPadding = PaddingValues(horizontal = 14.dp),
+            ) {
+                Text("发送")
+            }
+        if (busy) {
+            Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+            }
+        } else if (voice == null) {
+            IconButton(onClick = attach) {
+                Icon(Icons.Outlined.AddCircleOutline, contentDescription = "附件")
+            }
         }
     }
 }

@@ -1,17 +1,22 @@
 package local.aichat.data
 
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.conflate
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.BufferedSink
+import okio.source
 import org.json.JSONException
 import org.json.JSONObject
 
@@ -31,6 +36,7 @@ class RemoteApi {
             .callTimeout(0, TimeUnit.SECONDS)
             .pingInterval(20, TimeUnit.SECONDS)
             .build()
+    private val mediaClient = client.newBuilder().callTimeout(180, TimeUnit.SECONDS).build()
 
     fun request(
         address: String,
@@ -48,63 +54,109 @@ class RemoteApi {
             )
         client.newCall(builder.build()).execute().use { response ->
             val text = response.body.string()
-            if (!response.isSuccessful) {
-                val detail = runCatching { JSONObject(text).optString("detail") }.getOrDefault("")
-                throw ApiException(
-                    response.code,
-                    if (detail.isBlank() || detail.startsWith("[")) "提交内容有误" else detail,
-                )
-            }
+            if (!response.isSuccessful) throw failure(response.code, text)
             return if (response.code == 204) JSONObject() else decode(text)
         }
     }
 
-    fun changes(session: Session) =
-        callbackFlow {
-                val address = session.address.replaceFirst("http", "ws")
-                val socket =
-                    liveClient.newWebSocket(
-                        Request.Builder()
-                            .url("$address/v1/live")
-                            .header("Authorization", "Bearer ${session.token}")
-                            .build(),
-                        object : WebSocketListener() {
-                            override fun onMessage(webSocket: WebSocket, text: String) {
-                                try {
-                                    trySend(decode(text))
-                                } catch (error: IOException) {
-                                    close(error)
-                                }
-                            }
+    fun upload(session: Session, id: String, kind: String, input: MediaInput): JSONObject {
+        val url =
+            (session.address + "/v1/assets/$id")
+                .toHttpUrl()
+                .newBuilder()
+                .addQueryParameter("kind", kind)
+                .addQueryParameter("name", input.name)
+                .build()
+        val body =
+            object : RequestBody() {
+                override fun contentType() = "application/octet-stream".toMediaType()
 
-                            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                                close(ApiException(if (code == 4401) 401 else 0, "连接已断开"))
-                            }
+                override fun contentLength() = input.size
 
-                            override fun onClosing(
-                                webSocket: WebSocket,
-                                code: Int,
-                                reason: String,
-                            ) {
-                                webSocket.close(code, reason)
-                            }
-
-                            override fun onFailure(
-                                webSocket: WebSocket,
-                                t: Throwable,
-                                response: Response?,
-                            ) {
-                                close(
-                                    if (response?.code == 403 || response?.code == 401)
-                                        ApiException(401, "请重新登录")
-                                    else t
-                                )
-                            }
-                        },
-                    )
-                awaitClose { socket.cancel() }
+                override fun writeTo(sink: BufferedSink) {
+                    input.open().source().use { source -> sink.writeAll(source) }
+                }
             }
-            .conflate()
+        val request =
+            Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer ${session.token}")
+                .put(body)
+                .build()
+        mediaClient.newCall(request).execute().use { response ->
+            val text = response.body.string()
+            if (!response.isSuccessful) throw failure(response.code, text)
+            return decode(text)
+        }
+    }
+
+    fun download(session: Session, id: String, destination: File) {
+        val request =
+            Request.Builder()
+                .url(session.address + "/v1/assets/$id")
+                .header("Authorization", "Bearer ${session.token}")
+                .build()
+        mediaClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw failure(response.code, response.body.string())
+            response.body.byteStream().use { source ->
+                destination.outputStream().use { source.copyTo(it) }
+            }
+        }
+    }
+
+    private fun failure(code: Int, text: String): ApiException {
+        val detail = runCatching { JSONObject(text).optString("detail") }.getOrDefault("")
+        return ApiException(
+            code,
+            if (detail.isBlank() || detail.startsWith("[")) "提交内容有误" else detail,
+        )
+    }
+
+    fun changes(session: Session) = callbackFlow {
+        val address = session.address.replaceFirst("http", "ws")
+        val socket =
+            liveClient.newWebSocket(
+                Request.Builder()
+                    .url("$address/v1/live")
+                    .header("Authorization", "Bearer ${session.token}")
+                    .build(),
+                object : WebSocketListener() {
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        try {
+                            trySend(decode(text))
+                        } catch (error: IOException) {
+                            close(error)
+                        }
+                    }
+
+                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        close(ApiException(if (code == 4401) 401 else 0, "连接已断开"))
+                    }
+
+                    override fun onClosing(
+                        webSocket: WebSocket,
+                        code: Int,
+                        reason: String,
+                    ) {
+                        webSocket.close(code, reason)
+                    }
+
+                    override fun onFailure(
+                        webSocket: WebSocket,
+                        t: Throwable,
+                        response: Response?,
+                    ) {
+                        close(
+                            if (response?.code == 403 || response?.code == 401)
+                                ApiException(401, "请重新登录")
+                            else t
+                        )
+                    }
+                },
+            )
+        awaitClose { socket.cancel() }
+    }
+        .conflate()
 
     private fun decode(text: String): JSONObject =
         try {

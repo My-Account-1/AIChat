@@ -65,7 +65,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
 
     private fun serverId(address: String): String {
         val identity = remote.request(address = address, path = "/v1/server")
-        require(identity.getInt("protocol_version") == 3) { "服务器版本暂不支持" }
+        require(identity.getInt("protocol_version") == 4) { "服务器版本暂不支持" }
         return identity.getString("server_id")
     }
 

@@ -267,7 +267,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                 },
             )
             if (links != MessageLinks())
-                saveEntity(session, "outbox_links", id, links.applyTo(JSONObject()))
+                saveEntity(session, "outbox_links", id, links.cached())
             if (links.nudge == null) writeDraft(session, conversationId, ChatDraft())
             db.setTransactionSuccessful()
         } finally {
@@ -389,6 +389,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                     "role.upsert",
                     "conversation.upsert",
                     "group.upsert",
+                    "sticker.upsert",
                     "message.upsert",
                     "preset.upsert",
                     "defaults.upsert" -> {

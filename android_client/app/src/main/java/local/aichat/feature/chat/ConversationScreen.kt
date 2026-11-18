@@ -31,7 +31,10 @@ import local.aichat.data.ChatDraft
 import local.aichat.data.ChatMessage
 import local.aichat.data.Friend
 import local.aichat.data.GroupInfo
+import local.aichat.data.MediaAsset
+import local.aichat.data.MediaInput
 import local.aichat.data.MessageLinks
+import local.aichat.platform.voiceInput
 import local.aichat.ui.*
 
 private fun startsMessageGroup(message: ChatMessage, older: ChatMessage?): Boolean {
@@ -103,6 +106,10 @@ internal fun ConversationPage(
     }
     var mentionPicker by remember { mutableStateOf(false) }
     var focusComposer by remember { mutableStateOf(false) }
+    var voiceMode by remember(conversationId) { mutableStateOf(false) }
+    var mediaMenu by remember(conversationId) { mutableStateOf<String?>(null) }
+    var previewAsset by remember(conversationId) { mutableStateOf<MediaAsset?>(null) }
+    val playback = rememberVoicePlayback()
     var actionMessage by remember { mutableStateOf<ChatMessage?>(null) }
     val scope = rememberCoroutineScope()
     val fieldFocus = remember { FocusRequester() }
@@ -122,6 +129,7 @@ internal fun ConversationPage(
     }
 
     fun mention(member: Friend, room: GroupInfo) {
+        voiceMode = false
         val updated =
             draft.mention(
                 roleId = member.id,
@@ -142,7 +150,7 @@ internal fun ConversationPage(
     }
 
     LaunchedEffect(focusComposer, mentionPicker, target.state) {
-        if (focusComposer && !mentionPicker && target.state == "active") {
+        if (focusComposer && !mentionPicker && target.state == "active" && !voiceMode) {
             fieldFocus.requestFocus()
             keyboard?.show()
             focusComposer = false
@@ -165,11 +173,31 @@ internal fun ConversationPage(
     val list = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex.coerceAtLeast(0))
     var pendingAnchor by remember(initialMessageId) { mutableStateOf(initialMessageId != null) }
     var latestId by remember { mutableStateOf(displayed.firstOrNull()?.id) }
+    var followSentMessage by remember(conversationId) { mutableStateOf(false) }
     val bottomVisible by remember {
         derivedStateOf { !list.canScrollBackward && list.layoutInfo.visibleItemsInfo.isNotEmpty() }
     }
     val summary = state.chat.conversations.firstOrNull { it.id == conversationId }
     val latest = messages.lastOrNull()?.seq ?: 0L
+    fun send(asset: MediaAsset? = null, value: ChatDraft = draft) {
+        val links =
+            MessageLinks(
+                mentioned = value.mentions.map { it.roleId }.toSet() intersect participantIds,
+                reference = value.reference,
+                asset = asset,
+            )
+        followSentMessage = true
+        model.send(conversationId, value.text, links)
+        draft = ChatDraft()
+        editor = TextFieldValue()
+    }
+    fun upload(kind: String, source: () -> MediaInput, done: () -> Unit = {}) {
+        val value = draft
+        model.uploadMedia(kind, source) { asset ->
+            done()
+            send(asset, value)
+        }
+    }
     LaunchedEffect(initialIndex) {
         if (pendingAnchor && initialIndex >= 0) {
             list.scrollToItem(initialIndex)
@@ -183,8 +211,14 @@ internal fun ConversationPage(
                 it.index == list.firstVisibleItemIndex
             }
         val wasFollowing = firstVisible?.key == latestId && list.firstVisibleItemScrollOffset == 0
-        if (next != latestId && !pendingAnchor && next != null && (bottomVisible || wasFollowing)) {
+        val ownSend = followSentMessage && displayed.firstOrNull()?.senderKind == "user"
+        if (
+            next != latestId &&
+                next != null &&
+                (ownSend || (!pendingAnchor && (bottomVisible || wasFollowing)))
+        ) {
             list.scrollToItem(0)
+            if (ownSend) followSentMessage = false
         }
         latestId = next
     }
@@ -267,7 +301,9 @@ internal fun ConversationPage(
                         nudgeName =
                             message.links.nudge?.let { name(it, message.text.removePrefix("拍了拍")) },
                         reference =
-                            quotedMessage?.let { "${name(it.senderId, it.senderName)}：${it.text}" },
+                            quotedMessage?.let {
+                                "${name(it.senderId, it.senderName)}：${it.text.ifBlank { it.links.asset?.preview.orEmpty() }}"
+                            },
                         onReference =
                             reference?.let { position ->
                                 {
@@ -291,6 +327,10 @@ internal fun ConversationPage(
                                 ({ mention(actionActor, group) })
                             else null,
                         retry = { model.retryMessage(message.id) },
+                        attachment =
+                            message.links.asset?.let { asset ->
+                                { ChatAttachment(asset, model, playback) { previewAsset = it } }
+                            },
                     )
                 }
             }
@@ -323,7 +363,7 @@ internal fun ConversationPage(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            "${name(source.senderId, source.senderName)}：${source.text}",
+                            "${name(source.senderId, source.senderName)}：${source.text.ifBlank { source.links.asset?.preview.orEmpty() }}",
                             Modifier.weight(1f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -336,6 +376,29 @@ internal fun ConversationPage(
                 }
             }
             MessageComposer(
+                busy = state.busy,
+                toggleVoice = {
+                    keyboard?.hide()
+                    playback.stop()
+                    voiceMode = !voiceMode
+                    if (!voiceMode) focusComposer = true
+                },
+                attach = {
+                    keyboard?.hide()
+                    mediaMenu = "tools"
+                },
+                voice =
+                    if (!voiceMode) null
+                    else
+                        ({
+                            val maxSeconds =
+                                state.chat.catalog
+                                    .optJSONObject("media_limits")
+                                    ?.optInt("voice_seconds", 120) ?: 120
+                            ChatVoiceInput(model, state.busy, playback, maxSeconds) { file, done ->
+                                upload("voice", { file.voiceInput() }, done)
+                            }
+                        }),
                 value = editor,
                 change = { value ->
                     if (value.text.length <= MessageLimit) {
@@ -354,21 +417,20 @@ internal fun ConversationPage(
                     }
                 },
                 focus = fieldFocus,
-                send = {
-                    val links =
-                        MessageLinks(
-                            mentioned =
-                                draft.mentions.map { it.roleId }.toSet() intersect participantIds,
-                            reference = draft.reference,
-                        )
-                    model.send(conversationId, draft.text, links)
-                    draft = ChatDraft()
-                    editor = TextFieldValue()
-                    scope.launch { if (displayed.isNotEmpty()) list.scrollToItem(0) }
-                },
+                send = { send() },
+            )
+            ChatMediaMenus(
+                mediaMenu,
+                { mediaMenu = it },
+                model,
+                state.chat.stickers,
+                state.busy,
+                upload = { kind, source -> upload(kind, source) },
+                sendSticker = { send(it) },
             )
         }
     }
+    previewAsset?.let { asset -> AttachmentPreview(asset, model) { previewAsset = null } }
     if (mentionPicker && group != null) {
         AlertDialog(
             onDismissRequest = { mentionPicker = false },

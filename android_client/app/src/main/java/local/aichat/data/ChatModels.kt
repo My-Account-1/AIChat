@@ -101,6 +101,7 @@ data class ChatData(
     val defaults: JSONObject = JSONObject(),
     val catalog: JSONObject = JSONObject(),
     val groups: List<GroupInfo> = emptyList(),
+    val stickers: List<MediaAsset> = emptyList(),
 )
 
 internal fun JSONObject.optionalString(name: String): String? =
@@ -111,12 +112,17 @@ data class MessageLinks(
     val mentioned: Set<String> = emptySet(),
     val reference: String? = null,
     val nudge: String? = null,
+    val asset: MediaAsset? = null,
 ) {
     fun applyTo(value: JSONObject): JSONObject =
         value
             .put("mentioned_ids", JSONArray(mentioned.toList()))
             .put("reference_id", reference ?: JSONObject.NULL)
             .put("nudge_target_id", nudge ?: JSONObject.NULL)
+            .put("asset_id", asset?.id ?: JSONObject.NULL)
+
+    fun cached(): JSONObject =
+        applyTo(JSONObject()).put("asset", asset?.toJson() ?: JSONObject.NULL)
 
     companion object {
         fun from(value: JSONObject): MessageLinks {
@@ -125,6 +131,7 @@ data class MessageLinks(
                 mentioned = (0 until array.length()).map(array::getString).toSet(),
                 reference = value.optionalString("reference_id"),
                 nudge = value.optionalString("nudge_target_id"),
+                asset = value.optJSONObject("asset")?.let(MediaAsset::from),
             )
         }
     }

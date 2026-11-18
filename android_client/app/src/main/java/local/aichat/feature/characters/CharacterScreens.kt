@@ -31,6 +31,7 @@ import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.data.CharacterPreset
 import local.aichat.data.Friend
+import local.aichat.data.optionalString
 import local.aichat.platform.compressedAvatar
 import local.aichat.ui.*
 import org.json.JSONObject
@@ -125,7 +126,11 @@ private fun PresetRow(preset: CharacterPreset, open: () -> Unit, delete: (() -> 
 }
 
 private fun models(state: AppState): List<JSONObject> {
-    val array = state.chat.catalog.optJSONArray("models") ?: return emptyList()
+    return services(state, "models")
+}
+
+private fun services(state: AppState, kind: String): List<JSONObject> {
+    val array = state.chat.catalog.optJSONArray(kind) ?: return emptyList()
     return (0 until array.length()).map { array.getJSONObject(it) }
 }
 
@@ -184,6 +189,20 @@ internal fun CharacterEditor(
         rememberSaveable(mode, seed) { mutableStateOf(initial.optBoolean("search_enabled")) }
     var readUrl by
         rememberSaveable(mode, seed) { mutableStateOf(initial.optBoolean("read_url_enabled")) }
+    var fileReading by
+        rememberSaveable(mode, seed) { mutableStateOf(initial.optBoolean("file_reading")) }
+    var stt by
+        rememberSaveable(mode, seed) {
+            mutableStateOf(initial.optionalString("stt_service").orEmpty())
+        }
+    var tts by
+        rememberSaveable(mode, seed) {
+            mutableStateOf(initial.optionalString("tts_service").orEmpty())
+        }
+    var voice by
+        rememberSaveable(mode, seed) {
+            mutableStateOf(initial.optionalString("tts_voice").orEmpty())
+        }
     var budget by
         rememberSaveable(mode, seed) {
             mutableStateOf(
@@ -198,6 +217,20 @@ internal fun CharacterEditor(
     var imageError by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val sttServices = services(state, "speech_to_text")
+    val ttsServices = services(state, "text_to_speech")
+    val selectedTts = ttsServices.firstOrNull { it.getString("id") == tts }
+    val voices =
+        selectedTts
+            ?.optJSONArray("voices")
+            ?.let { array ->
+                List(array.length()) { index ->
+                    val id = array.getString(index)
+                    JSONObject().put("id", id).put("name", id)
+                }
+            }
+            .orEmpty()
+    val disabledService = remember { JSONObject().put("id", "").put("name", "关闭") }
     val picker =
         rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
             if (uri != null)
@@ -268,11 +301,31 @@ internal fun CharacterEditor(
                 prepare = it
                 search = false
                 readUrl = false
+                fileReading = false
             }
         }
         ModelPicker("回复模型", reply, available, !state.busy) { reply = it }
         if ("search" in capabilities) SwitchRow("联网搜索", search, !state.busy) { search = it }
         if ("read_url" in capabilities) SwitchRow("网址阅读", readUrl, !state.busy) { readUrl = it }
+        if ("files" in capabilities)
+            SwitchRow("文件解析", fileReading, !state.busy) { fileReading = it }
+        if (sttServices.isNotEmpty()) {
+            ModelPicker("语音识别", stt, listOf(disabledService) + sttServices, !state.busy) {
+                stt = it
+            }
+        }
+        if (ttsServices.isNotEmpty()) {
+            ModelPicker("语音合成", tts, listOf(disabledService) + ttsServices, !state.busy) { chosen ->
+                tts = chosen
+                voice =
+                    ttsServices
+                        .firstOrNull { it.getString("id") == chosen }
+                        ?.optJSONArray("voices")
+                        ?.optString(0)
+                        .orEmpty()
+            }
+            if (voices.isNotEmpty()) ModelPicker("声音", voice, voices, !state.busy) { voice = it }
+        }
         OutlinedTextField(
             value = budget,
             onValueChange = { value ->
@@ -304,6 +357,21 @@ internal fun CharacterEditor(
                         .put("reply_model", reply)
                         .put("search_enabled", search && "search" in capabilities)
                         .put("read_url_enabled", readUrl && "read_url" in capabilities)
+                        .put("file_reading", fileReading && "files" in capabilities)
+                        .put(
+                            "stt_service",
+                            stt.takeIf { id -> sttServices.any { it.getString("id") == id } }
+                                ?: JSONObject.NULL,
+                        )
+                        .put(
+                            "tts_service",
+                            if (voices.any { it.getString("id") == voice }) tts else JSONObject.NULL,
+                        )
+                        .put(
+                            "tts_voice",
+                            voice.takeIf { id -> voices.any { it.getString("id") == id } }
+                                ?: JSONObject.NULL,
+                        )
                         .put("memory_budget", budget.toIntOrNull() ?: JSONObject.NULL),
                     remark.trim(),
                 )

@@ -24,6 +24,7 @@ class ChatRepository(private val accounts: AccountRepository) {
             defaults = local.entities(session, "defaults").firstOrNull() ?: JSONObject(),
             catalog = local.cache(session).catalog ?: JSONObject(),
             groups = local.entities(session, "group").map(GroupInfo::from),
+            stickers = local.entities(session, "sticker").map(MediaAsset::from),
         )
     }
 

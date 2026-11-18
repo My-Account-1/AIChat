@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.io.IOException
+import java.io.File
 import java.time.ZoneId
 import java.util.UUID
 import kotlin.random.Random
@@ -32,9 +33,11 @@ data class AppState(
 
 /** 应用状态集中协调连接，业务指令由账号和聊天 Repository 承担。 */
 class AppViewModel(application: Application) : AndroidViewModel(application) {
-    private val accounts = AccountRepository(local = LocalStore(application))
+    private val remote = RemoteApi()
+    private val accounts = AccountRepository(local = LocalStore(application), remote = remote)
     private val chats = ChatRepository(accounts = accounts)
     private val memory = MemoryRepository(accounts = accounts)
+    private val media = MediaRepository(accounts, File(application.cacheDir, "attachments"), remote)
     private val guard = Mutex()
     private val projection = Mutex()
     private val localWrites = Channel<suspend () -> Unit>(Channel.UNLIMITED)
@@ -96,6 +99,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun clearError() {
         mutable.update { it.copy(error = null) }
     }
+
+    fun showError(message: String) {
+        mutable.update { it.copy(error = message) }
+    }
+
+    fun uploadMedia(kind: String, source: () -> MediaInput, uploaded: (MediaAsset) -> Unit) {
+        var result: MediaAsset? = null
+        action(block = { result = media.upload(kind, source()) }, completed = { uploaded(result!!) })
+    }
+
+    suspend fun stickerCatalog(): List<MediaAsset> = withContext(Dispatchers.IO) { media.stickers() }
+
+    suspend fun assetFile(asset: MediaAsset): File = withContext(Dispatchers.IO) { media.file(asset) }
 
     private suspend fun failed(
         error: Exception,
