@@ -2,7 +2,6 @@
 
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from uuid import uuid4
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
@@ -187,12 +186,30 @@ class Moments:
             raise AccountError(message = '动态不存在', status = 404)
         return post
 
+    def mentionable(self, *, account_id: str, post_id: str) -> list[str]:
+        """从当前好友中选择能接收这条动态评论的角色。"""
+        with self.database.session() as session:
+            post = _post(session = session, account_id = account_id, post_id = post_id)
+            graph = reach(session = session, account_id = account_id)
+            if not can_read(post = post, viewer_id = account_id, graph = graph):
+                raise AccountError(message = '动态不存在', status = 404)
+            return sorted(
+                role_id for role_id in graph[account_id] - {account_id}
+                if can_read(post = post, viewer_id = role_id, graph = graph)
+            )
+
     def like(self, *, session: Session, post: MomentRecord, actor_id: str, liked: bool) -> dict | None:
         """写入显式点赞状态，重复请求保持最终结果一致。"""
         existing = session.get(entity = MomentLike, ident = (post.id, actor_id))
-        if liked and existing is None:
+        if liked == (existing is not None):
+            return self._payload(
+                session = session,
+                post = post,
+                hidden = self._hidden(session = session, account_id = post.account_id),
+            ) if actor_id == post.account_id else None
+        if liked:
             session.add(instance = MomentLike(post_id = post.id, author_id = actor_id))
-        elif not liked and existing is not None:
+        else:
             session.delete(instance = existing)
         return self._sync(session = session, post = post)
 

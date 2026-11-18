@@ -9,7 +9,8 @@ from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.orm import Session
 
 from aichat.storage.tables import Base, ServerIdentity
-from aichat.storage import activity, groups, media, memory, moments
+# 注册各 Module 的 ORM 实体，供统一创建表结构。
+from aichat.storage import activity, groups, media, memory, moments  # noqa: F401
 
 
 class Database:

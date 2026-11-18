@@ -153,6 +153,7 @@ class ActivityOptions(BaseModel):
     moment_browse_seconds: float = Field(default = 10800, gt = 0)
     moment_publish_seconds: float = Field(default = 86400, gt = 0)
     moment_batch: int = Field(default = 6, ge = 1, le = 20)
+    moment_event_retry_seconds: float = Field(default = 30, gt = 0)
     jitter_fraction: float = Field(default = 0.25, ge = 0, lt = 1)
     unanswered_step: float = Field(default = 0.5, ge = 0)
     unanswered_max_factor: float = Field(default = 4, ge = 1)

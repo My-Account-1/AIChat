@@ -2,7 +2,7 @@
 
 import math
 import time
-from uuid import UUID, uuid4, uuid5
+from uuid import UUID, uuid5
 
 from sqlalchemy import case, func, or_, select, update
 

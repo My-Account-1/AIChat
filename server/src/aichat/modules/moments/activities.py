@@ -272,6 +272,18 @@ class MomentActivity:
         with self.database.session() as session:
             return session.get(entity = ReplyTask, ident = task_id).status == 'preparing'
 
+    def _retry_direct_event(self, *, task_id: str, error: str) -> bool:
+        """用户评论遇到供应商失败时保留待处理记录，稍后再领一次。"""
+        with self.database.session(write = True) as session:
+            task = session.get(entity = ReplyTask, ident = task_id)
+            if task.status != 'preparing' or task.activity_kind != 'event' or task.autonomous or task.generation:
+                return False
+            task.generation += 1
+            task.activity_after = time.time() + self.options.moment_event_retry_seconds
+            task.status = 'queued'
+            task.error = error
+            return True
+
     def _finish(
         self,
         *,
@@ -437,7 +449,8 @@ class MomentActivity:
                     return
             raise ModelFailure('模型未提供完整的朋友圈决定')
         except ModelFailure as error:
-            self._finish(task_id = task.id, context = context, decision = None, error = str(error))
+            if not self._retry_direct_event(task_id = task.id, error = str(error)):
+                self._finish(task_id = task.id, context = context, decision = None, error = str(error))
         except Exception:
             self._finish(task_id = task.id, context = context, decision = None, error = '内部执行失败')
             raise

@@ -65,6 +65,11 @@ async def like(post_id: UUID, body: Like, account_id: CurrentAccount, service: A
     return value
 
 
+@router.get('/{post_id}/mentionable')
+def mentionable(post_id: UUID, account_id: CurrentAccount, service: ApiServices):
+    return {'role_ids': service.moments.mentionable(account_id = account_id, post_id = str(post_id))}
+
+
 @router.post('/{post_id}/comments', status_code = 201)
 async def comment(post_id: UUID, body: NewComment, account_id: CurrentAccount, service: ApiServices):
     value = await run_in_threadpool(
