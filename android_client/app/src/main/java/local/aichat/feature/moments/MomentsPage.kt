@@ -200,7 +200,7 @@ private fun CommentDialog(
     send: (String, String, Set<String>) -> Unit,
 ) {
     var text by rememberSaveable { mutableStateOf("") }
-    var selection by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    var selection by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
     var pick by rememberSaveable { mutableStateOf(false) }
     var id by rememberSaveable { mutableStateOf(UUID.randomUUID().toString()) }
     if (pick) {

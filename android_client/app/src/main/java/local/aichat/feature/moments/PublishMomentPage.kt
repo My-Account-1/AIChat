@@ -28,6 +28,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
@@ -49,14 +50,14 @@ internal fun PublishMomentPage(
 ) {
     var id by rememberSaveable { mutableStateOf(UUID.randomUUID().toString()) }
     var text by rememberSaveable { mutableStateOf("") }
-    var photos by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
-    var choice by rememberSaveable { mutableStateOf<ArrayList<String>?>(null) }
+    var photos by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
+    var choice by rememberSaveable { mutableStateOf<List<String>?>(null) }
     var showPeople by rememberSaveable { mutableStateOf(false) }
     val resolver = LocalContext.current.contentResolver
     val friends = state.chat.friends.filter { it.state == "active" }
     val selected = choice?.intersect(friends.map(Friend::id).toSet())
     fun changePhotos(values: List<String>) {
-        photos = ArrayList(values)
+        photos = values.toList()
         id = UUID.randomUUID().toString()
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(9)) { uris ->
@@ -70,7 +71,7 @@ internal fun PublishMomentPage(
                 model.publishMoment(
                     id = id, text = text.trim(), audience = selected,
                     images = photos.map { value ->
-                        value to { mediaInput(resolver, Uri.parse(value), "图片.png") }
+                        value to { mediaInput(resolver, value.toUri(), "图片.png") }
                     },
                     saved = saved,
                 )
@@ -170,7 +171,7 @@ private fun PhotoThumbnail(location: String) {
     val bitmap by produceState<Bitmap?>(null, location) {
         value = withContext(Dispatchers.IO) {
             try {
-                val uri = Uri.parse(location)
+                val uri = location.toUri()
                 if (Build.VERSION.SDK_INT >= 29) {
                     resolver.loadThumbnail(uri, Size(420, 420), null)
                 } else {
@@ -197,9 +198,9 @@ internal fun MomentPeopleDialog(
     initial: Collection<String>,
     dismiss: () -> Unit,
     all: (() -> Unit)? = null,
-    confirm: (ArrayList<String>) -> Unit,
+    confirm: (List<String>) -> Unit,
 ) {
-    var ids by rememberSaveable { mutableStateOf(ArrayList(initial)) }
+    var ids by rememberSaveable { mutableStateOf(initial.toList()) }
     AlertDialog(
         onDismissRequest = dismiss,
         title = { Text(title) },
@@ -213,7 +214,7 @@ internal fun MomentPeopleDialog(
                                 value = friend.id in ids,
                                 role = Role.Checkbox,
                                 onValueChange = { checked ->
-                                    ids = ArrayList(if (checked) ids + friend.id else ids - friend.id)
+                                    ids = if (checked) ids + friend.id else ids - friend.id
                                 },
                             ),
                             verticalAlignment = Alignment.CenterVertically,
