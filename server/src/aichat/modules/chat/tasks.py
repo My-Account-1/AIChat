@@ -213,6 +213,9 @@ class ReplyStore:
                 if room
                 else pending_messages(conversation_id = task.conversation_id)
             )
+            if room:
+                # 等待额度时可能积攒 AI 输入，用户的新发言要进入实际回复窗口。
+                incoming = incoming.order_by(case((Message.sender_kind == 'user', 0), else_ = 1))
             pending = list(
                 session.scalars(
                     statement = incoming.order_by(Message.seq).limit(self.options.recent_token_budget)
@@ -226,7 +229,8 @@ class ReplyStore:
                     break
                 selected.append(row)
                 used += size
-            cutoff = selected[-1].seq if selected else task.input_until
+            cutoff = max((row.seq for row in selected), default = task.input_until)
+            input_ids = [row.id for row in selected]
             selected_ids = {row.id for row in selected}
             published = list(
                 session.scalars(
@@ -280,7 +284,7 @@ class ReplyStore:
                 'wake': self.activity.input_context(session = session, task = task),
                 'messages': message_payloads(session = session, rows = selected),
                 'group': group,
-                'input_ids': [row.id for row in pending if row.seq <= cutoff],
+                'input_ids': input_ids,
                 'input_until': cutoff,
                 'observed_until': observed,
                 'unpublished_reference': (

@@ -339,7 +339,11 @@ class ActivitySchedule:
         due = max(task.activity_after, (wake.due_at or 0) if wake else 0, wake.deferred_until if wake else 0)
         if due > now:
             return False
-        continued = kind in ('continue', 'wait') or any(priority == 1 for _, priority in inputs)
+        continued = (
+            task.config_snapshot is not None
+            or kind in ('continue', 'wait')
+            or any(priority == 1 for _, priority in inputs)
+        )
         task.scene = scene
         if self.eligibility_at(
             session = session, task = task, role_config = role.config,

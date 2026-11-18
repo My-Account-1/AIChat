@@ -19,7 +19,7 @@ from aichat.modules.chat.messages import (
 )
 from aichat.modules.groups.relations import members, model_roster
 from aichat.modules.groups.routing import ensure_group_task
-from aichat.modules.media.assets import asset_payload, resolve_asset
+from aichat.modules.media.assets import attached, resolve_asset
 from aichat.storage.groups import GroupRoom
 from aichat.storage.media import Asset, MessageAsset
 from aichat.modules.sync import emit
@@ -252,9 +252,12 @@ class ChatStore:
         session.add(instance = message)
         session.flush()
         save_links(session = session, message_id = message.id, links = links)
+        media = None
         if asset is not None:
             session.add(instance = MessageAsset(message_id = message.id, asset_id = asset.id))
-        value = message_payload(message, links = links, asset = asset_payload(asset) if asset else None)
+            session.flush()
+            media = attached(session = session, message_ids = [message.id])[message.id]
+        value = message_payload(message, links = links, asset = media)
         emit(
             session = session,
             account_id = message.account_id,

@@ -39,18 +39,20 @@ def preparation_tools(
 
 def estimate_cost(*, model: ModelService, usage: dict) -> Decimal:
     """使用计费次数，不把搜索结果块数当作搜索费用。"""
-    cached = usage.get(
-        'prompt_cache_hit_tokens', usage.get('prompt_tokens_details', {}).get('cached_tokens', 0)
-    )
-    missed = usage.get('prompt_cache_miss_tokens', usage.get('prompt_tokens', 0) - cached)
-    tools = usage.get('server_tool_use', {})
+    cached = usage.get('prompt_cache_hit_tokens')
+    if cached is None:
+        cached = (usage.get('prompt_tokens_details') or {}).get('cached_tokens') or 0
+    missed = usage.get('prompt_cache_miss_tokens')
+    if missed is None:
+        missed = (usage.get('prompt_tokens') or 0) - cached
+    tools = usage.get('server_tool_use') or {}
     return (
         Decimal(missed) * model.price.input_per_million / 1000000
         + Decimal(cached) * model.price.cached_input_per_million / 1000000
-        + Decimal(usage.get('completion_tokens', 0)) * model.price.output_per_million / 1000000
-        + Decimal(tools.get('tool_search', 0) + tools.get('tool_image_search', 0))
+        + Decimal(usage.get('completion_tokens') or 0) * model.price.output_per_million / 1000000
+        + Decimal((tools.get('tool_search') or 0) + (tools.get('tool_image_search') or 0))
         * model.price.search_per_request
-        + Decimal(tools.get('tool_fetch', 0)) * model.price.fetch_per_request
+        + Decimal(tools.get('tool_fetch') or 0) * model.price.fetch_per_request
     )
 
 
