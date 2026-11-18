@@ -1,5 +1,7 @@
 package local.aichat.feature.characters
 
+import android.app.TimePickerDialog
+import android.text.format.DateFormat
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -23,6 +25,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -210,6 +214,12 @@ internal fun CharacterEditor(
                 else initial.getInt("memory_budget").toString()
             )
         }
+    val initialHours = remember(seed) { initial.optJSONObject("quiet_hours") }
+    var proactive by rememberSaveable(mode, seed) { mutableStateOf(initial.optBoolean("proactive_private")) }
+    var followup by rememberSaveable(mode, seed) { mutableStateOf(initial.optBoolean("unanswered_followup")) }
+    var quiet by rememberSaveable(mode, seed) { mutableStateOf(initialHours != null) }
+    var quietStart by rememberSaveable(mode, seed) { mutableIntStateOf(initialHours?.getInt("start") ?: 1380) }
+    var quietEnd by rememberSaveable(mode, seed) { mutableIntStateOf(initialHours?.getInt("end") ?: 480) }
     var avatar by
         remember(mode, seed) {
             mutableStateOf(if (initial.isNull("avatar")) null else initial.optString("avatar"))
@@ -339,12 +349,25 @@ internal fun CharacterEditor(
             modifier = Modifier.fillMaxWidth(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
         )
+        Column {
+            SwitchRow("主动私聊", proactive, !state.busy) { proactive = it }
+            SwitchRow("未回应时追问", followup, !state.busy) { followup = it }
+            SwitchRow("静默时段", quiet, !state.busy) { quiet = it }
+            if (quiet) {
+                QuietTimeRow("开始", quietStart, !state.busy) { quietStart = it }
+                QuietTimeRow("结束", quietEnd, !state.busy) { quietEnd = it }
+                if (quietStart == quietEnd) {
+                    Text("开始和结束时间应不同", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        }
         PrimaryButton(
             text = if (mode == "new_role") "添加好友" else "保存",
             busy = state.busy,
             enabled =
                 nickname.isNotBlank() &&
                     persona.isNotBlank() &&
+                    (!quiet || quietStart != quietEnd) &&
                     available.any { it.getString("id") == prepare } &&
                     available.any { it.getString("id") == reply },
             click = {
@@ -372,7 +395,14 @@ internal fun CharacterEditor(
                             voice.takeIf { id -> voices.any { it.getString("id") == id } }
                                 ?: JSONObject.NULL,
                         )
-                        .put("memory_budget", budget.toIntOrNull() ?: JSONObject.NULL),
+                        .put("memory_budget", budget.toIntOrNull() ?: JSONObject.NULL)
+                        .put("proactive_private", proactive)
+                        .put("unanswered_followup", followup)
+                        .put(
+                            "quiet_hours",
+                            if (quiet) JSONObject().put("start", quietStart).put("end", quietEnd)
+                            else JSONObject.NULL,
+                        ),
                     remark.trim(),
                 )
             },
@@ -381,19 +411,29 @@ internal fun CharacterEditor(
 }
 
 @Composable
-internal fun SwitchRow(
+private fun QuietTimeRow(
     label: String,
-    checked: Boolean,
+    minute: Int,
     enabled: Boolean,
-    change: (Boolean) -> Unit,
+    change: (Int) -> Unit,
 ) {
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 54.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(label, Modifier.weight(1f))
-        Switch(checked = checked, onCheckedChange = change, enabled = enabled)
-    }
+    val context = LocalContext.current
+    val time = LocalTime.of(minute / 60, minute % 60)
+    SettingRow(
+        title = label,
+        value = time.format(DateTimeFormatter.ofPattern("HH:mm")),
+        click = if (!enabled) null else {
+            {
+                TimePickerDialog(
+                    context,
+                    { _, hour, selected -> change(hour * 60 + selected) },
+                    time.hour,
+                    time.minute,
+                    DateFormat.is24HourFormat(context),
+                ).show()
+            }
+        },
+    )
 }
 
 @Composable

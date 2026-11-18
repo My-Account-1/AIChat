@@ -166,6 +166,13 @@ internal fun GroupSettings(
                         }
                 },
             )
+            HorizontalDivider(thickness = .5.dp)
+            SwitchRow(
+                "允许 AI 自主交流",
+                checked = group.allowAutonomy,
+                enabled = !state.busy,
+                modifier = Modifier.background(Color.White).padding(horizontal = 16.dp),
+            ) { model.groupAutonomy(group.id, enabled = it) }
             Spacer(Modifier.height(12.dp))
             SettingRow(
                 if (group.state == "inactive") "取消停用" else "停用群聊",

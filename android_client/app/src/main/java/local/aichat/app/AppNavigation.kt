@@ -68,7 +68,7 @@ internal fun AppNavigation(model: AppViewModel) {
                     "friend"
                 }
                 "server" -> serverReturn
-                "defaults" -> "settings"
+                "defaults", "activity_limits" -> "settings"
                 "editor" ->
                     when (editorMode) {
                         "edit_role" -> "friend"
@@ -164,7 +164,10 @@ internal fun AppNavigation(model: AppViewModel) {
                             logout = model::logout,
                             back = { route = "home" },
                             defaults = { route = "defaults" },
+                            activity = { route = "activity_limits" },
                         )
+                    route == "activity_limits" ->
+                        ActivityLimitsPage(state, save = model::activityLimits, back = { back() })
                     route == "choose" ->
                         PresetChooser(
                             state,

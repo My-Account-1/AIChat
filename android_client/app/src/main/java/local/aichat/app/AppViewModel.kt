@@ -197,9 +197,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         action(
             block = {
                 accounts.login(username = username, password = password)
-                val timezone = ZoneId.systemDefault().id
-                if (accounts.cached()?.profile?.timezone != timezone)
-                    accounts.update(JSONObject().put("timezone", timezone))
                 chats.syncDefaults()
             },
             connectionChange = true,
@@ -283,6 +280,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     JSONObject().put("prepare_model", prepare).put("reply_model", reply),
                 )
             },
+            completed = saved,
+        )
+
+    fun activityLimits(value: JSONObject, saved: () -> Unit) =
+        action(
+            block = { chats.command("/v1/activity-limits", "PUT", value) },
             completed = saved,
         )
 
@@ -413,6 +416,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun groupField(id: String, field: String, value: String) =
         action(block = { chats.command("/v1/groups/$id", "PATCH", JSONObject().put(field, value)) })
 
+    fun groupAutonomy(id: String, enabled: Boolean) =
+        action(
+            block = {
+                chats.command("/v1/groups/$id", "PATCH", JSONObject().put("allow_autonomy", enabled))
+            },
+        )
+
     fun groupNickname(id: String, roleId: String, value: String) =
         action(
             block = {
@@ -491,7 +501,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         accounts.sync()
                         if (timezoneRefresh) {
                             val timezone = ZoneId.systemDefault().id
-                            if (accounts.cached()?.profile?.timezone != timezone)
+                            if (timezone in ZoneId.getAvailableZoneIds() &&
+                                accounts.cached()?.profile?.timezone != timezone
+                            )
                                 accounts.update(JSONObject().put("timezone", timezone))
                             timezoneRefresh = false
                         }

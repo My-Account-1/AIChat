@@ -92,9 +92,11 @@ internal fun SettingsPage(
     logout: () -> Unit,
     back: () -> Unit,
     defaults: () -> Unit,
+    activity: () -> Unit,
 ) {
     Header(title = "设置", back = back)
     SettingRow(title = "新好友默认模型", click = defaults)
+    SettingRow(title = "自主活动额度", click = activity.takeIf { state.chat.activityLimits.has("private") })
     SettingRow(title = "服务器", value = state.address, click = if (state.busy) null else server)
     SettingRow(title = "连接状态", value = if (state.connected) "已连接" else "连接中")
     Spacer(Modifier.height(20.dp))

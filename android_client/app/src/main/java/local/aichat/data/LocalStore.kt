@@ -393,6 +393,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                     "sticker.upsert",
                     "message.upsert",
                     "preset.upsert",
+                    "activity_limits.upsert",
                     "defaults.upsert" -> {
                         val kind = event.getString("kind").substringBefore('.')
                         saveEntity(

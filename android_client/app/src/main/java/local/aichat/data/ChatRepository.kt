@@ -22,6 +22,7 @@ class ChatRepository(private val accounts: AccountRepository) {
             drafts = local.drafts(session),
             outbox = local.outbox(session),
             defaults = local.entities(session, "defaults").firstOrNull() ?: JSONObject(),
+            activityLimits = local.entities(session, "activity_limits").firstOrNull() ?: JSONObject(),
             catalog = local.cache(session).catalog ?: JSONObject(),
             groups = local.entities(session, "group").map(GroupInfo::from),
             stickers = local.entities(session, "sticker").map(MediaAsset::from),
@@ -32,6 +33,8 @@ class ChatRepository(private val accounts: AccountRepository) {
         val session = accounts.session ?: return
         val value = accounts.command(path = "/v1/defaults", method = "GET")
         local.saveEntity(session, "defaults", session.accountId, value)
+        val limits = accounts.command(path = "/v1/activity-limits", method = "GET")
+        local.saveEntity(session, "activity_limits", session.accountId, limits)
     }
 
     fun command(path: String, method: String, body: JSONObject? = null): JSONObject {

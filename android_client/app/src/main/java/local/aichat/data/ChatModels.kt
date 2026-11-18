@@ -99,6 +99,7 @@ data class ChatData(
     val drafts: Map<String, ChatDraft> = emptyMap(),
     val outbox: List<ChatMessage> = emptyList(),
     val defaults: JSONObject = JSONObject(),
+    val activityLimits: JSONObject = JSONObject(),
     val catalog: JSONObject = JSONObject(),
     val groups: List<GroupInfo> = emptyList(),
     val stickers: List<MediaAsset> = emptyList(),
@@ -145,6 +146,7 @@ data class GroupInfo(
     val title: String,
     val state: String,
     val userNickname: String,
+    val allowAutonomy: Boolean,
     val members: List<GroupMember>,
 ) {
     fun groupName(friend: Friend): String =
@@ -174,6 +176,7 @@ data class GroupInfo(
                 title = value.getString("title"),
                 state = value.getString("state"),
                 userNickname = value.getString("user_nickname"),
+                allowAutonomy = value.getBoolean("allow_autonomy"),
                 members =
                     (0 until members.length()).map { position ->
                         val member = members.getJSONObject(position)
