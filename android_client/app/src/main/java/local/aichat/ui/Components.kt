@@ -60,16 +60,18 @@ internal fun Header(
     subtitle: String? = null,
     actions: (@Composable () -> Unit)? = null,
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).background(PageGray),
-        verticalAlignment = Alignment.CenterVertically,
+    Box(
+        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).background(MaterialTheme.colorScheme.background),
     ) {
         if (back != null)
-            IconButton(onClick = back) {
+            IconButton(onClick = back, modifier = Modifier.align(Alignment.CenterStart)) {
                 Icon(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, contentDescription = "返回")
             }
         Column(
-            Modifier.weight(1f).padding(horizontal = if (back == null) 18.dp else 6.dp),
+            Modifier.align(Alignment.Center).fillMaxWidth().padding(
+                start = if (back == null) 18.dp else 76.dp,
+                end = if (back != null) 76.dp else 64.dp,
+            ),
             horizontalAlignment =
                 if (back == null) Alignment.Start else Alignment.CenterHorizontally,
         ) {
@@ -88,7 +90,11 @@ internal fun Header(
                     maxLines = 1,
                 )
         }
-        if (actions != null) actions() else if (back != null) Spacer(Modifier.width(48.dp))
+        if (actions != null) {
+            Row(Modifier.align(Alignment.CenterEnd), verticalAlignment = Alignment.CenterVertically) {
+                actions()
+            }
+        }
     }
 }
 
@@ -97,13 +103,14 @@ internal fun SettingRow(
     title: String,
     value: String = "",
     icon: ImageVector? = null,
+    iconTint: Color = MaterialTheme.colorScheme.onSurface,
     showChevron: Boolean = true,
     click: (() -> Unit)? = null,
 ) {
     Row(
         modifier =
             Modifier.fillMaxWidth()
-                .background(Color.White)
+                .background(MaterialTheme.colorScheme.surface)
                 .then(if (click != null) Modifier.clickable(onClick = click) else Modifier)
                 .heightIn(min = 58.dp)
                 .padding(horizontal = 20.dp, vertical = 12.dp),
@@ -114,7 +121,7 @@ internal fun SettingRow(
                 icon,
                 contentDescription = null,
                 modifier = Modifier.size(23.dp),
-                tint = if (title == "朋友圈") ChatGreen else MaterialTheme.colorScheme.onSurface,
+                tint = iconTint,
             )
             Spacer(Modifier.width(18.dp))
         }
@@ -123,7 +130,7 @@ internal fun SettingRow(
             Spacer(Modifier.width(12.dp))
             Text(
                 value,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.widthIn(max = 176.dp),
                 fontSize = 14.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.End,
@@ -136,7 +143,7 @@ internal fun SettingRow(
             Icon(
                 Icons.AutoMirrored.Outlined.KeyboardArrowRight,
                 contentDescription = null,
-                tint = Color.Gray,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }
@@ -157,13 +164,13 @@ internal fun Avatar(
             }
         }
     val modifier =
-        Modifier.size(size.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFFD8E9DE))
+        Modifier.size(size.dp).clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.secondaryContainer)
     if (image == null) {
         Box(modifier = modifier, contentAlignment = Alignment.Center) {
             Icon(
                 Icons.Outlined.PersonOutline,
                 contentDescription = description,
-                tint = Color(0xFF52755E),
+                tint = MaterialTheme.colorScheme.onSecondaryContainer,
                 modifier = Modifier.size((size * 0.65f).dp),
             )
         }
@@ -179,14 +186,14 @@ internal fun Avatar(
 @Composable
 internal fun GroupAvatar(avatars: List<String?>, size: Int = 48) {
     Box(
-        Modifier.size(size.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFFD8E9DE)),
+        Modifier.size(size.dp).clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.secondaryContainer),
         contentAlignment = Alignment.Center,
     ) {
         if (avatars.size < 2) {
             Icon(
                 Icons.Outlined.Groups,
                 contentDescription = null,
-                tint = Color(0xFF52755E),
+                tint = MaterialTheme.colorScheme.onSecondaryContainer,
                 modifier = Modifier.size((size * .65f).dp),
             )
         } else {
@@ -215,7 +222,7 @@ internal fun Field(
     enabled: Boolean,
     keyboard: KeyboardType = KeyboardType.Text,
 ) {
-    OutlinedTextField(
+    TextField(
         value = value,
         onValueChange = change,
         label = { Text(label) },
@@ -223,8 +230,20 @@ internal fun Field(
         enabled = enabled,
         keyboardOptions = KeyboardOptions(keyboardType = keyboard),
         modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(8.dp),
+        colors = accountFieldColors(),
     )
 }
+
+@Composable
+internal fun accountFieldColors() = TextFieldDefaults.colors(
+    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+    disabledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+    focusedIndicatorColor = Color.Transparent,
+    unfocusedIndicatorColor = Color.Transparent,
+    disabledIndicatorColor = Color.Transparent,
+)
 
 @Composable
 internal fun PrimaryButton(text: String, busy: Boolean, enabled: Boolean, click: () -> Unit) {
@@ -232,7 +251,7 @@ internal fun PrimaryButton(text: String, busy: Boolean, enabled: Boolean, click:
         onClick = click,
         enabled = enabled && !busy,
         shape = RoundedCornerShape(6.dp),
-        modifier = Modifier.fillMaxWidth().height(50.dp),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
     ) {
         if (busy) CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
         else Text(text, fontSize = 17.sp)

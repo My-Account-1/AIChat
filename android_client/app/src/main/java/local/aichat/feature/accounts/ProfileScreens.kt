@@ -13,7 +13,6 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import local.aichat.app.AppState
@@ -38,7 +37,7 @@ internal fun ProfilePage(
     Row(
         modifier =
             Modifier.fillMaxWidth()
-                .background(Color.White)
+                .background(MaterialTheme.colorScheme.surface)
                 .clickable(enabled = !state.busy) { picker.launch("image/*") }
                 .padding(20.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -48,7 +47,7 @@ internal fun ProfilePage(
         Icon(
             Icons.AutoMirrored.Outlined.KeyboardArrowRight,
             contentDescription = "选择头像",
-            tint = Color.Gray,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
     HorizontalDivider(thickness = 0.5.dp)
@@ -65,22 +64,15 @@ internal fun ProfilePage(
 @Composable
 internal fun NicknamePage(state: AppState, save: (String) -> Unit, back: () -> Unit) {
     var value by rememberSaveable { mutableStateOf(state.profile?.nickname.orEmpty()) }
-    var submitted by remember { mutableStateOf(false) }
-    LaunchedEffect(state.profile?.nickname, state.busy) {
-        if (submitted && !state.busy && state.profile?.nickname == value.trim()) back()
-    }
     Header(title = "昵称", back = back)
-    Column(modifier = Modifier.fillMaxSize().background(Color.White).padding(24.dp).imePadding()) {
+    Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).padding(24.dp).imePadding()) {
         Field(value = value, change = { value = it.take(64) }, label = "昵称", enabled = !state.busy)
         Spacer(Modifier.height(24.dp))
         PrimaryButton(
             text = "保存",
             busy = state.busy,
             enabled = value.isNotBlank(),
-            click = {
-                submitted = true
-                save(value)
-            },
+            click = { save(value) },
         )
     }
 }
@@ -103,7 +95,7 @@ internal fun SettingsPage(
     TextButton(
         onClick = logout,
         enabled = !state.busy,
-        modifier = Modifier.fillMaxWidth().background(Color.White).height(56.dp),
+        modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).height(56.dp),
     ) {
         Text("退出登录", color = MaterialTheme.colorScheme.onSurface)
     }

@@ -19,7 +19,6 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -76,7 +75,7 @@ internal fun PresetManager(
     }
     if (state.chat.presets.isEmpty()) {
         Column(
-            Modifier.fillMaxSize().background(Color.White),
+            Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -113,7 +112,7 @@ private fun PresetRow(preset: CharacterPreset, open: () -> Unit, delete: (() -> 
     Row(
         modifier =
             Modifier.fillMaxWidth()
-                .background(Color.White)
+                .background(MaterialTheme.colorScheme.surface)
                 .clickable(onClick = open)
                 .padding(16.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -287,7 +286,7 @@ internal fun CharacterEditor(
     Column(
         modifier =
             Modifier.fillMaxSize()
-                .background(Color.White)
+                .background(MaterialTheme.colorScheme.surface)
                 .verticalScroll(rememberScrollState())
                 .imePadding()
                 .padding(20.dp),
@@ -471,7 +470,7 @@ internal fun FriendPage(
     Header("好友资料", back)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Row(
-            Modifier.fillMaxWidth().background(Color.White).padding(24.dp),
+            Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(24.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Avatar(size = 64, imageData = friend.avatar)
@@ -504,7 +503,7 @@ internal fun FriendPage(
         }
         SettingRow("记忆", click = memory)
         SettingRow("好友设置", click = edit)
-        Row(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 20.dp)) {
+        Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 20.dp)) {
             SwitchRow("停用联系", friend.state == "inactive", !state.busy) {
                 model.contact(friend.id, active = !it)
             }
@@ -558,7 +557,7 @@ internal fun DefaultModelsPage(state: AppState, back: () -> Unit, save: (String,
     val available = models(state)
     Header("新好友默认模型", back)
     Column(
-        Modifier.fillMaxSize().background(Color.White).padding(20.dp),
+        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
         ModelPicker("准备模型", prepare, available, !state.busy) { prepare = it }

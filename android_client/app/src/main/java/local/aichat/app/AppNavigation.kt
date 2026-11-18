@@ -23,7 +23,6 @@ import local.aichat.feature.memory.MemoryScreen
 import local.aichat.feature.moments.MomentsPage
 import local.aichat.feature.moments.PublishMomentPage
 import local.aichat.ui.ChatTheme
-import local.aichat.ui.PageGray
 import org.json.JSONObject
 
 private sealed interface Page : Serializable {
@@ -136,7 +135,7 @@ internal fun AppNavigation(model: AppViewModel) {
     BackHandler(enabled = stack.size > 1, onBack = ::back)
     ChatTheme {
         Scaffold(
-            containerColor = PageGray,
+            containerColor = MaterialTheme.colorScheme.background,
             snackbarHost = { SnackbarHost(hostState = snackbar) },
             bottomBar = {
                 if (state.signedIn && page == Page.Home && navIdentity == state.identityKey) {
@@ -153,7 +152,13 @@ internal fun AppNavigation(model: AppViewModel) {
                 if (!state.initialized || navIdentity != state.identityKey || !page.available(state)) return@Column
                 holder.SaveableStateProvider(entry.key) {
                     when {
-                        page == Page.Server -> ServerPage(state, save = model::selectServer, back = ::back)
+                        page == Page.Server -> ServerPage(
+                            state = state,
+                            save = { address ->
+                                model.selectServer(address) { if (stack.last().key == entry.key) back() }
+                            },
+                            back = ::back,
+                        )
                         !state.signedIn -> LoginPage(state, login = model::login, server = { push(Page.Server) })
                         else -> when (page) {
                             Page.Home -> HomePage(
@@ -175,15 +180,29 @@ internal fun AppNavigation(model: AppViewModel) {
                                 model = model,
                                 back = ::back,
                                 publish = { push(Page.PublishMoment) },
+                                openAuthor = { id ->
+                                    push(if (id == state.profile?.id) Page.Profile else Page.Role(id))
+                                },
                             )
                             Page.PublishMoment -> PublishMomentPage(
                                 state = state,
                                 model = model,
                                 back = ::back,
-                                saved = { if (stack.last().key == entry.key) back() },
+                                saved = {
+                                    if (stack.last().key == entry.key) {
+                                        holder.removeState(stack[stack.lastIndex - 1].key)
+                                        back()
+                                    }
+                                },
                             )
                             Page.Profile -> ProfilePage(state, model, nickname = { push(Page.Nickname) }, back = ::back)
-                            Page.Nickname -> NicknamePage(state, save = model::nickname, back = ::back)
+                            Page.Nickname -> NicknamePage(
+                                state = state,
+                                save = { value ->
+                                    model.nickname(value) { if (stack.last().key == entry.key) back() }
+                                },
+                                back = ::back,
+                            )
                             Page.Settings -> SettingsPage(
                                 state = state,
                                 server = { push(Page.Server) },

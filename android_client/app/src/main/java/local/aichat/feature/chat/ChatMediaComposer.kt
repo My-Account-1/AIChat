@@ -9,7 +9,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
-import local.aichat.ui.ToolbarGray
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -63,7 +62,7 @@ internal fun ChatMediaPanels(
                 model.uploadMedia("sticker", { mediaInput(resolver, uri, "表情.png") }) {}
         }
     if (panel == null) return
-    Column(Modifier.fillMaxWidth().background(ToolbarGray)) {
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer)) {
         HorizontalDivider(thickness = 0.5.dp)
         when (panel) {
             ComposerPanel.Attachments -> {
@@ -136,7 +135,7 @@ private fun StickerPicker(
             loading = false
         }
     }
-    PrimaryTabRow(selectedTabIndex = tab, containerColor = ToolbarGray) {
+    PrimaryTabRow(selectedTabIndex = tab, containerColor = MaterialTheme.colorScheme.surfaceContainer) {
         Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("我的表情") })
         Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("公共表情") })
     }

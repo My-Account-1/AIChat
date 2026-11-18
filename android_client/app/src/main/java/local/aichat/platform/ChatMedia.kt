@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -28,20 +29,33 @@ import local.aichat.data.MediaInput
 internal fun mediaInput(resolver: ContentResolver, uri: Uri, fallback: String): MediaInput {
     var name = fallback
     var size = -1L
-    resolver
-        .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
-        ?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val nameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                val sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE)
-                if (nameColumn >= 0) name = cursor.getString(nameColumn) ?: fallback
-                if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) size = cursor.getLong(sizeColumn)
+    readSelectedMedia {
+        resolver
+            .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameColumn >= 0) name = cursor.getString(nameColumn) ?: fallback
+                    if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) size = cursor.getLong(sizeColumn)
+                }
             }
-        }
+    }
     return MediaInput(name, size) {
-        resolver.openInputStream(uri) ?: throw IOException("无法读取所选附件")
+        readSelectedMedia {
+            resolver.openInputStream(uri) ?: throw FileNotFoundException()
+        }
     }
 }
+
+private inline fun <T> readSelectedMedia(read: () -> T): T =
+    try {
+        read()
+    } catch (error: SecurityException) {
+        throw IllegalArgumentException("无法读取所选附件，请重新选择", error)
+    } catch (error: FileNotFoundException) {
+        throw IllegalArgumentException("找不到所选附件，请重新选择", error)
+    }
 
 internal fun File.voiceInput() = MediaInput("语音.wav", length(), ::inputStream)
 

@@ -20,8 +20,6 @@ import local.aichat.data.ChatMessage
 import local.aichat.data.Friend
 import local.aichat.data.Profile
 import local.aichat.ui.Avatar
-import local.aichat.ui.OutgoingBubble
-import local.aichat.ui.ToolbarGray
 
 @Composable
 internal fun MessageRow(
@@ -110,7 +108,7 @@ internal fun MessageRow(
             }
             val picture =
                 message.links.asset?.kind in setOf("image", "sticker") && message.text.isBlank()
-            val fill = if (own && message.links.asset?.kind != "file") OutgoingBubble else MaterialTheme.colorScheme.surface
+            val fill = if (own && message.links.asset?.kind != "file") MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface
             val background =
                 if (picture) Modifier
                 else
@@ -139,7 +137,7 @@ internal fun MessageRow(
                 Text(
                     reference,
                     Modifier.padding(top = 3.dp)
-                        .background(ToolbarGray, RoundedCornerShape(6.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(6.dp))
                         .then(
                             if (onReference == null) Modifier
                             else Modifier.clickable(onClick = onReference)

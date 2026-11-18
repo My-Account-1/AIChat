@@ -9,6 +9,8 @@ import android.widget.ImageView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
@@ -19,11 +21,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -120,6 +124,7 @@ internal fun ChatAssetImage(
     modifier: Modifier,
     bound: Int = 540,
     fitPhoto: Boolean = false,
+    crop: Boolean = false,
 ) {
     var drawable by remember(asset.id, bound) { mutableStateOf<Drawable?>(null) }
     var failed by remember(asset.id, bound) { mutableStateOf(false) }
@@ -143,7 +148,9 @@ internal fun ChatAssetImage(
         if (loaded != null) {
             AndroidView(
                 factory = { context ->
-                    ImageView(context).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+                    ImageView(context).apply {
+                        scaleType = if (crop) ImageView.ScaleType.CENTER_CROP else ImageView.ScaleType.FIT_CENTER
+                    }
                 },
                 modifier = Modifier.fillMaxSize(),
                 update = { view ->
@@ -286,19 +293,29 @@ private fun FileMessage(asset: MediaAsset, model: AppViewModel) {
 }
 
 @Composable
-internal fun ImagePreview(asset: MediaAsset, model: AppViewModel, dismiss: () -> Unit) {
-    Dialog(onDismissRequest = dismiss) {
-        Column(
-            Modifier.fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(MaterialTheme.colorScheme.surface)
-        ) {
-            ChatAssetImage(asset, model, Modifier.fillMaxWidth().height(360.dp), bound = 1800)
+internal fun ImagePreview(
+    asset: MediaAsset,
+    model: AppViewModel,
+    gallery: List<MediaAsset> = listOf(asset),
+    dismiss: () -> Unit,
+) {
+    val pager = rememberPagerState(initialPage = gallery.indexOf(asset), pageCount = { gallery.size })
+    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(Modifier.fillMaxSize().background(Color(0xFF131718))) {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                horizontalArrangement = Arrangement.End,
+                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                TextButton(onClick = dismiss) { Text("关闭") }
+                IconButton(onClick = dismiss) {
+                    Icon(Icons.Outlined.Close, contentDescription = "关闭预览", tint = Color.White)
+                }
+                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    if (gallery.size > 1) Text("${pager.currentPage + 1} / ${gallery.size}", color = Color.White)
+                }
+                Spacer(Modifier.width(48.dp))
+            }
+            HorizontalPager(state = pager, modifier = Modifier.weight(1f).fillMaxWidth()) { index ->
+                ChatAssetImage(gallery[index], model, Modifier.fillMaxSize(), bound = 1800)
             }
         }
     }

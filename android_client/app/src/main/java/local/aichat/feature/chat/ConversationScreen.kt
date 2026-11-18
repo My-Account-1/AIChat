@@ -16,7 +16,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextRange
@@ -263,7 +262,7 @@ internal fun ConversationPage(
     Column(Modifier.fillMaxSize().imePadding()) {
         if (target.state == "inactive") {
             Row(
-                Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 16.dp),
+                Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -356,7 +355,7 @@ internal fun ConversationPage(
         }
         summary?.replyError?.let { error ->
             Row(
-                Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 16.dp),
+                Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -378,7 +377,7 @@ internal fun ConversationPage(
                 val source = messageIndex[id]?.let(displayed::get)
                 if (source != null) {
                     Row(
-                        Modifier.fillMaxWidth().background(ToolbarGray).padding(start = 12.dp),
+                        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer).padding(start = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(

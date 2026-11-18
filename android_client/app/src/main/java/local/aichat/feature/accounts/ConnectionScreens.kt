@@ -3,6 +3,7 @@ package local.aichat.feature.accounts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.outlined.*
@@ -11,7 +12,6 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -27,17 +27,17 @@ internal fun LoginPage(state: AppState, login: (String, String) -> Unit, server:
     Column(
         modifier =
             Modifier.fillMaxSize()
-                .background(Color.White)
+                .background(MaterialTheme.colorScheme.surface)
                 .verticalScroll(rememberScrollState())
                 .imePadding()
                 .padding(horizontal = 28.dp)
     ) {
-        Spacer(Modifier.height(60.dp))
+        Spacer(Modifier.height(54.dp))
         Text("登录 AIChat", fontSize = 26.sp, fontWeight = FontWeight.Medium)
         Spacer(Modifier.height(40.dp))
         Field(value = username, change = { username = it }, label = "账号", enabled = !state.busy)
         Spacer(Modifier.height(16.dp))
-        OutlinedTextField(
+        TextField(
             value = password,
             onValueChange = { password = it },
             label = { Text("密码") },
@@ -46,6 +46,8 @@ internal fun LoginPage(state: AppState, login: (String, String) -> Unit, server:
             visualTransformation = PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
             modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(8.dp),
+            colors = accountFieldColors(),
         )
         Spacer(Modifier.height(32.dp))
         PrimaryButton(
@@ -71,10 +73,8 @@ internal fun LoginPage(state: AppState, login: (String, String) -> Unit, server:
 @Composable
 internal fun ServerPage(state: AppState, save: (String) -> Unit, back: () -> Unit) {
     var address by rememberSaveable { mutableStateOf(state.address) }
-    var submitted by remember { mutableStateOf(false) }
-    LaunchedEffect(state.busy) { if (submitted && !state.busy && state.error == null) back() }
     Header(title = "服务器", back = back)
-    Column(modifier = Modifier.fillMaxSize().background(Color.White).padding(24.dp).imePadding()) {
+    Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).padding(24.dp).imePadding()) {
         Field(
             value = address,
             change = { address = it },
@@ -87,10 +87,7 @@ internal fun ServerPage(state: AppState, save: (String) -> Unit, back: () -> Uni
             text = "连接",
             busy = state.busy,
             enabled = address.isNotBlank(),
-            click = {
-                submitted = true
-                save(address)
-            },
+            click = { save(address) },
         )
     }
 }

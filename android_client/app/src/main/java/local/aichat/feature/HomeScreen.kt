@@ -9,12 +9,15 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.filled.ChatBubble
+import androidx.compose.material.icons.filled.Contacts
+import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -33,13 +36,14 @@ internal fun TabBar(tab: Int, select: (Int) -> Unit, totalUnread: Int = 0) {
             Icons.Outlined.Explore,
             Icons.Outlined.PersonOutline,
         )
-    Surface(color = ToolbarGray) {
+    val selectedIcons = listOf(Icons.Filled.ChatBubble, Icons.Filled.Contacts, Icons.Filled.Explore, Icons.Filled.Person)
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
         Column(Modifier.navigationBarsPadding()) {
             HorizontalDivider(thickness = 0.5.dp)
             Row(Modifier.fillMaxWidth().selectableGroup()) {
                 labels.forEachIndexed { index, label ->
                     val unread = if (index == 0) totalUnread else 0
-                    val tint = if (tab == index) ChatGreen else MaterialTheme.colorScheme.onSurface
+                    val tint = if (tab == index) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                     Column(
                         modifier =
                             Modifier.weight(1f)
@@ -59,9 +63,10 @@ internal fun TabBar(tab: Int, select: (Int) -> Unit, totalUnread: Int = 0) {
                                     Badge { Text(if (unread > 99) "99+" else "$unread") }
                             }
                         ) {
-                            Icon(icons[index], contentDescription = null, tint = tint)
+                            Icon(if (tab == index) selectedIcons[index] else icons[index],
+                                contentDescription = null, tint = tint, modifier = Modifier.size(23.dp))
                         }
-                        Text(label, color = tint, fontSize = 11.sp)
+                        Text(label, color = tint, fontSize = 12.sp)
                     }
                 }
             }
@@ -135,7 +140,7 @@ internal fun HomePage(
                     .sortedByDescending { it.lastAt }
             if (conversations.isEmpty()) EmptyFriends(add = add)
             else
-                LazyColumn(modifier = Modifier.fillMaxSize().background(Color.White)) {
+                LazyColumn(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
                     items(conversations, key = { it.id }) { conversation ->
                         val friend = friends[conversation.roleId]
                         val group = groups[conversation.id]
@@ -213,7 +218,7 @@ internal fun HomePage(
         1 -> {
             if (friends.isEmpty()) EmptyFriends(add)
             else
-                LazyColumn(Modifier.fillMaxSize().background(Color.White)) {
+                LazyColumn(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
                     items(friends.values.sortedBy { it.displayName }, key = { it.id }) { friend ->
                         Row(
                             modifier =
@@ -247,13 +252,14 @@ internal fun HomePage(
         }
         2 -> {
             Spacer(Modifier.height(10.dp))
-            SettingRow(title = "朋友圈", icon = Icons.Outlined.CameraAlt, click = moments)
+            SettingRow(title = "朋友圈", icon = Icons.Outlined.CameraAlt,
+                iconTint = MaterialTheme.colorScheme.primary, click = moments)
         }
         3 -> {
             Row(
                 modifier =
                     Modifier.fillMaxWidth()
-                        .background(Color.White)
+                        .background(MaterialTheme.colorScheme.surface)
                         .clickable(onClick = profile)
                         .padding(horizontal = 24.dp, vertical = 28.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -275,7 +281,7 @@ internal fun HomePage(
                 Icon(
                     Icons.AutoMirrored.Outlined.KeyboardArrowRight,
                     contentDescription = "个人资料",
-                    tint = Color.Gray,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             Spacer(Modifier.height(12.dp))
@@ -289,7 +295,7 @@ internal fun HomePage(
 @Composable
 private fun EmptyFriends(add: () -> Unit) {
     Column(
-        modifier = Modifier.fillMaxSize().background(Color.White),
+        modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {

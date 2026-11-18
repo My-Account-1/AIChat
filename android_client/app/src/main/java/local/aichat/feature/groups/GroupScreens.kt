@@ -11,7 +11,6 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -42,11 +41,11 @@ internal fun SelectGroupMembers(
     Header(title = if (group == null) "发起群聊" else "管理成员", back = back)
     Column(Modifier.fillMaxSize().imePadding()) {
         if (group == null) {
-            Box(Modifier.fillMaxWidth().background(Color.White).padding(16.dp)) {
+            Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
                 Field(title, { title = it.take(64) }, "群聊名称", enabled = !state.busy)
             }
         }
-        LazyColumn(Modifier.weight(1f).fillMaxWidth().background(Color.White)) {
+        LazyColumn(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.surface)) {
             if (friends.isEmpty()) item { Text("还没有可选好友", modifier = Modifier.padding(20.dp)) }
             items(friends, key = { it.id }) { friend ->
                 val checked = friend.id in selected
@@ -115,7 +114,7 @@ internal fun GroupSettings(
         items(active, key = { it.roleId }) { member ->
             val friend = friends[member.roleId] ?: return@items
             Row(
-                Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 16.dp),
+                Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
@@ -171,7 +170,7 @@ internal fun GroupSettings(
                 "允许 AI 自主交流",
                 checked = group.allowAutonomy,
                 enabled = !state.busy,
-                modifier = Modifier.background(Color.White).padding(horizontal = 16.dp),
+                modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
             ) { model.groupAutonomy(group.id, enabled = it) }
             Spacer(Modifier.height(12.dp))
             SettingRow(
@@ -180,7 +179,7 @@ internal fun GroupSettings(
             )
             Spacer(Modifier.height(12.dp))
             TextButton(
-                modifier = Modifier.fillMaxWidth().background(Color.White).height(56.dp),
+                modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).height(56.dp),
                 enabled = !state.busy,
                 onClick = {
                     model.requestDissolution(group.id) {
@@ -250,7 +249,7 @@ internal fun CommonGroups(
         items(groups, key = { it.id }) { group ->
             Row(
                 Modifier.fillMaxWidth()
-                    .background(Color.White)
+                    .background(MaterialTheme.colorScheme.surface)
                     .clickable { open(group.id) }
                     .padding(14.dp),
                 verticalAlignment = Alignment.CenterVertically,

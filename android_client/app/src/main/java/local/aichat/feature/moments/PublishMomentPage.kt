@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.util.Size
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -14,19 +15,29 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.PeopleOutline
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import java.io.IOException
@@ -53,6 +64,7 @@ internal fun PublishMomentPage(
     var photos by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
     var choice by rememberSaveable { mutableStateOf<List<String>?>(null) }
     var showPeople by rememberSaveable { mutableStateOf(false) }
+    var exit by rememberSaveable { mutableStateOf(false) }
     val resolver = LocalContext.current.contentResolver
     val friends = state.chat.friends.filter { it.state == "active" }
     val selected = choice?.intersect(friends.map(Friend::id).toSet())
@@ -60,10 +72,36 @@ internal fun PublishMomentPage(
         photos = values.toList()
         id = UUID.randomUUID().toString()
     }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(9)) { uris ->
+    val remaining = 9 - photos.size
+    val picker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(remaining.coerceAtLeast(2))
+    ) { uris ->
         if (uris.isNotEmpty()) changePhotos((photos + uris.map(Uri::toString)).distinct().take(9))
     }
-    Header(title = "发布动态", back = back) {
+    val singlePhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) changePhotos((photos + uri.toString()).distinct().take(9))
+    }
+    fun goBack() {
+        if (state.busy) return
+        if (showPeople) showPeople = false
+        else if (text.isNotBlank() || photos.isNotEmpty()) exit = true
+        else back()
+    }
+    BackHandler { goBack() }
+    if (showPeople) {
+        MomentAudiencePage(
+            friends = friends,
+            initial = selected,
+            back = { showPeople = false },
+            save = {
+                choice = it
+                showPeople = false
+                id = UUID.randomUUID().toString()
+            },
+        )
+        return
+    }
+    Header(title = "发布动态", back = ::goBack) {
         TextButton(
             enabled = !state.busy && (selected == null || selected.isNotEmpty()) &&
                 (text.isNotBlank() || photos.isNotEmpty()),
@@ -90,14 +128,26 @@ internal fun PublishMomentPage(
                 Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
                     .padding(horizontal = 18.dp, vertical = 16.dp),
             ) {
-                OutlinedTextField(
+                val colors = MaterialTheme.colorScheme
+                BasicTextField(
                     value = text,
                     onValueChange = { text = it.take(4000); id = UUID.randomUUID().toString() },
-                    label = { Text("动态内容") },
                     enabled = !state.busy,
                     minLines = 3,
                     maxLines = 9,
-                    modifier = Modifier.fillMaxWidth(),
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
+                    cursorBrush = SolidColor(colors.primary),
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "动态内容" },
+                    decorationBox = { field ->
+                        Box(Modifier.fillMaxWidth().padding(vertical = 7.dp)) {
+                            if (text.isEmpty()) Text(
+                                "分享这一刻",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = colors.onSurfaceVariant,
+                            )
+                            field()
+                        }
+                    },
                 )
                 Spacer(Modifier.height(12.dp))
                 val cells = photos.map<String, String?> { it } + if (photos.size < 9) listOf(null) else emptyList()
@@ -105,11 +155,12 @@ internal fun PublishMomentPage(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         row.forEach { value ->
                             Box(
-                                Modifier.weight(1f).aspectRatio(1f)
+                                Modifier.weight(1f).aspectRatio(1f).clip(RoundedCornerShape(7.dp))
                                     .background(MaterialTheme.colorScheme.surfaceVariant)
                                     .then(
                                         if (value == null) Modifier.clickable(enabled = !state.busy) {
-                                            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                            val request = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                            if (remaining == 1) singlePhoto.launch(request) else picker.launch(request)
                                         } else Modifier
                                     ),
                                 contentAlignment = Alignment.Center,
@@ -123,7 +174,7 @@ internal fun PublishMomentPage(
                                         enabled = !state.busy,
                                         modifier = Modifier.align(Alignment.TopEnd),
                                     ) {
-                                        Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surface) {
+                                        Surface(shape = MaterialTheme.shapes.small, color = colors.surface) {
                                             Icon(Icons.Outlined.Close, "移除图片", Modifier.padding(2.dp))
                                         }
                                     }
@@ -140,27 +191,18 @@ internal fun PublishMomentPage(
             Spacer(Modifier.height(10.dp))
             SettingRow(
                 title = "谁可以看",
+                icon = if (selected == null) Icons.Outlined.PeopleOutline else Icons.Outlined.Lock,
                 value = if (selected == null) "全部好友" else "指定 ${selected.size} 位",
                 click = if (state.busy) null else ({ showPeople = true }),
             )
         }
     }
-    if (showPeople) {
-        MomentPeopleDialog(
-            title = "谁可以看",
-            friends = friends,
-            initial = selected.orEmpty(),
-            dismiss = { showPeople = false },
-            all = {
-                choice = null
-                showPeople = false
-                id = UUID.randomUUID().toString()
-            },
-            confirm = {
-                choice = it
-                showPeople = false
-                id = UUID.randomUUID().toString()
-            },
+    if (exit) {
+        AlertDialog(
+            onDismissRequest = { exit = false },
+            title = { Text("放弃这条动态？") },
+            confirmButton = { TextButton(onClick = back) { Text("放弃") } },
+            dismissButton = { TextButton(onClick = { exit = false }) { Text("继续编辑") } },
         )
     }
 }
@@ -192,12 +234,78 @@ private fun PhotoThumbnail(location: String) {
 }
 
 @Composable
+private fun MomentAudiencePage(
+    friends: List<Friend>,
+    initial: Set<String>?,
+    back: () -> Unit,
+    save: (List<String>?) -> Unit,
+) {
+    var anyone by rememberSaveable { mutableStateOf(initial == null) }
+    var ids by rememberSaveable { mutableStateOf(initial.orEmpty().toList()) }
+    val allowed = friends.map(Friend::id).toSet()
+    Header(title = "谁可以看", back = back) {
+        TextButton(
+            onClick = { save(if (anyone) null else ids.filter { it in allowed }) },
+            enabled = anyone || ids.any { it in allowed },
+        ) { Text("完成") }
+    }
+    LazyColumn(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
+        item {
+            Column(Modifier.selectableGroup()) {
+                AudienceOption("全部好友", selected = anyone) { anyone = true }
+                HorizontalDivider()
+                AudienceOption("指定好友", selected = !anyone) { anyone = false }
+                HorizontalDivider()
+            }
+        }
+        if (!anyone) {
+            if (friends.isEmpty()) {
+                item {
+                    Text("暂无好友", Modifier.padding(20.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            items(friends, key = Friend::id) { friend ->
+                MomentPersonRow(friend, friend.id in ids) { checked ->
+                    ids = if (checked) ids + friend.id else ids - friend.id
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AudienceOption(title: String, selected: Boolean, select: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 56.dp)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = select)
+            .padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(title, Modifier.weight(1f))
+        RadioButton(selected = selected, onClick = null)
+    }
+}
+
+@Composable
+private fun MomentPersonRow(friend: Friend, selected: Boolean, toggle: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 52.dp)
+            .toggleable(value = selected, role = Role.Checkbox, onValueChange = toggle)
+            .padding(horizontal = 18.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Avatar(size = 32, imageData = friend.avatar, description = null)
+        Text(friend.displayName, Modifier.weight(1f).padding(horizontal = 12.dp))
+        Checkbox(checked = selected, onCheckedChange = null)
+    }
+}
+
+@Composable
 internal fun MomentPeopleDialog(
     title: String,
     friends: List<Friend>,
     initial: Collection<String>,
     dismiss: () -> Unit,
-    all: (() -> Unit)? = null,
     confirm: (List<String>) -> Unit,
 ) {
     var ids by rememberSaveable { mutableStateOf(initial.toList()) }
@@ -205,32 +313,19 @@ internal fun MomentPeopleDialog(
         onDismissRequest = dismiss,
         title = { Text(title) },
         text = {
-            Column {
-                if (all != null) TextButton(onClick = all) { Text("全部好友") }
+            if (friends.isEmpty()) Text("暂无可提及的好友")
+            else {
                 LazyColumn(Modifier.heightIn(max = 300.dp)) {
                     items(friends, key = Friend::id) { friend ->
-                        Row(
-                            Modifier.fillMaxWidth().heightIn(min = 52.dp).toggleable(
-                                value = friend.id in ids,
-                                role = Role.Checkbox,
-                                onValueChange = { checked ->
-                                    ids = if (checked) ids + friend.id else ids - friend.id
-                                },
-                            ),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Avatar(size = 32, imageData = friend.avatar, description = null)
-                            Text(friend.displayName, Modifier.weight(1f).padding(horizontal = 12.dp))
-                            Checkbox(checked = friend.id in ids, onCheckedChange = null)
+                        MomentPersonRow(friend, friend.id in ids) { checked ->
+                            ids = if (checked) ids + friend.id else ids - friend.id
                         }
                     }
                 }
             }
         },
         confirmButton = {
-            TextButton(onClick = { confirm(ids) }, enabled = all == null || ids.isNotEmpty()) {
-                Text(if (all == null) "完成" else "指定好友")
-            }
+            TextButton(onClick = { confirm(ids) }) { Text("完成") }
         },
         dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
     )

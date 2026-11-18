@@ -21,8 +21,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
-import local.aichat.ui.ChatGreen
-import local.aichat.ui.ToolbarGray
 
 @Composable
 internal fun MessageComposer(
@@ -40,7 +38,7 @@ internal fun MessageComposer(
 ) {
     HorizontalDivider(thickness = 0.5.dp)
     Row(
-        Modifier.fillMaxWidth().background(ToolbarGray).padding(horizontal = 4.dp, vertical = 6.dp),
+        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer).padding(horizontal = 4.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -72,7 +70,7 @@ internal fun MessageComposer(
                     MaterialTheme.typography.bodyLarge.copy(
                         color = MaterialTheme.colorScheme.onSurface
                     ),
-                cursorBrush = SolidColor(ChatGreen),
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                 maxLines = 5,
                 decorationBox = { field ->
                     Box(

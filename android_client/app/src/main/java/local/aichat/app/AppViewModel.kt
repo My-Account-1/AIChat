@@ -38,6 +38,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val chats = ChatRepository(accounts = accounts)
     private val memory = MemoryRepository(accounts = accounts)
     private val media = MediaRepository(accounts, File(application.cacheDir, "attachments"), remote)
+    private val moments = MomentsRepository(accounts = accounts, media = media)
     private val guard = Mutex()
     private val projection = Mutex()
     private val localWrites = Channel<suspend () -> Unit>(Channel.UNLIMITED)
@@ -190,8 +191,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun selectServer(address: String) =
-        action(block = { accounts.selectServer(address) }, connectionChange = true)
+    fun selectServer(address: String, saved: () -> Unit) =
+        action(block = { accounts.selectServer(address) }, completed = saved, connectionChange = true)
 
     fun login(username: String, password: String) =
         action(
@@ -202,8 +203,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             connectionChange = true,
         )
 
-    fun nickname(value: String) =
-        action(block = { accounts.update(JSONObject().put("nickname", value.trim())) })
+    fun nickname(value: String, saved: () -> Unit) =
+        action(block = { accounts.update(JSONObject().put("nickname", value.trim())) }, completed = saved)
 
     fun avatar(load: () -> String) =
         action(block = { accounts.update(JSONObject().put("avatar", load())) })
@@ -389,26 +390,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         images: List<Pair<String, () -> MediaInput>>,
         saved: () -> Unit,
     ) = action(
-        block = {
-            val attachments = images.map { (key, input) ->
-                val assetId = UUID.nameUUIDFromBytes("$id:$key".toByteArray()).toString()
-                media.upload(kind = "image", input = input(), id = assetId).id
-            }
-            chats.command(
-                path = "/v1/moments",
-                method = "POST",
-                body = JSONObject().put("id", id).put("text", text)
-                    .put("image_ids", JSONArray(attachments))
-                    .put("audience", audience?.let { JSONArray(it.toList()) } ?: JSONObject.NULL),
-            )
-        },
+        block = { moments.publish(id = id, text = text, audience = audience, images = images) },
         completed = saved,
     )
 
     fun momentLike(id: String, liked: Boolean) =
-        action(block = {
-            chats.command("/v1/moments/$id/like", "PUT", JSONObject().put("liked", liked))
-        })
+        action(block = { moments.like(postId = id, liked = liked) })
 
     fun momentComment(
         postId: String,
@@ -418,17 +405,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         mentions: Set<String>,
         saved: () -> Unit,
     ) = action(
-        block = {
-            chats.command(
-                path = "/v1/moments/$postId/comments",
-                method = "POST",
-                body = JSONObject().put("id", id).put("text", text)
-                    .put("reply_to_comment_id", replyTo ?: JSONObject.NULL)
-                    .put("mentioned_ids", JSONArray(mentions.toList())),
-            )
-        },
+        block = { moments.comment(postId = postId, id = id, text = text, replyTo = replyTo, mentions = mentions) },
         completed = saved,
     )
+
+    suspend fun momentMentionable(postId: String): Set<String> =
+        withContext(Dispatchers.IO) { moments.mentionable(postId) }
 
     fun createGroup(title: String, roles: Set<String>, saved: (String) -> Unit) {
         var groupId = ""
