@@ -110,7 +110,7 @@ internal fun MessageRow(
             }
             val picture =
                 message.links.asset?.kind in setOf("image", "sticker") && message.text.isBlank()
-            val fill = if (own) OutgoingBubble else MaterialTheme.colorScheme.surface
+            val fill = if (own && message.links.asset?.kind != "file") OutgoingBubble else MaterialTheme.colorScheme.surface
             val background =
                 if (picture) Modifier
                 else

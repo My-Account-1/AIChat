@@ -104,9 +104,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         mutable.update { it.copy(error = message) }
     }
 
-    fun uploadMedia(kind: String, source: () -> MediaInput, uploaded: (MediaAsset) -> Unit) {
+    fun uploadMedia(
+        kind: String,
+        source: () -> MediaInput,
+        settled: (Boolean) -> Unit = {},
+        uploaded: (MediaAsset) -> Unit,
+    ) {
         var result: MediaAsset? = null
-        action(block = { result = media.upload(kind, source()) }, completed = { uploaded(result!!) })
+        var sent = false
+        action(
+            block = { result = media.upload(kind, source()) },
+            completed = {
+                uploaded(result!!)
+                sent = true
+            },
+            settled = { settled(sent) },
+        )
     }
 
     suspend fun stickerCatalog(): List<MediaAsset> = withContext(Dispatchers.IO) { media.stickers() }
@@ -148,8 +161,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         block: () -> Unit,
         completed: (() -> Unit)? = null,
         connectionChange: Boolean = false,
+        settled: () -> Unit = {},
     ) {
-        if (mutable.value.busy) return
+        if (mutable.value.busy) {
+            settled()
+            return
+        }
         mutable.update { it.copy(busy = true, error = null) }
         viewModelScope.launch {
             if (connectionChange) {
@@ -167,6 +184,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 failed(error)
             } finally {
                 mutable.update { it.copy(busy = false) }
+                settled()
                 startConnection()
             }
         }
@@ -290,12 +308,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun send(conversationId: String, text: String, links: MessageLinks = MessageLinks()) {
+    fun send(
+        conversationId: String,
+        text: String,
+        links: MessageLinks = MessageLinks(),
+        consumeDraft: Boolean = links.nudge == null,
+    ) {
         val session = accounts.session ?: return
         val id = UUID.randomUUID().toString()
         localWrites.trySend {
             withContext(Dispatchers.IO) {
-                accounts.local.enqueue(session, conversationId, id, text, links)
+                accounts.local.enqueue(session, conversationId, id, text, links, consumeDraft)
             }
             refresh()
             flushMessages()

@@ -1,11 +1,16 @@
 package local.aichat.data
 
-import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -90,17 +95,35 @@ class RemoteApi {
         }
     }
 
-    fun download(session: Session, id: String, destination: File) {
+    /** 页面离开或换播时终止附件响应，减少无用的下载。 */
+    suspend fun download(session: Session, id: String, save: (InputStream) -> Unit) {
         val request =
             Request.Builder()
                 .url(session.address + "/v1/assets/$id")
                 .header("Authorization", "Bearer ${session.token}")
                 .build()
-        mediaClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw failure(response.code, response.body.string())
-            response.body.byteStream().use { source ->
-                destination.outputStream().use { source.copyTo(it) }
-            }
+        suspendCancellableCoroutine { continuation ->
+            val call = mediaClient.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(
+                object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        continuation.resumeWithException(e)
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        try {
+                            response.use {
+                                if (!it.isSuccessful) throw failure(it.code, it.body.string())
+                                it.body.byteStream().use(save)
+                            }
+                            continuation.resume(Unit)
+                        } catch (error: IOException) {
+                            continuation.resumeWithException(error)
+                        }
+                    }
+                }
+            )
         }
     }
 

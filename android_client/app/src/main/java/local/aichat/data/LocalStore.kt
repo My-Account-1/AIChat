@@ -249,6 +249,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         id: String,
         text: String,
         links: MessageLinks = MessageLinks(),
+        consumeDraft: Boolean = links.nudge == null,
     ) {
         val db = writableDatabase
         db.beginTransaction()
@@ -268,7 +269,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             )
             if (links != MessageLinks())
                 saveEntity(session, "outbox_links", id, links.cached())
-            if (links.nudge == null) writeDraft(session, conversationId, ChatDraft())
+            if (consumeDraft) writeDraft(session, conversationId, ChatDraft())
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()

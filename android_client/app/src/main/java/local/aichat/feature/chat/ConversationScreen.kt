@@ -1,5 +1,6 @@
 package local.aichat.feature.chat
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -16,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
@@ -107,12 +109,13 @@ internal fun ConversationPage(
     var mentionPicker by remember { mutableStateOf(false) }
     var focusComposer by remember { mutableStateOf(false) }
     var voiceMode by remember(conversationId) { mutableStateOf(false) }
-    var mediaMenu by remember(conversationId) { mutableStateOf<String?>(null) }
+    var mediaPanel by remember(conversationId) { mutableStateOf<ComposerPanel?>(null) }
     var previewAsset by remember(conversationId) { mutableStateOf<MediaAsset?>(null) }
     val playback = rememberVoicePlayback()
     var actionMessage by remember { mutableStateOf<ChatMessage?>(null) }
     val scope = rememberCoroutineScope()
     val fieldFocus = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
 
     var draft by
@@ -130,6 +133,7 @@ internal fun ConversationPage(
 
     fun mention(member: Friend, room: GroupInfo) {
         voiceMode = false
+        mediaPanel = null
         val updated =
             draft.mention(
                 roleId = member.id,
@@ -179,7 +183,8 @@ internal fun ConversationPage(
     }
     val summary = state.chat.conversations.firstOrNull { it.id == conversationId }
     val latest = messages.lastOrNull()?.seq ?: 0L
-    fun send(asset: MediaAsset? = null, value: ChatDraft = draft) {
+    fun send(asset: MediaAsset? = null, consumeDraft: Boolean = true) {
+        val value = if (consumeDraft) draft else ChatDraft()
         val links =
             MessageLinks(
                 mentioned = value.mentions.map { it.roleId }.toSet() intersect participantIds,
@@ -187,17 +192,28 @@ internal fun ConversationPage(
                 asset = asset,
             )
         followSentMessage = true
-        model.send(conversationId, value.text, links)
-        draft = ChatDraft()
-        editor = TextFieldValue()
-    }
-    fun upload(kind: String, source: () -> MediaInput, done: () -> Unit = {}) {
-        val value = draft
-        model.uploadMedia(kind, source) { asset ->
-            done()
-            send(asset, value)
+        model.send(conversationId, value.text, links, consumeDraft = consumeDraft)
+        if (consumeDraft) {
+            draft = ChatDraft()
+            editor = TextFieldValue()
         }
     }
+    fun upload(kind: String, source: () -> MediaInput, settled: (Boolean) -> Unit = {}) {
+        model.uploadMedia(kind, source, settled = settled) { asset ->
+            send(asset, consumeDraft = kind != "voice")
+        }
+    }
+    fun togglePanel(next: ComposerPanel) {
+        if (mediaPanel == next) {
+            mediaPanel = null
+            if (next == ComposerPanel.Stickers && !voiceMode) focusComposer = true
+        } else {
+            keyboard?.hide()
+            focusManager.clearFocus()
+            mediaPanel = next
+        }
+    }
+    BackHandler(enabled = mediaPanel != null && target.state == "active") { mediaPanel = null }
     LaunchedEffect(initialIndex) {
         if (pendingAnchor && initialIndex >= 0) {
             list.scrollToItem(initialIndex)
@@ -227,7 +243,7 @@ internal fun ConversationPage(
             model.markRead(conversationId, latest)
     }
     Header(
-        title = if (group == null) target.title else "${target.title} (${participants.size + 1})",
+        title = if (group == null) target.title else "${target.title}(${participants.size + 1})",
         back = back,
         subtitle =
             if (conversationId in state.typing && target.state == "active") "对方正在输入…" else null,
@@ -329,7 +345,7 @@ internal fun ConversationPage(
                         retry = { model.retryMessage(message.id) },
                         attachment =
                             message.links.asset?.let { asset ->
-                                { ChatAttachment(asset, model, playback) { previewAsset = it } }
+                                { ChatAttachment(message.id, asset, model, playback) { previewAsset = it } }
                             },
                     )
                 }
@@ -379,14 +395,16 @@ internal fun ConversationPage(
                 busy = state.busy,
                 toggleVoice = {
                     keyboard?.hide()
+                    focusManager.clearFocus()
                     playback.stop()
+                    mediaPanel = null
                     voiceMode = !voiceMode
                     if (!voiceMode) focusComposer = true
                 },
-                attach = {
-                    keyboard?.hide()
-                    mediaMenu = "tools"
-                },
+                attach = { togglePanel(ComposerPanel.Attachments) },
+                stickers = { togglePanel(ComposerPanel.Stickers) },
+                panel = mediaPanel,
+                edit = { mediaPanel = null },
                 voice =
                     if (!voiceMode) null
                     else
@@ -395,7 +413,7 @@ internal fun ConversationPage(
                                 state.chat.catalog
                                     .optJSONObject("media_limits")
                                     ?.optInt("voice_seconds", 120) ?: 120
-                            ChatVoiceInput(model, state.busy, playback, maxSeconds) { file, done ->
+                            ChatVoiceInput(model, state.busy, maxSeconds) { file, done ->
                                 upload("voice", { file.voiceInput() }, done)
                             }
                         }),
@@ -419,14 +437,14 @@ internal fun ConversationPage(
                 focus = fieldFocus,
                 send = { send() },
             )
-            ChatMediaMenus(
-                mediaMenu,
-                { mediaMenu = it },
+            ChatMediaPanels(
+                mediaPanel,
+                { mediaPanel = null },
                 model,
                 state.chat.stickers,
                 state.busy,
                 upload = { kind, source -> upload(kind, source) },
-                sendSticker = { send(it) },
+                sendSticker = { send(it, consumeDraft = false) },
             )
         }
     }

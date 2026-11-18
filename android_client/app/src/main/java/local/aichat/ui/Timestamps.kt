@@ -11,6 +11,7 @@ internal fun messageTime(value: String, includeTime: Boolean = false): String {
     val today = LocalDate.now()
     return when {
         local.toLocalDate() == today -> local.format(DateTimeFormatter.ofPattern("HH:mm"))
+        includeTime && local.year == today.year -> local.format(DateTimeFormatter.ofPattern("M月d日 HH:mm"))
         includeTime -> local.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
         local.toLocalDate() == today.minusDays(1) -> "昨天"
         else -> local.format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))

@@ -105,7 +105,7 @@ class MediaRepository(
     fun stickers(): List<MediaAsset> =
         MediaAsset.list(accounts.command("/v1/stickers", "GET").getJSONArray("stickers"))
 
-    fun file(asset: MediaAsset): File {
+    suspend fun file(asset: MediaAsset): File {
         val session = accounts.session ?: throw ApiException(401, "请重新登录")
         val partition =
             MessageDigest.getInstance("SHA-256")
@@ -114,13 +114,15 @@ class MediaRepository(
         val folder = File(directory, partition).apply { mkdirs() }
         val destination = File(folder, UUID.fromString(asset.id).toString())
         if (destination.length() == asset.size) return destination
-        val partial = File.createTempFile("download-", ".part", folder)
-        try {
-            remote.download(session, asset.id, partial)
-            if (partial.length() != asset.size) throw java.io.IOException("附件下载不完整")
-            Files.move(partial.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
-        } finally {
-            partial.delete()
+        remote.download(session, asset.id) { source ->
+            val partial = File.createTempFile("download-", ".part", folder)
+            try {
+                partial.outputStream().use { source.copyTo(it) }
+                if (partial.length() != asset.size) throw java.io.IOException("附件下载不完整")
+                Files.move(partial.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                partial.delete()
+            }
         }
         return destination
     }

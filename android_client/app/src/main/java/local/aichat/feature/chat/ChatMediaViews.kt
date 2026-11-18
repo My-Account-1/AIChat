@@ -32,8 +32,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.io.File
 import java.io.IOException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import local.aichat.app.AppViewModel
@@ -41,24 +44,41 @@ import local.aichat.data.MediaAsset
 import local.aichat.platform.mediaDrawable
 
 /** 每个会话只保留一条正在播放的录音。 */
-internal class VoicePlayback {
+internal class VoicePlayback(private val scope: CoroutineScope) {
     var active by mutableStateOf<String?>(null)
         private set
 
     private var player: MediaPlayer? = null
+    private var download: Job? = null
 
-    fun play(id: String, file: File, failed: () -> Unit) {
+    fun toggle(id: String, load: suspend () -> File, failed: () -> Unit) {
+        val wasActive = active == id
         stop()
-        val next = MediaPlayer()
-        player = next
+        if (wasActive) return
         active = id
-        try {
-            next.setDataSource(file.path)
-            next.setOnPreparedListener { it.start() }
-            next.setOnCompletionListener { stop() }
-            next.setOnErrorListener { _, _, _ ->
+        download = scope.launch {
+            try {
+                open(load(), failed)
+            } catch (_: IOException) {
+                currentCoroutineContext().ensureActive()
                 stop()
                 failed()
+            }
+        }
+    }
+
+    private fun open(file: File, failed: () -> Unit) {
+        val next = MediaPlayer()
+        player = next
+        try {
+            next.setDataSource(file.path)
+            next.setOnPreparedListener { if (player === it) it.start() }
+            next.setOnCompletionListener { if (player === it) stop() }
+            next.setOnErrorListener { source, _, _ ->
+                if (player === source) {
+                    stop()
+                    failed()
+                }
                 true
             }
             next.prepareAsync()
@@ -69,6 +89,8 @@ internal class VoicePlayback {
     }
 
     fun stop() {
+        download?.cancel()
+        download = null
         player?.release()
         player = null
         active = null
@@ -77,7 +99,8 @@ internal class VoicePlayback {
 
 @Composable
 internal fun rememberVoicePlayback(): VoicePlayback {
-    val playback = remember { VoicePlayback() }
+    val scope = rememberCoroutineScope()
+    val playback = remember(scope) { VoicePlayback(scope) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, playback) {
         val observer = LifecycleEventObserver { _, event ->
@@ -98,6 +121,7 @@ internal fun ChatAssetImage(
     model: AppViewModel,
     modifier: Modifier,
     bound: Int = 540,
+    fitPhoto: Boolean = false,
 ) {
     var drawable by remember(asset.id, bound) { mutableStateOf<Drawable?>(null) }
     var failed by remember(asset.id, bound) { mutableStateOf(false) }
@@ -110,7 +134,13 @@ internal fun ChatAssetImage(
             failed = true
         }
     }
-    Box(modifier, contentAlignment = Alignment.Center) {
+    val sizing = if (fitPhoto) {
+        val ratio = drawable?.let { it.intrinsicWidth.toFloat() / it.intrinsicHeight } ?: 1f
+        val width = if (ratio >= 1f) 188.dp else (180 * ratio).coerceAtLeast(64f).dp
+        val height = if (ratio >= 1f) (188 / ratio).coerceAtLeast(60f).dp else 180.dp
+        Modifier.size(width, height)
+    } else Modifier
+    Box(sizing.then(modifier), contentAlignment = Alignment.Center) {
         val loaded = drawable
         if (loaded != null) {
             AndroidView(
@@ -141,6 +171,7 @@ internal fun ChatAssetImage(
 
 @Composable
 internal fun ChatAttachment(
+    messageId: String,
     asset: MediaAsset,
     model: AppViewModel,
     playback: VoicePlayback,
@@ -149,11 +180,12 @@ internal fun ChatAttachment(
     when (asset.kind) {
         "image",
         "sticker" -> {
-            val size = if (asset.kind == "sticker") 110.dp else 168.dp
+            val size = if (asset.kind == "sticker") Modifier.size(110.dp) else Modifier
             ChatAssetImage(
                 asset,
                 model,
-                Modifier.size(size).clip(RoundedCornerShape(7.dp)).clickable { preview(asset) },
+                size.clip(RoundedCornerShape(8.dp)).clickable { preview(asset) },
+                fitPhoto = asset.kind == "image",
             )
         }
         "file" ->
@@ -162,12 +194,7 @@ internal fun ChatAttachment(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Icon(
-                    Icons.AutoMirrored.Outlined.InsertDriveFile,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-                Column {
+                Column(Modifier.weight(1f)) {
                     Text(
                         asset.name,
                         style = MaterialTheme.typography.bodyMedium,
@@ -187,23 +214,20 @@ internal fun ChatAttachment(
                         "failed" -> Text("解析失败", style = MaterialTheme.typography.bodySmall)
                     }
                 }
+                Icon(
+                    Icons.AutoMirrored.Outlined.InsertDriveFile,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(34.dp),
+                )
             }
         "voice" -> {
-            val scope = rememberCoroutineScope()
-            var loading by remember(asset.id) { mutableStateOf<Job?>(null) }
-            val playing = playback.active == asset.id
+            val playing = playback.active == messageId
             Row(
-                Modifier.widthIn(min = 84.dp).heightIn(min = 36.dp).clickable {
-                    if (playing) playback.stop()
-                    else if (loading?.isActive != true)
-                        loading = scope.launch {
-                            try {
-                                val file = model.assetFile(asset)
-                                playback.play(asset.id, file) { model.showError("无法播放语音") }
-                            } catch (_: IOException) {
-                                model.showError("语音加载失败")
-                            }
-                        }
+                Modifier.widthIn(min = (72 + (asset.durationMs / 1000).coerceIn(0L, 26L) * 4).toInt().dp).heightIn(min = 40.dp).clickable {
+                    playback.toggle(messageId, load = { model.assetFile(asset) }) {
+                        model.showError("无法播放语音")
+                    }
                 },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),

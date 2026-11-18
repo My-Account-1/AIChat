@@ -7,13 +7,15 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AddCircleOutline
 import androidx.compose.material.icons.outlined.Keyboard
-import androidx.compose.material.icons.outlined.MicNone
+import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.EmojiEmotions
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -31,17 +33,20 @@ internal fun MessageComposer(
     busy: Boolean,
     toggleVoice: () -> Unit,
     attach: () -> Unit,
+    stickers: () -> Unit,
+    panel: ComposerPanel?,
+    edit: () -> Unit,
     voice: (@Composable () -> Unit)?,
 ) {
     HorizontalDivider(thickness = 0.5.dp)
     Row(
-        Modifier.fillMaxWidth().background(ToolbarGray).padding(horizontal = 9.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(7.dp),
+        Modifier.fillMaxWidth().background(ToolbarGray).padding(horizontal = 4.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         IconButton(enabled = !busy, onClick = toggleVoice) {
             Icon(
-                if (voice == null) Icons.Outlined.MicNone else Icons.Outlined.Keyboard,
+                if (voice == null) Icons.Outlined.GraphicEq else Icons.Outlined.Keyboard,
                 contentDescription = if (voice == null) "切换语音" else "切换键盘",
             )
         }
@@ -58,7 +63,9 @@ internal fun MessageComposer(
                 onValueChange = change,
                 enabled = !busy,
                 modifier =
-                    Modifier.weight(1f).focusRequester(focus).semantics {
+                    Modifier.weight(1f).focusRequester(focus).onFocusChanged {
+                        if (it.isFocused) edit()
+                    }.semantics {
                         contentDescription = "消息"
                     },
                 textStyle =
@@ -79,7 +86,13 @@ internal fun MessageComposer(
                     }
                 },
             )
-        if (voice == null && value.text.isNotBlank())
+        IconButton(enabled = !busy, onClick = stickers) {
+            Icon(
+                if (panel == ComposerPanel.Stickers && voice == null) Icons.Outlined.Keyboard else Icons.Outlined.EmojiEmotions,
+                contentDescription = if (panel == ComposerPanel.Stickers) "关闭表情" else "表情",
+            )
+        }
+        if (voice == null && value.text.isNotBlank() && panel != ComposerPanel.Attachments)
             Button(
                 onClick = send,
                 enabled = !busy,
@@ -97,7 +110,7 @@ internal fun MessageComposer(
             Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
             }
-        } else if (voice == null) {
+        } else if (voice != null || value.text.isBlank() || panel == ComposerPanel.Attachments) {
             IconButton(onClick = attach) {
                 Icon(Icons.Outlined.AddCircleOutline, contentDescription = "附件")
             }
