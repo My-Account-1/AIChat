@@ -123,7 +123,7 @@ internal fun SettingRow(
             Spacer(Modifier.width(12.dp))
             Text(
                 value,
-                modifier = Modifier.weight(1f, fill = false),
+                modifier = Modifier.weight(1f),
                 fontSize = 14.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.End,
@@ -131,12 +131,14 @@ internal fun SettingRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        if (click != null && showChevron)
+        if (click != null && showChevron) {
+            if (value.isNotEmpty()) Spacer(Modifier.width(4.dp))
             Icon(
                 Icons.AutoMirrored.Outlined.KeyboardArrowRight,
                 contentDescription = null,
                 tint = Color.Gray,
             )
+        }
     }
 }
 

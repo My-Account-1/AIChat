@@ -40,6 +40,13 @@ import local.aichat.platform.compressedAvatar
 import local.aichat.ui.*
 import org.json.JSONObject
 
+internal enum class CharacterEditKind(val preset: Boolean) {
+    NewRole(false),
+    EditRole(false),
+    NewPreset(true),
+    EditPreset(true),
+}
+
 @Composable
 internal fun PresetChooser(state: AppState, back: () -> Unit, choose: (JSONObject?) -> Unit) {
     Header(title = "添加好友", back = back)
@@ -176,7 +183,7 @@ internal fun ModelPicker(
 @Composable
 internal fun CharacterEditor(
     state: AppState,
-    mode: String,
+    mode: CharacterEditKind,
     seed: String,
     initialRemark: String,
     back: () -> Unit,
@@ -264,14 +271,14 @@ internal fun CharacterEditor(
         preparation?.optJSONArray("capabilities")?.let { array ->
             (0 until array.length()).map { array.getString(it) }
         } ?: emptyList()
-    val preset = mode.endsWith("preset")
+    val preset = mode.preset
     Header(
         title =
             when (mode) {
-                "new_role" -> "添加好友"
-                "edit_role" -> "好友设置"
-                "new_preset" -> "新建预设"
-                else -> "编辑预设"
+                CharacterEditKind.NewRole -> "添加好友"
+                CharacterEditKind.EditRole -> "好友设置"
+                CharacterEditKind.NewPreset -> "新建预设"
+                CharacterEditKind.EditPreset -> "编辑预设"
             },
         back = back,
     )
@@ -362,7 +369,7 @@ internal fun CharacterEditor(
             }
         }
         PrimaryButton(
-            text = if (mode == "new_role") "添加好友" else "保存",
+            text = if (mode == CharacterEditKind.NewRole) "添加好友" else "保存",
             busy = state.busy,
             enabled =
                 nickname.isNotBlank() &&
@@ -445,7 +452,7 @@ internal fun FriendPage(
     chat: () -> Unit,
     edit: () -> Unit,
     memory: () -> Unit,
-    commonGroups: (List<local.aichat.data.GroupInfo>) -> Unit,
+    commonGroups: () -> Unit,
 ) {
     var confirmation by remember { mutableStateOf<JSONObject?>(null) }
     var remaining by remember { mutableIntStateOf(0) }
@@ -483,11 +490,7 @@ internal fun FriendPage(
         SettingRow(
             "共同群聊",
             value = shared.size.toString(),
-            click =
-                if (shared.isEmpty()) null
-                else {
-                    { commonGroups(shared) }
-                },
+            click = commonGroups.takeIf { shared.isNotEmpty() },
         )
         if (friend.state == "revoked") {
             SettingRow("该账号已注销")

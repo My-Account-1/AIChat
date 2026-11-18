@@ -65,8 +65,10 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
 
     private fun serverId(address: String): String {
         val identity = remote.request(address = address, path = "/v1/server")
-        require(identity.getInt("protocol_version") == 5) { "服务器版本暂不支持" }
-        return identity.getString("server_id")
+        val id = identity.opt("server_id") as? String
+        require(!id.isNullOrBlank()) { "该地址未返回 AIChat 服务器信息" }
+        require(identity.optInt("protocol_version") == 5) { "服务器版本暂不支持" }
+        return id
     }
 
     /** 每次建立连接时校验服务器身份，并更新可选服务。 */

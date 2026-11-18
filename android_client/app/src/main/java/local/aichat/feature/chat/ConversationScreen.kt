@@ -12,6 +12,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -175,7 +176,9 @@ internal fun ConversationPage(
         }
     val initialIndex = messageIndex[initialMessageId] ?: -1
     val list = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex.coerceAtLeast(0))
-    var pendingAnchor by remember(initialMessageId) { mutableStateOf(initialMessageId != null) }
+    var pendingAnchor by rememberSaveable(conversationId, initialMessageId) {
+        mutableStateOf(initialMessageId != null)
+    }
     var latestId by remember { mutableStateOf(displayed.firstOrNull()?.id) }
     var followSentMessage by remember(conversationId) { mutableStateOf(false) }
     val bottomVisible by remember {

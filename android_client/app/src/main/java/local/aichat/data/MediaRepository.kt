@@ -112,7 +112,9 @@ class MediaRepository(
                 .digest("${session.serverId}:${session.accountId}".toByteArray())
                 .toHexString()
         val folder = File(directory, partition).apply { mkdirs() }
-        val destination = File(folder, UUID.fromString(asset.id).toString())
+        // 系统阅读器也会从 FileProvider 查询类型，文件缓存保留服务器确认的后缀。
+        val suffix = if (asset.kind == "file") "." + asset.name.substringAfterLast('.').lowercase() else ""
+        val destination = File(folder, UUID.fromString(asset.id).toString() + suffix)
         if (destination.length() == asset.size) return destination
         remote.download(session, asset.id) { source ->
             val partial = File.createTempFile("download-", ".part", folder)

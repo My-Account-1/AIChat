@@ -44,16 +44,16 @@ internal fun MemoryScreen(
 ) {
     var text by rememberSaveable(friend.id, conversationId) { mutableStateOf("") }
     var query by rememberSaveable(friend.id, conversationId) { mutableStateOf("") }
+    var refresh by remember { mutableIntStateOf(0) }
     var records by
-        remember(friend.id, conversationId, query) {
+        remember(friend.id, conversationId, query, refresh) {
             mutableStateOf(emptyList<MemoryRecord>())
         }
     var sources by remember(friend.id) { mutableStateOf(emptyList<MemorySource>()) }
-    var nextBefore by remember(friend.id, conversationId, query) { mutableStateOf<Long?>(null) }
-    var loading by remember(friend.id, conversationId, query) { mutableStateOf(true) }
-    var failed by remember(friend.id, conversationId, query) { mutableStateOf(false) }
-    var refresh by remember { mutableIntStateOf(0) }
-    val scope = rememberCoroutineScope()
+    var nextBefore by remember(friend.id, conversationId, query, refresh) { mutableStateOf<Long?>(null) }
+    var loading by remember(friend.id, conversationId, query, refresh) { mutableStateOf(true) }
+    var failed by remember(friend.id, conversationId, query, refresh) { mutableStateOf(false) }
+    val scope = key(friend.id, conversationId, query, refresh) { rememberCoroutineScope() }
     val focus = LocalFocusManager.current
 
     suspend fun load(before: Long?) {

@@ -5,8 +5,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import java.io.Serializable
+import java.util.UUID
 import local.aichat.feature.HomePage
 import local.aichat.feature.TabBar
 import local.aichat.feature.accounts.*
@@ -17,67 +20,89 @@ import local.aichat.feature.groups.CommonGroups
 import local.aichat.feature.groups.GroupSettings
 import local.aichat.feature.groups.SelectGroupMembers
 import local.aichat.feature.memory.MemoryScreen
-import local.aichat.ui.*
+import local.aichat.ui.ChatTheme
+import local.aichat.ui.PageGray
 import org.json.JSONObject
 
-/** 导航只保存页面标识，资料和消息来自应用状态。 */
+private sealed interface Page : Serializable {
+    data object Home : Page
+    data object Server : Page
+    data object Profile : Page
+    data object Nickname : Page
+    data object Settings : Page
+    data object Defaults : Page
+    data object Limits : Page
+    data object ChoosePreset : Page
+    data object Presets : Page
+    data object NewGroup : Page
+    data class Role(val id: String, val fromGroup: Boolean = false) : Page
+    data class PrivateChat(val roleId: String, val anchor: String? = null) : Page
+    data class GroupChat(val id: String, val anchor: String? = null) : Page
+    data class GroupInfo(val id: String) : Page
+    data class GroupMembers(val id: String) : Page
+    data class SharedGroups(val roleId: String) : Page
+    data class Memory(val roleId: String, val source: String? = null, val anchor: String? = null) : Page
+    data class Editor(
+        val kind: CharacterEditKind,
+        val seed: String,
+        val entityId: String? = null,
+        val remark: String = "",
+    ) : Page
+
+    fun available(state: AppState): Boolean {
+        fun role(id: String, showRevoked: Boolean = false) =
+            state.chat.friends.any { it.id == id && (showRevoked || it.state != "revoked") }
+        fun group(id: String) = state.chat.groups.any { it.id == id && it.state != "dissolved" }
+        return when (this) {
+            is Role -> role(id, showRevoked = fromGroup)
+            is PrivateChat -> role(roleId)
+            is GroupChat -> group(id)
+            is GroupInfo -> group(id)
+            is GroupMembers -> group(id)
+            is SharedGroups -> role(roleId)
+            is Memory -> role(roleId)
+            is Editor -> when (kind) {
+                CharacterEditKind.EditRole -> role(checkNotNull(entityId))
+                CharacterEditKind.EditPreset -> state.chat.presets.any { it.id == entityId }
+                else -> true
+            }
+            else -> true
+        }
+    }
+}
+
+/** 相同页面可以从不同来源打开，各返回层独立保留身份和滚动状态。 */
+private data class Entry(val page: Page, val key: String = UUID.randomUUID().toString()) : Serializable
+
 @Composable
 internal fun AppNavigation(model: AppViewModel) {
     val state by model.state.collectAsStateWithLifecycle()
-    var navigationIdentity by rememberSaveable { mutableStateOf(state.identityKey) }
-    var route by rememberSaveable { mutableStateOf("home") }
+    var navIdentity by rememberSaveable { mutableStateOf(state.identityKey) }
+    var stack by rememberSaveable { mutableStateOf<List<Entry>>(arrayListOf(Entry(Page.Home))) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    var selectedFriend by rememberSaveable { mutableStateOf<String?>(null) }
-    var friendReturn by rememberSaveable { mutableStateOf("home") }
-    var chatReturn by rememberSaveable { mutableStateOf("home") }
-    var memoryAnchor by rememberSaveable { mutableStateOf<String?>(null) }
-    var memoryConversation by rememberSaveable { mutableStateOf<String?>(null) }
-    var selectedGroup by rememberSaveable { mutableStateOf<String?>(null) }
-    var groupReturn by rememberSaveable { mutableStateOf("home") }
-    var serverReturn by rememberSaveable { mutableStateOf("home") }
-    var editorMode by rememberSaveable { mutableStateOf("new_role") }
-    var editorId by rememberSaveable { mutableStateOf<String?>(null) }
-    var editorSeed by rememberSaveable { mutableStateOf("{}") }
-    var editorRemark by rememberSaveable { mutableStateOf("") }
-    val friend = state.chat.friends.firstOrNull { it.id == selectedFriend }
-    val group = state.chat.groups.firstOrNull { it.id == selectedGroup }
-    val memoryGroup = state.chat.groups.firstOrNull { it.id == memoryConversation }
+    val holder = rememberSaveableStateHolder()
     val snackbar = remember { SnackbarHostState() }
+    val entry = stack.last()
+    val page = entry.page
 
-    fun edit(mode: String, id: String?, config: JSONObject, remark: String = "") {
-        editorMode = mode
-        editorId = id
-        editorSeed = config.toString()
-        editorRemark = remark
-        route = "editor"
+    fun push(next: Page) {
+        stack = ArrayList(stack + Entry(next))
     }
     fun back() {
-        route =
-            when (route) {
-                "nickname" -> "profile"
-                "friend" -> friendReturn
-                "chat" -> chatReturn
-                "group_chat" -> groupReturn
-                "group_settings" -> "group_chat"
-                "group_members" -> "group_settings"
-                "common_groups" -> "friend"
-                "memory" -> {
-                    memoryAnchor = null
-                    memoryConversation = null
-                    chatReturn = "home"
-                    "friend"
-                }
-                "server" -> serverReturn
-                "defaults", "activity_limits" -> "settings"
-                "editor" ->
-                    when (editorMode) {
-                        "edit_role" -> "friend"
-                        "new_role" -> "choose"
-                        else -> "presets"
-                    }
-                else -> "home"
-            }
+        if (stack.size <= 1) return
+        holder.removeState(stack.last().key)
+        stack = ArrayList(stack.dropLast(1))
     }
+    fun replace(next: Page) {
+        stack = ArrayList(stack.dropLast(1) + entry.copy(page = next))
+    }
+    fun edit(kind: CharacterEditKind, config: JSONObject, id: String? = null, remark: String = "") {
+        push(Page.Editor(kind = kind, seed = config.toString(), entityId = id, remark = remark))
+    }
+    fun open(next: Page) {
+        if (stack.getOrNull(stack.lastIndex - 1)?.page == next) back() else push(next)
+    }
+
     LaunchedEffect(state.error) {
         state.error?.let {
             snackbar.showSnackbar(it)
@@ -85,282 +110,199 @@ internal fun AppNavigation(model: AppViewModel) {
         }
     }
     LaunchedEffect(state.initialized, state.identityKey) {
-        if (!state.initialized || navigationIdentity == state.identityKey) return@LaunchedEffect
-        navigationIdentity = state.identityKey
-        route = "home"
-        selectedFriend = null
-        friendReturn = "home"
-        chatReturn = "home"
-        memoryAnchor = null
-        memoryConversation = null
-        selectedGroup = null
-        groupReturn = "home"
-        serverReturn = "home"
+        if (!state.initialized || navIdentity == state.identityKey) return@LaunchedEffect
+        stack.forEach { holder.removeState(it.key) }
+        navIdentity = state.identityKey
         tab = 0
+        stack = arrayListOf(Entry(Page.Home))
     }
-    LaunchedEffect(friend?.state) {
-        if (
-            friend?.state == "revoked" &&
-                route in listOf("friend", "chat", "editor", "memory") &&
-                !(route == "friend" && friendReturn in listOf("group_chat", "group_settings"))
-        )
-            route = "home"
-    }
-    LaunchedEffect(group?.state) {
-        if (
-            group?.state == "dissolved" &&
-                route in listOf("group_chat", "group_settings", "group_members")
-        )
-            route = "home"
-    }
-    LaunchedEffect(memoryGroup?.state) {
-        if (memoryGroup?.state == "dissolved") {
-            memoryAnchor = null
-            memoryConversation = null
+    LaunchedEffect(state.chat.friends, state.chat.groups, state.chat.presets) {
+        if (!state.signedIn || navIdentity != state.identityKey) return@LaunchedEffect
+        val prefix = stack.takeWhile { it.page.available(state) }
+        stack.drop(prefix.size).forEach { holder.removeState(it.key) }
+        val valid = prefix.map { item ->
+            val memory = item.page
+            if (memory is Page.Memory && memory.source != null &&
+                !state.chat.groups.any { it.id == memory.source && it.state != "dissolved" }
+            ) item.copy(page = memory.copy(source = null, anchor = null)) else item
         }
+        if (stack != valid) stack = ArrayList(valid)
     }
-    BackHandler(enabled = route != "home") { back() }
+    BackHandler(enabled = stack.size > 1, onBack = ::back)
     ChatTheme {
         Scaffold(
             containerColor = PageGray,
             snackbarHost = { SnackbarHost(hostState = snackbar) },
             bottomBar = {
-                if (state.signedIn && route == "home")
+                if (state.signedIn && page == Page.Home && navIdentity == state.identityKey) {
                     TabBar(
                         tab = tab,
                         select = { tab = it },
-                        totalUnread =
-                            state.chat.conversations
-                                .filter { it.state !in listOf("revoked", "dissolved") }
-                                .sumOf { it.unread },
+                        totalUnread = state.chat.conversations
+                            .filter { it.state !in listOf("revoked", "dissolved") }.sumOf { it.unread },
                     )
+                }
             },
         ) { padding ->
-            Column(
-                modifier = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)
-            ) {
-                when {
-                    !state.initialized -> Unit
-                    route == "server" ->
-                        ServerPage(state, save = model::selectServer, back = { back() })
-                    !state.signedIn ->
-                        LoginPage(state, login = model::login, server = { route = "server" })
-                    route == "profile" ->
-                        ProfilePage(
-                            state,
-                            model,
-                            nickname = { route = "nickname" },
-                            back = { route = "home" },
-                        )
-                    route == "nickname" ->
-                        NicknamePage(state, save = model::nickname, back = { route = "profile" })
-                    route == "settings" ->
-                        SettingsPage(
-                            state,
-                            server = {
-                                serverReturn = "settings"
-                                route = "server"
-                            },
-                            logout = model::logout,
-                            back = { route = "home" },
-                            defaults = { route = "defaults" },
-                            activity = { route = "activity_limits" },
-                        )
-                    route == "activity_limits" ->
-                        ActivityLimitsPage(state, save = model::activityLimits, back = { back() })
-                    route == "choose" ->
-                        PresetChooser(
-                            state,
-                            back = { route = "home" },
-                            choose = { config ->
-                                edit(
-                                    "new_role",
-                                    null,
-                                    config
-                                        ?: JSONObject()
-                                            .put(
-                                                "prepare_model",
-                                                state.chat.defaults.optString("prepare_model"),
-                                            )
-                                            .put(
-                                                "reply_model",
-                                                state.chat.defaults.optString("reply_model"),
-                                            ),
+            Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
+                if (!state.initialized || navIdentity != state.identityKey || !page.available(state)) return@Column
+                holder.SaveableStateProvider(entry.key) {
+                    when {
+                        page == Page.Server -> ServerPage(state, save = model::selectServer, back = ::back)
+                        !state.signedIn -> LoginPage(state, login = model::login, server = { push(Page.Server) })
+                        else -> when (page) {
+                            Page.Home -> HomePage(
+                                state = state,
+                                tab = tab,
+                                profile = { push(Page.Profile) },
+                                settings = { push(Page.Settings) },
+                                add = { push(Page.ChoosePreset) },
+                                presets = { push(Page.Presets) },
+                                open = { id, chatting ->
+                                    push(if (chatting) Page.PrivateChat(id) else Page.Role(id))
+                                },
+                                createGroup = { push(Page.NewGroup) },
+                                openGroup = { push(Page.GroupChat(it)) },
+                            )
+                            Page.Profile -> ProfilePage(state, model, nickname = { push(Page.Nickname) }, back = ::back)
+                            Page.Nickname -> NicknamePage(state, save = model::nickname, back = ::back)
+                            Page.Settings -> SettingsPage(
+                                state = state,
+                                server = { push(Page.Server) },
+                                logout = model::logout,
+                                back = ::back,
+                                defaults = { push(Page.Defaults) },
+                                activity = { push(Page.Limits) },
+                            )
+                            Page.Defaults -> DefaultModelsPage(
+                                state,
+                                back = ::back,
+                                save = { prepare, reply ->
+                                    model.defaults(prepare, reply) { if (stack.last().key == entry.key) back() }
+                                },
+                            )
+                            Page.Limits -> ActivityLimitsPage(
+                                state,
+                                save = { value, saved ->
+                                    model.activityLimits(value) { if (stack.last().key == entry.key) saved() }
+                                },
+                                back = ::back,
+                            )
+                            Page.ChoosePreset -> PresetChooser(state, back = ::back) { config ->
+                                edit(CharacterEditKind.NewRole, config ?: state.chat.defaults)
+                            }
+                            Page.Presets -> PresetManager(
+                                state = state,
+                                back = ::back,
+                                create = { edit(CharacterEditKind.NewPreset, state.chat.defaults) },
+                                edit = { edit(CharacterEditKind.EditPreset, it.config, id = it.id) },
+                                delete = model::deletePreset,
+                            )
+                            is Page.Editor -> CharacterEditor(
+                                state = state,
+                                mode = page.kind,
+                                seed = page.seed,
+                                initialRemark = page.remark,
+                                back = ::back,
+                                save = { config, remark ->
+                                    model.saveCharacter(
+                                        config = config,
+                                        remark = remark,
+                                        roleId = page.entityId?.takeIf { page.kind == CharacterEditKind.EditRole },
+                                        presetId = page.entityId?.takeIf { page.kind == CharacterEditKind.EditPreset },
+                                        isPreset = page.kind.preset,
+                                    ) { id ->
+                                        if (stack.last().key == entry.key) {
+                                            back()
+                                            if (page.kind == CharacterEditKind.NewRole) {
+                                                back()
+                                                push(Page.Role(id))
+                                            }
+                                        }
+                                    }
+                                },
+                            )
+                            is Page.Role -> {
+                                val friend = state.chat.friends.first { it.id == page.id }
+                                FriendPage(
+                                    state = state,
+                                    friend = friend,
+                                    model = model,
+                                    back = ::back,
+                                    chat = { open(Page.PrivateChat(friend.id)) },
+                                    edit = { edit(CharacterEditKind.EditRole, friend.config, friend.id, friend.remark) },
+                                    memory = { push(Page.Memory(friend.id)) },
+                                    commonGroups = { push(Page.SharedGroups(friend.id)) },
                                 )
-                            },
-                        )
-                    route == "presets" ->
-                        PresetManager(
-                            state,
-                            back = { route = "home" },
-                            create = {
-                                edit("new_preset", null, JSONObject(state.chat.defaults.toString()))
-                            },
-                            edit = { preset -> edit("edit_preset", preset.id, preset.config) },
-                            delete = model::deletePreset,
-                        )
-                    route == "editor" ->
-                        CharacterEditor(
-                            state = state,
-                            mode = editorMode,
-                            seed = editorSeed,
-                            initialRemark = editorRemark,
-                            back = { back() },
-                            save = { config, remark ->
-                                model.saveCharacter(
-                                    config,
-                                    remark,
-                                    if (editorMode == "edit_role") editorId else null,
-                                    if (editorMode == "edit_preset") editorId else null,
-                                    editorMode.endsWith("preset"),
-                                ) { id ->
-                                    if (editorMode.endsWith("preset")) route = "presets"
-                                    else {
-                                        selectedFriend = id
-                                        if (editorMode == "new_role") friendReturn = "home"
-                                        route = "friend"
+                            }
+                            is Page.SharedGroups -> CommonGroups(
+                                friends = state.chat.friends.associateBy { it.id },
+                                account = state.profile,
+                                groups = state.chat.groups.filter { item ->
+                                    item.state != "dissolved" &&
+                                        item.members.any { it.active && it.roleId == page.roleId }
+                                },
+                                back = ::back,
+                                open = { push(Page.GroupChat(it)) },
+                            )
+                            Page.NewGroup -> SelectGroupMembers(state, group = null, back = ::back) { title, roles ->
+                                model.createGroup(title, roles) { id ->
+                                    if (stack.last().key == entry.key) {
+                                        back()
+                                        push(Page.GroupChat(id))
                                     }
                                 }
-                            },
-                        )
-                    route == "defaults" ->
-                        DefaultModelsPage(
-                            state,
-                            back = { route = "settings" },
-                            save = { prepare, reply ->
-                                model.defaults(prepare, reply) { route = "settings" }
-                            },
-                        )
-                    route == "friend" && friend != null ->
-                        FriendPage(
-                            state,
-                            friend,
-                            model,
-                            back = { back() },
-                            chat = {
-                                chatReturn = "home"
-                                route = "chat"
-                            },
-                            edit = { edit("edit_role", friend.id, friend.config, friend.remark) },
-                            memory = {
-                                memoryAnchor = null
-                                memoryConversation = null
-                                route = "memory"
-                            },
-                            commonGroups = { route = "common_groups" },
-                        )
-                    route == "common_groups" && friend != null ->
-                        CommonGroups(
-                            friends = state.chat.friends.associateBy { it.id },
-                            account = state.profile,
-                            groups =
-                                state.chat.groups.filter { item ->
-                                    item.state != "dissolved" &&
-                                        item.members.any { it.active && it.roleId == friend.id }
-                                },
-                            back = { back() },
-                            open = {
-                                selectedGroup = it
-                                groupReturn = "common_groups"
-                                route = "group_chat"
-                            },
-                        )
-                    route == "group_new" ->
-                        SelectGroupMembers(state, group = null, back = { back() }) { title, roles ->
-                            model.createGroup(title, roles) { id ->
-                                selectedGroup = id
-                                groupReturn = "home"
-                                route = "group_chat"
                             }
-                        }
-                    route == "group_members" && group != null ->
-                        SelectGroupMembers(state, group = group, back = { back() }) { _, roles ->
-                            model.groupMembers(group.id, roles) { route = "group_settings" }
-                        }
-                    route == "group_settings" && group != null ->
-                        GroupSettings(
-                            state,
-                            group,
-                            model,
-                            back = { back() },
-                            manage = { route = "group_members" },
-                            profile = {
-                                selectedFriend = it
-                                friendReturn = "group_settings"
-                                route = "friend"
-                            },
-                        )
-                    route == "group_chat" && group != null ->
-                        ConversationPage(
-                            state = state,
-                            target = ConversationTarget.Group(group),
-                            model = model,
-                            back = { back() },
-                            profile = { route = "group_settings" },
-                            initialMessageId = if (groupReturn == "memory") memoryAnchor else null,
-                            memberProfile = {
-                                selectedFriend = it
-                                friendReturn = "group_chat"
-                                route = "friend"
-                            },
-                        )
-                    route == "memory" && friend != null ->
-                        MemoryScreen(
-                            friend = friend,
-                            anchorId = memoryAnchor,
-                            conversationId = memoryConversation,
-                            model = model,
-                            back = { back() },
-                            select = { memoryAnchor = it },
-                            selectSource = {
-                                memoryAnchor = null
-                                memoryConversation = it
-                            },
-                            openChat = {
-                                val source = memoryConversation
-                                if (source != null && source != friend.conversationId) {
-                                    selectedGroup = source
-                                    groupReturn = "memory"
-                                    route = "group_chat"
-                                } else {
-                                    chatReturn = "memory"
-                                    route = "chat"
+                            is Page.GroupMembers -> {
+                                val group = state.chat.groups.first { it.id == page.id }
+                                SelectGroupMembers(state, group = group, back = ::back) { _, roles ->
+                                    model.groupMembers(group.id, roles) { if (stack.last().key == entry.key) back() }
                                 }
-                            },
-                        )
-                    route == "chat" && friend != null ->
-                        ConversationPage(
-                            state,
-                            ConversationTarget.Direct(friend),
-                            model,
-                            back = { back() },
-                            profile = {
-                                friendReturn = "chat"
-                                route = "friend"
-                            },
-                            initialMessageId = if (chatReturn == "memory") memoryAnchor else null,
-                        )
-                    else ->
-                        HomePage(
-                            state,
-                            tab,
-                            profile = { route = "profile" },
-                            settings = { route = "settings" },
-                            add = { route = "choose" },
-                            presets = { route = "presets" },
-                            open = { id, chatting ->
-                                selectedFriend = id
-                                friendReturn = "home"
-                                chatReturn = "home"
-                                route = if (chatting) "chat" else "friend"
-                            },
-                            createGroup = { route = "group_new" },
-                            openGroup = {
-                                selectedGroup = it
-                                groupReturn = "home"
-                                route = "group_chat"
-                            },
-                        )
+                            }
+                            is Page.GroupInfo -> GroupSettings(
+                                state = state,
+                                group = state.chat.groups.first { it.id == page.id },
+                                model = model,
+                                back = ::back,
+                                manage = { push(Page.GroupMembers(page.id)) },
+                                profile = { push(Page.Role(it, fromGroup = true)) },
+                            )
+                            is Page.GroupChat -> ConversationPage(
+                                state = state,
+                                target = ConversationTarget.Group(state.chat.groups.first { it.id == page.id }),
+                                model = model,
+                                back = ::back,
+                                profile = { push(Page.GroupInfo(page.id)) },
+                                initialMessageId = page.anchor,
+                                memberProfile = { push(Page.Role(it, fromGroup = true)) },
+                            )
+                            is Page.Memory -> {
+                                val friend = state.chat.friends.first { it.id == page.roleId }
+                                MemoryScreen(
+                                    friend = friend,
+                                    anchorId = page.anchor,
+                                    conversationId = page.source,
+                                    model = model,
+                                    back = ::back,
+                                    select = { replace(page.copy(anchor = it)) },
+                                    selectSource = { replace(page.copy(source = it, anchor = null)) },
+                                    openChat = {
+                                        push(page.source?.let { Page.GroupChat(it, page.anchor) }
+                                            ?: Page.PrivateChat(friend.id, page.anchor))
+                                    },
+                                )
+                            }
+                            is Page.PrivateChat -> ConversationPage(
+                                state = state,
+                                target = ConversationTarget.Direct(state.chat.friends.first { it.id == page.roleId }),
+                                model = model,
+                                back = ::back,
+                                profile = { push(Page.Role(page.roleId)) },
+                                initialMessageId = page.anchor,
+                            )
+                            Page.Server -> Unit
+                        }
+                    }
                 }
             }
         }

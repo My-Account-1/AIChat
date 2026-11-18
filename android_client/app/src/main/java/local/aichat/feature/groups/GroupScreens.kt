@@ -34,7 +34,7 @@ internal fun SelectGroupMembers(
     var title by rememberSaveable(group?.id) { mutableStateOf(group?.title.orEmpty()) }
     var selected by
         rememberSaveable(group?.id) {
-            mutableStateOf(
+            mutableStateOf<List<String>>(
                 ArrayList(group?.members.orEmpty().filter { it.active }.map { it.roleId })
             )
         }
