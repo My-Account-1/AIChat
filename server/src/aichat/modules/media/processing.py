@@ -447,11 +447,18 @@ class MediaProcessor:
                 .where(MediaCall.status == 'calling')
                 .values(status = 'uncertain')
             )
-            session.execute(
-                statement = update(MediaNote)
-                .where(MediaNote.status == 'processing')
-                .values(status = 'failed')
-            )
+            pending = list(session.scalars(
+                statement = select(MediaNote).where(MediaNote.status == 'processing')
+            ))
+            for note in pending:
+                note.status = 'failed'
+                note.updated_at = time.time()
+            session.flush()
+            accounts = set()
+            for asset_id in {note.asset_id for note in pending}:
+                accounts.update(self._changed(session = session, asset_id = asset_id, index = False))
+        for account_id in accounts:
+            self.signals.notify(account_id = account_id)
         model = self.annotation_model
         if model is None:
             return
