@@ -18,6 +18,7 @@ import org.json.JSONObject
 
 /** 页面消费账号状态、聊天投影和当前输入提示。 */
 data class AppState(
+    val initialized: Boolean = false,
     val signedIn: Boolean = false,
     val identityKey: String = "",
     val profile: Profile? = null,
@@ -59,15 +60,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val session = accounts.session
             val (profile, address, chat) =
                 withContext(Dispatchers.IO) {
-                    Triple(
-                        session?.let(accounts.local::cache)?.profile,
-                        accounts.local.address,
-                        chats.cached(session),
-                    )
+                    accounts.local.readProjection {
+                        Triple(
+                            session?.let(accounts.local::cache)?.profile,
+                            accounts.local.address,
+                            chats.cached(session),
+                        )
+                    }
                 }
             if (accounts.session != session) return@withLock
             mutable.update {
                 it.copy(
+                    initialized = true,
                     signedIn = session != null,
                     identityKey = identity(session),
                     profile = profile,
@@ -93,7 +97,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         mutable.update { it.copy(error = null) }
     }
 
-    private suspend fun failed(error: Exception, expected: Session? = accounts.session) {
+    private suspend fun failed(
+        error: Exception,
+        expected: Session? = accounts.session,
+        connectionLost: Boolean = error is IOException && error !is ApiException,
+    ) {
         if (error is ApiException && error.status == 401) {
             val forgotten =
                 withContext(Dispatchers.IO) {
@@ -113,7 +121,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 is IOException -> "连接失败，请检查服务器地址和网络"
                 else -> throw error
             }
-        mutable.update { it.copy(error = message, connected = false, typing = emptySet()) }
+        val disconnected = connectionLost || (error is ApiException && error.status == 401)
+        mutable.update {
+            if (disconnected) it.copy(error = message, connected = false, typing = emptySet())
+            else it.copy(error = message)
+        }
     }
 
     private fun action(
@@ -240,7 +252,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             completed = saved,
         )
 
-    fun draft(conversationId: String, value: String) {
+    fun draft(conversationId: String, value: ChatDraft) {
         val session = accounts.session ?: return
         localWrites.trySend {
             withContext(Dispatchers.IO) { accounts.local.saveDraft(session, conversationId, value) }
@@ -251,7 +263,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         chat =
                             current.chat.copy(
                                 drafts =
-                                    if (value.isBlank()) drafts - conversationId
+                                    if (value == ChatDraft()) drafts - conversationId
                                     else drafts + (conversationId to value)
                             )
                     )
@@ -482,14 +494,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         throw error
                     } catch (error: IOException) {
                         if (error is ApiException && error.status in listOf(401, 409)) {
-                            failed(error)
+                            failed(error, connectionLost = true)
                             break
                         }
                         mutable.update { it.copy(connected = false, typing = emptySet()) }
                         failures = (failures + 1).coerceAtMost(5)
                         delay((1000L shl failures).coerceAtMost(30000L) + Random.nextLong(0, 700))
                     } catch (error: IllegalArgumentException) {
-                        failed(error)
+                        failed(error, connectionLost = true)
                         break
                     }
                 }

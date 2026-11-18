@@ -82,20 +82,52 @@ internal fun HomePage(
     openGroup: (String) -> Unit,
 ) {
     val titles = listOf("消息", "联系人", "发现", "我")
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.weight(1f)) { Header(title = titles[tab]) }
-        if (tab == 0)
-            IconButton(onClick = createGroup) {
-                Icon(Icons.Outlined.GroupAdd, contentDescription = "发起群聊")
+    var menu by remember { mutableStateOf(false) }
+    Header(
+        title = titles[tab],
+        actions = {
+            when (tab) {
+                0 ->
+                    Box {
+                        IconButton(onClick = { menu = true }) {
+                            Icon(Icons.Outlined.AddCircleOutline, contentDescription = "添加")
+                        }
+                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("发起群聊") },
+                                leadingIcon = {
+                                    Icon(Icons.Outlined.GroupAdd, contentDescription = null)
+                                },
+                                onClick = {
+                                    menu = false
+                                    createGroup()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("添加好友") },
+                                leadingIcon = {
+                                    Icon(Icons.Outlined.PersonAdd, contentDescription = null)
+                                },
+                                onClick = {
+                                    menu = false
+                                    add()
+                                },
+                            )
+                        }
+                    }
+                1 ->
+                    IconButton(onClick = add) {
+                        Icon(Icons.Outlined.PersonAdd, contentDescription = "添加好友")
+                    }
             }
-        if (tab in 0..1)
-            IconButton(onClick = add) {
-                Icon(Icons.Outlined.PersonAdd, contentDescription = "添加好友")
-            }
-    }
+        },
+    )
     val friends = state.chat.friends.filter { it.state != "revoked" }.associateBy { it.id }
     when (tab) {
         0 -> {
+            val groups = state.chat.groups.associateBy { it.id }
+            val failedConversations =
+                state.chat.outbox.filter { it.status == "failed" }.map { it.conversationId }.toSet()
             val conversations =
                 state.chat.conversations
                     .filter { it.state !in listOf("revoked", "dissolved") }
@@ -105,7 +137,7 @@ internal fun HomePage(
                 LazyColumn(modifier = Modifier.fillMaxSize().background(Color.White)) {
                     items(conversations, key = { it.id }) { conversation ->
                         val friend = friends[conversation.roleId]
-                        val group = state.chat.groups.firstOrNull { it.id == conversation.id }
+                        val group = groups[conversation.id]
                         val title = group?.title ?: friend?.displayName ?: return@items
                         Row(
                             modifier =
@@ -114,7 +146,8 @@ internal fun HomePage(
                                         if (group != null) openGroup(group.id)
                                         else if (friend != null) open(friend.id, true)
                                     }
-                                    .padding(horizontal = 16.dp, vertical = 11.dp),
+                                    .heightIn(min = 68.dp)
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             BadgedBox(
@@ -128,7 +161,8 @@ internal fun HomePage(
                                         }
                                 }
                             ) {
-                                if (group != null) GroupAvatar()
+                                if (group != null)
+                                    GroupAvatar(group.avatars(state.profile, friends))
                                 else Avatar(size = 48, imageData = friend?.avatar)
                             }
                             Column(Modifier.weight(1f).padding(start = 14.dp)) {
@@ -148,12 +182,8 @@ internal fun HomePage(
                                     )
                                 }
                                 Spacer(Modifier.height(3.dp))
-                                val draft = state.chat.drafts[conversation.id].orEmpty()
-                                val failed =
-                                    state.chat.outbox.any {
-                                        it.conversationId == conversation.id &&
-                                            it.status == "failed"
-                                    }
+                                val draft = state.chat.drafts[conversation.id]?.text.orEmpty()
+                                val failed = conversation.id in failedConversations
                                 Text(
                                     when {
                                         draft.isNotBlank() -> "[草稿] $draft"
@@ -173,7 +203,7 @@ internal fun HomePage(
                             }
                         }
                         HorizontalDivider(
-                            modifier = Modifier.padding(start = 78.dp),
+                            modifier = Modifier.padding(start = 76.dp),
                             thickness = 0.5.dp,
                         )
                     }
@@ -214,7 +244,10 @@ internal fun HomePage(
                     }
                 }
         }
-        2 -> SettingRow(title = "朋友圈", icon = Icons.Outlined.CameraAlt)
+        2 -> {
+            Spacer(Modifier.height(10.dp))
+            SettingRow(title = "朋友圈", icon = Icons.Outlined.CameraAlt)
+        }
         3 -> {
             Row(
                 modifier =

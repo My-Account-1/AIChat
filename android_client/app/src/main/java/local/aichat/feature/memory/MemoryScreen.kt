@@ -44,11 +44,14 @@ internal fun MemoryScreen(
 ) {
     var text by rememberSaveable(friend.id, conversationId) { mutableStateOf("") }
     var query by rememberSaveable(friend.id, conversationId) { mutableStateOf("") }
-    var records by remember(friend.id, conversationId) { mutableStateOf(emptyList<MemoryRecord>()) }
+    var records by
+        remember(friend.id, conversationId, query) {
+            mutableStateOf(emptyList<MemoryRecord>())
+        }
     var sources by remember(friend.id) { mutableStateOf(emptyList<MemorySource>()) }
-    var nextBefore by remember(friend.id) { mutableStateOf<Long?>(null) }
-    var loading by remember { mutableStateOf(true) }
-    var failed by remember { mutableStateOf(false) }
+    var nextBefore by remember(friend.id, conversationId, query) { mutableStateOf<Long?>(null) }
+    var loading by remember(friend.id, conversationId, query) { mutableStateOf(true) }
+    var failed by remember(friend.id, conversationId, query) { mutableStateOf(false) }
     var refresh by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
@@ -112,7 +115,9 @@ internal fun MemoryScreen(
                     FilterChip(
                         selected = (conversationId ?: friend.conversationId) == source.id,
                         onClick = { selectSource(if (source.group) source.id else null) },
-                        label = { Text(if (source.left) "${source.title} · 已退出" else source.title) },
+                        label = {
+                            Text(if (source.left) "${source.title} · 已退出" else source.title)
+                        },
                     )
                 }
             }

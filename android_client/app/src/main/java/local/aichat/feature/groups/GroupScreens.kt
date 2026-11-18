@@ -5,17 +5,22 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
+import local.aichat.data.Friend
 import local.aichat.data.GroupInfo
+import local.aichat.data.Profile
 import local.aichat.ui.*
 import org.json.JSONObject
 
@@ -45,13 +50,14 @@ internal fun SelectGroupMembers(
             if (friends.isEmpty()) item { Text("还没有可选好友", modifier = Modifier.padding(20.dp)) }
             items(friends, key = { it.id }) { friend ->
                 val checked = friend.id in selected
-                val toggle = {
-                    selected =
-                        ArrayList(if (checked) selected - friend.id else selected + friend.id)
-                }
                 Row(
                     Modifier.fillMaxWidth()
-                        .clickable(enabled = !state.busy, onClick = toggle)
+                        .heightIn(min = 56.dp)
+                        .toggleable(value = checked, enabled = !state.busy, role = Role.Checkbox) {
+                            value ->
+                            selected =
+                                ArrayList(if (value) selected + friend.id else selected - friend.id)
+                        }
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -117,7 +123,12 @@ internal fun GroupSettings(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Avatar(size = 34, imageData = friend.avatar)
-                    Text(group.displayName(friend), Modifier.padding(start = 12.dp))
+                    Text(
+                        group.displayName(friend),
+                        Modifier.weight(1f).padding(start = 12.dp),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 TextButton(
                     onClick = {
@@ -220,7 +231,13 @@ internal fun GroupSettings(
 }
 
 @Composable
-internal fun CommonGroups(groups: List<GroupInfo>, back: () -> Unit, open: (String) -> Unit) {
+internal fun CommonGroups(
+    groups: List<GroupInfo>,
+    friends: Map<String, Friend>,
+    account: Profile?,
+    back: () -> Unit,
+    open: (String) -> Unit,
+) {
     Header(title = "共同群聊", back = back)
     LazyColumn(Modifier.fillMaxSize()) {
         items(groups, key = { it.id }) { group ->
@@ -231,8 +248,13 @@ internal fun CommonGroups(groups: List<GroupInfo>, back: () -> Unit, open: (Stri
                     .padding(14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                GroupAvatar(size = 40)
-                Text(group.title, Modifier.weight(1f).padding(start = 14.dp))
+                GroupAvatar(avatars = group.avatars(account, friends), size = 40)
+                Text(
+                    group.title,
+                    Modifier.weight(1f).padding(start = 14.dp),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 if (group.state == "inactive")
                     Text("已停用", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }

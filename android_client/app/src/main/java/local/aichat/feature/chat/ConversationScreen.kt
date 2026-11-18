@@ -2,26 +2,22 @@ package local.aichat.feature.chat
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -31,6 +27,7 @@ import java.time.ZoneId
 import kotlinx.coroutines.launch
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
+import local.aichat.data.ChatDraft
 import local.aichat.data.ChatMessage
 import local.aichat.data.Friend
 import local.aichat.data.GroupInfo
@@ -75,6 +72,9 @@ internal sealed interface ConversationTarget {
     }
 }
 
+private const val MessageLimit = 8000
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ConversationPage(
     state: AppState,
@@ -88,9 +88,12 @@ internal fun ConversationPage(
     val conversationId = target.id
     val group = (target as? ConversationTarget.Group)?.group
     val direct = (target as? ConversationTarget.Direct)?.friend
-    val friends = state.chat.friends.associateBy { it.id }
+    val friends = remember(state.chat.friends) { state.chat.friends.associateBy { it.id } }
     val participants =
-        group?.members.orEmpty().filter { it.active }.mapNotNull { friends[it.roleId] }
+        remember(group, friends) {
+            group?.members.orEmpty().filter { it.active }.mapNotNull { friends[it.roleId] }
+        }
+    val participantIds = remember(participants) { participants.map { it.id }.toSet() }
     fun name(id: String, fallback: String): String {
         val account = state.profile
         if (account != null && id == account.id)
@@ -98,25 +101,73 @@ internal fun ConversationPage(
         val friend = friends[id] ?: return fallback
         return group?.displayName(friend) ?: friend.displayName
     }
-    var quote by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
-    var selectedMentions by
-        rememberSaveable(conversationId) { mutableStateOf(arrayListOf<String>()) }
     var mentionPicker by remember { mutableStateOf(false) }
+    var focusComposer by remember { mutableStateOf(false) }
     var actionMessage by remember { mutableStateOf<ChatMessage?>(null) }
     val scope = rememberCoroutineScope()
+    val fieldFocus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
 
-    var text by
-        rememberSaveable(state.identityKey, conversationId) {
-            mutableStateOf(state.chat.drafts[conversationId].orEmpty())
+    var draft by
+        remember(state.identityKey, conversationId) {
+            mutableStateOf(state.chat.drafts[conversationId] ?: ChatDraft())
         }
-    val messages = state.chat.messages.filter { it.conversationId == conversationId }
-    val outbox = state.chat.outbox.filter { it.conversationId == conversationId }
-    val displayed = (messages + outbox).reversed()
-    val initialIndex = displayed.indexOfFirst { it.id == initialMessageId }
+    var editor by
+        remember(state.identityKey, conversationId) {
+            mutableStateOf(TextFieldValue(draft.text, TextRange(draft.text.length)))
+        }
+    fun edit(value: ChatDraft) {
+        draft = value
+        model.draft(conversationId, value)
+    }
+
+    fun mention(member: Friend, room: GroupInfo) {
+        val updated =
+            draft.mention(
+                roleId = member.id,
+                name = room.groupName(member),
+                start = editor.selection.min,
+                end = editor.selection.max,
+                maxLength = MessageLimit,
+            )
+        if (updated != draft) {
+            editor = TextFieldValue(updated.text, TextRange(updated.mentions.last().end + 1))
+            edit(updated)
+            focusComposer = true
+        }
+    }
+
+    fun nudge(roleId: String) {
+        model.send(conversationId, "", MessageLinks(nudge = roleId))
+    }
+
+    LaunchedEffect(focusComposer, mentionPicker, target.state) {
+        if (focusComposer && !mentionPicker && target.state == "active") {
+            fieldFocus.requestFocus()
+            keyboard?.show()
+            focusComposer = false
+        }
+    }
+    val messages =
+        remember(state.chat.messages, conversationId) {
+            state.chat.messages.filter { it.conversationId == conversationId }
+        }
+    val outbox =
+        remember(state.chat.outbox, conversationId) {
+            state.chat.outbox.filter { it.conversationId == conversationId }
+        }
+    val displayed = remember(messages, outbox) { (messages + outbox).asReversed() }
+    val messageIndex =
+        remember(displayed) {
+            displayed.mapIndexed { index, message -> message.id to index }.toMap()
+        }
+    val initialIndex = messageIndex[initialMessageId] ?: -1
     val list = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex.coerceAtLeast(0))
     var pendingAnchor by remember(initialMessageId) { mutableStateOf(initialMessageId != null) }
     var latestId by remember { mutableStateOf(displayed.firstOrNull()?.id) }
-    val bottomVisible by remember { derivedStateOf { !list.canScrollBackward } }
+    val bottomVisible by remember {
+        derivedStateOf { !list.canScrollBackward && list.layoutInfo.visibleItemsInfo.isNotEmpty() }
+    }
     val summary = state.chat.conversations.firstOrNull { it.id == conversationId }
     val latest = messages.lastOrNull()?.seq ?: 0L
     LaunchedEffect(initialIndex) {
@@ -127,45 +178,34 @@ internal fun ConversationPage(
     }
     LaunchedEffect(displayed.firstOrNull()?.id) {
         val next = displayed.firstOrNull()?.id
-        if (
-            next != latestId &&
-                !pendingAnchor &&
-                next != null &&
-                (bottomVisible || list.firstVisibleItemIndex == 1)
-        ) {
+        val firstVisible =
+            list.layoutInfo.visibleItemsInfo.firstOrNull {
+                it.index == list.firstVisibleItemIndex
+            }
+        val wasFollowing = firstVisible?.key == latestId && list.firstVisibleItemScrollOffset == 0
+        if (next != latestId && !pendingAnchor && next != null && (bottomVisible || wasFollowing)) {
             list.scrollToItem(0)
         }
         latestId = next
     }
-    LaunchedEffect(latest, bottomVisible, summary?.readSeq, state.connected) {
-        if (state.connected && bottomVisible && latest > (summary?.readSeq ?: 0))
+    LaunchedEffect(latest, bottomVisible, pendingAnchor, summary?.readSeq, state.connected) {
+        if (state.connected && bottomVisible && !pendingAnchor && latest > (summary?.readSeq ?: 0))
             model.markRead(conversationId, latest)
     }
-    Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
-        IconButton(onClick = back) {
-            Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
-        }
-        Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-                target.title,
-                style = MaterialTheme.typography.titleMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (conversationId in state.typing && target.state == "active")
-                Text(
-                    "对方正在输入…",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+    Header(
+        title = if (group == null) target.title else "${target.title} (${participants.size + 1})",
+        back = back,
+        subtitle =
+            if (conversationId in state.typing && target.state == "active") "对方正在输入…" else null,
+        actions = {
+            IconButton(onClick = profile) {
+                Icon(
+                    Icons.Outlined.MoreHoriz,
+                    contentDescription = if (group == null) "好友资料" else "群聊信息",
                 )
-        }
-        IconButton(onClick = profile) {
-            Icon(
-                Icons.Outlined.MoreHoriz,
-                contentDescription = if (group == null) "好友资料" else "群聊信息",
-            )
-        }
-    }
+            }
+        },
+    )
     HorizontalDivider(thickness = 0.5.dp)
     Column(Modifier.fillMaxSize().imePadding()) {
         if (target.state == "inactive") {
@@ -212,10 +252,14 @@ internal fun ConversationPage(
                         }
                     }
                     val actor = friends[message.senderId] ?: direct
+                    val actionActor = actor?.takeIf {
+                        target.state == "active" && (group == null || it.id in participantIds)
+                    }
                     val sender = name(message.senderId, message.senderName)
-                    val reference = displayed.firstOrNull { it.id == message.links.reference }
+                    val reference = messageIndex[message.links.reference]
+                    val quotedMessage = reference?.let(displayed::get)
                     MessageRow(
-                        state = state,
+                        owner = state.profile,
                         actor = actor,
                         sender = sender,
                         showSender = group != null,
@@ -223,15 +267,11 @@ internal fun ConversationPage(
                         nudgeName =
                             message.links.nudge?.let { name(it, message.text.removePrefix("拍了拍")) },
                         reference =
-                            reference?.let { "${name(it.senderId, it.senderName)}：${it.text}" },
+                            quotedMessage?.let { "${name(it.senderId, it.senderName)}：${it.text}" },
                         onReference =
-                            reference?.let { source ->
+                            reference?.let { position ->
                                 {
-                                    scope.launch {
-                                        list.scrollToItem(
-                                            displayed.indexOfFirst { it.id == source.id }
-                                        )
-                                    }
+                                    scope.launch { list.scrollToItem(position) }
                                     Unit
                                 }
                             },
@@ -240,7 +280,15 @@ internal fun ConversationPage(
                                 ({ actionMessage = message })
                             else null,
                         profile =
-                            if (group != null && actor != null) ({ memberProfile(actor.id) })
+                            when {
+                                actor == null -> null
+                                group == null -> profile
+                                else -> ({ memberProfile(actor.id) })
+                            },
+                        nudgeActor = actionActor?.let { { nudge(it.id) } },
+                        mentionActor =
+                            if (group != null && actionActor != null)
+                                ({ mention(actionActor, group) })
                             else null,
                         retry = { model.retryMessage(message.id) },
                     )
@@ -267,8 +315,8 @@ internal fun ConversationPage(
             }
         }
         if (target.state == "active") {
-            quote?.let { id ->
-                val source = messages.firstOrNull { it.id == id }
+            draft.reference?.let { id ->
+                val source = messageIndex[id]?.let(displayed::get)
                 if (source != null) {
                     Row(
                         Modifier.fillMaxWidth().background(ToolbarGray).padding(start = 12.dp),
@@ -281,41 +329,41 @@ internal fun ConversationPage(
                             overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.bodySmall,
                         )
-                        IconButton(onClick = { quote = null }) {
+                        IconButton(onClick = { edit(draft.copy(reference = null)) }) {
                             Icon(Icons.Outlined.Close, contentDescription = "取消引用")
                         }
                     }
                 }
             }
             MessageComposer(
-                text = text,
-                change = {
-                    val incoming = it.take(8000)
-                    if (group != null && incoming.endsWith("@") && !text.endsWith("@"))
-                        mentionPicker = true
-                    text = incoming
-                    model.draft(conversationId, text)
+                value = editor,
+                change = { value ->
+                    if (value.text.length <= MessageLimit) {
+                        editor = value
+                        if (value.text != draft.text) {
+                            val at = value.selection.start - 1
+                            if (
+                                participants.isNotEmpty() &&
+                                    value.selection.collapsed &&
+                                    value.text.getOrNull(at) == '@' &&
+                                    draft.text.getOrNull(at) != '@'
+                            )
+                                mentionPicker = true
+                            edit(draft.edit(value.text))
+                        }
+                    }
                 },
-                mention = if (participants.isNotEmpty()) ({ mentionPicker = true }) else null,
+                focus = fieldFocus,
                 send = {
                     val links =
                         MessageLinks(
                             mentioned =
-                                participants
-                                    .filter {
-                                        it.id in selectedMentions &&
-                                            group != null &&
-                                            text.contains("@${group.groupName(it)}")
-                                    }
-                                    .map { it.id }
-                                    .toSet(),
-                            reference = quote,
+                                draft.mentions.map { it.roleId }.toSet() intersect participantIds,
+                            reference = draft.reference,
                         )
-                    val value = text
-                    text = ""
-                    quote = null
-                    selectedMentions = arrayListOf()
-                    model.send(conversationId, value, links)
+                    model.send(conversationId, draft.text, links)
+                    draft = ChatDraft()
+                    editor = TextFieldValue()
                     scope.launch { if (displayed.isNotEmpty()) list.scrollToItem(0) }
                 },
             )
@@ -328,19 +376,20 @@ internal fun ConversationPage(
             text = {
                 LazyColumn(Modifier.heightIn(max = 300.dp)) {
                     items(participants, key = { it.id }) { member ->
-                        SettingRow(
-                            group.groupName(member),
-                            click = {
-                                text =
-                                    (text.removeSuffix("@") + "@${group.groupName(member)} ").take(
-                                        8000
-                                    )
-                                selectedMentions =
-                                    ArrayList((selectedMentions + member.id).distinct())
-                                model.draft(conversationId, text)
-                                mentionPicker = false
-                            },
-                        )
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .clickable {
+                                    mention(member, group)
+                                    mentionPicker = false
+                                }
+                                .padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Avatar(size = 34, imageData = member.avatar)
+                            Spacer(Modifier.width(12.dp))
+                            Text(group.groupName(member))
+                        }
                     }
                 }
             },
@@ -350,193 +399,32 @@ internal fun ConversationPage(
     actionMessage?.let { message ->
         val nudgeTarget =
             if (message.senderKind == "role") friends[message.senderId] ?: direct else null
-        AlertDialog(
+        ModalBottomSheet(
             onDismissRequest = { actionMessage = null },
-            title = { Text("消息操作") },
-            text = {
-                Column {
+            containerColor = MaterialTheme.colorScheme.surface,
+        ) {
+            Column(Modifier.padding(bottom = 12.dp)) {
+                SettingRow(
+                    "引用",
+                    icon = Icons.Outlined.FormatQuote,
+                    showChevron = false,
+                    click = {
+                        edit(draft.copy(reference = message.id))
+                        actionMessage = null
+                    },
+                )
+                if (nudgeTarget != null && (group == null || nudgeTarget.id in participantIds)) {
                     SettingRow(
-                        "引用",
+                        "拍一拍",
+                        icon = Icons.Outlined.TouchApp,
+                        showChevron = false,
                         click = {
-                            quote = message.id
+                            nudge(nudgeTarget.id)
                             actionMessage = null
                         },
                     )
-                    if (
-                        nudgeTarget != null &&
-                            (group == null || participants.any { it.id == nudgeTarget.id })
-                    ) {
-                        SettingRow(
-                            "拍一拍",
-                            click = {
-                                model.send(conversationId, "", MessageLinks(nudge = nudgeTarget.id))
-                                actionMessage = null
-                            },
-                        )
-                    }
                 }
-            },
-            confirmButton = { TextButton(onClick = { actionMessage = null }) { Text("取消") } },
-        )
-    }
-}
-
-@Composable
-private fun MessageComposer(
-    text: String,
-    change: (String) -> Unit,
-    send: () -> Unit,
-    mention: (() -> Unit)?,
-) {
-    HorizontalDivider(thickness = 0.5.dp)
-    Row(
-        Modifier.fillMaxWidth()
-            .background(ToolbarGray)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.Bottom,
-    ) {
-        if (mention != null) {
-            IconButton(onClick = mention) { Text("@", style = MaterialTheme.typography.titleLarge) }
-        }
-        BasicTextField(
-            value = text,
-            onValueChange = change,
-            modifier = Modifier.weight(1f).semantics { contentDescription = "消息" },
-            textStyle = MaterialTheme.typography.bodyLarge.copy(color = Color(0xFF191919)),
-            cursorBrush = SolidColor(ChatGreen),
-            maxLines = 5,
-            decorationBox = { field ->
-                Box(
-                    Modifier.fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .background(Color.White, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    field()
-                }
-            },
-        )
-        Button(
-            onClick = send,
-            enabled = text.isNotBlank(),
-            modifier = Modifier.height(48.dp),
-            shape = RoundedCornerShape(10.dp),
-            contentPadding = PaddingValues(horizontal = 14.dp),
-        ) {
-            Text("发送")
-        }
-    }
-}
-
-@Composable
-private fun MessageRow(
-    state: AppState,
-    actor: Friend?,
-    sender: String,
-    showSender: Boolean,
-    message: ChatMessage,
-    nudgeName: String?,
-    reference: String?,
-    onReference: (() -> Unit)?,
-    actions: (() -> Unit)?,
-    profile: (() -> Unit)?,
-    retry: () -> Unit,
-) {
-    val own = message.senderKind == "user"
-    val bubbleActions =
-        if (actions == null) Modifier
-        else Modifier.combinedClickable(onClick = {}, onLongClick = actions)
-    if (nudgeName != null) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                "${if (own) "你" else sender}拍了拍$nudgeName",
-                modifier = bubbleActions,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontSize = 13.sp,
-            )
-            if (message.status == "failed") TextButton(onClick = retry) { Text("重试") }
-        }
-        return
-    }
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-        horizontalArrangement = if (own) Arrangement.End else Arrangement.Start,
-        verticalAlignment = Alignment.Top,
-    ) {
-        if (!own) {
-            Box(if (profile == null) Modifier else Modifier.clickable(onClick = profile)) {
-                Avatar(size = 38, imageData = actor?.avatar)
             }
-            Spacer(Modifier.width(10.dp))
-        }
-        if (own && message.status != "sent") {
-            Box(Modifier.width(36.dp).heightIn(min = 44.dp), contentAlignment = Alignment.Center) {
-                if (message.status == "failed")
-                    IconButton(onClick = retry) {
-                        Icon(
-                            Icons.Outlined.ErrorOutline,
-                            contentDescription = "发送失败，点击重试",
-                            tint = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                else CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
-            }
-        }
-        Column(
-            Modifier.weight(1f, fill = false).widthIn(max = 264.dp),
-            horizontalAlignment = if (own) Alignment.End else Alignment.Start,
-        ) {
-            if (!own && showSender) {
-                Text(
-                    sender,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(bottom = 3.dp),
-                )
-            }
-            Box(
-                Modifier.background(
-                        if (own) OutgoingBubble else Color.White,
-                        RoundedCornerShape(
-                            topStart = if (own) 10.dp else 4.dp,
-                            topEnd = if (own) 4.dp else 10.dp,
-                            bottomEnd = 10.dp,
-                            bottomStart = 10.dp,
-                        ),
-                    )
-                    .then(bubbleActions)
-                    .padding(horizontal = 12.dp, vertical = 9.dp)
-            ) {
-                Text(message.text, fontSize = 16.sp)
-            }
-            if (reference != null) {
-                Text(
-                    reference,
-                    Modifier.padding(top = 3.dp)
-                        .background(ToolbarGray, RoundedCornerShape(6.dp))
-                        .then(
-                            if (onReference == null) Modifier
-                            else Modifier.clickable(onClick = onReference)
-                        )
-                        .padding(horizontal = 8.dp, vertical = 5.dp),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-        if (own) {
-            Spacer(Modifier.width(10.dp))
-            Avatar(profile = state.profile, size = 38)
         }
     }
 }

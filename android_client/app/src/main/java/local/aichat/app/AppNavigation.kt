@@ -24,6 +24,7 @@ import org.json.JSONObject
 @Composable
 internal fun AppNavigation(model: AppViewModel) {
     val state by model.state.collectAsStateWithLifecycle()
+    var navigationIdentity by rememberSaveable { mutableStateOf(state.identityKey) }
     var route by rememberSaveable { mutableStateOf("home") }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var selectedFriend by rememberSaveable { mutableStateOf<String?>(null) }
@@ -83,7 +84,9 @@ internal fun AppNavigation(model: AppViewModel) {
             model.clearError()
         }
     }
-    LaunchedEffect(state.identityKey) {
+    LaunchedEffect(state.initialized, state.identityKey) {
+        if (!state.initialized || navigationIdentity == state.identityKey) return@LaunchedEffect
+        navigationIdentity = state.identityKey
         route = "home"
         selectedFriend = null
         friendReturn = "home"
@@ -137,6 +140,7 @@ internal fun AppNavigation(model: AppViewModel) {
                 modifier = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)
             ) {
                 when {
+                    !state.initialized -> Unit
                     route == "server" ->
                         ServerPage(state, save = model::selectServer, back = { back() })
                     !state.signedIn ->
@@ -244,6 +248,8 @@ internal fun AppNavigation(model: AppViewModel) {
                         )
                     route == "common_groups" && friend != null ->
                         CommonGroups(
+                            friends = state.chat.friends.associateBy { it.id },
+                            account = state.profile,
                             groups =
                                 state.chat.groups.filter { item ->
                                     item.state != "dissolved" &&

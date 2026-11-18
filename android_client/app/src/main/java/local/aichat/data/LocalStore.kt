@@ -90,6 +90,19 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         preferences.edit().remove("active_server").commit()
     }
 
+    /** 正式消息和待发送记录共享同一快照，发送确认前后各只显示一条。 */
+    internal fun <T> readProjection(read: () -> T): T {
+        val db = writableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            val result = read()
+            db.setTransactionSuccessful()
+            return result
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     fun forget(session: Session) {
         writableDatabase.delete(
             "sessions",
@@ -166,28 +179,67 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         return result
     }
 
-    fun saveDraft(session: Session, conversationId: String, text: String) {
-        writableDatabase.insertWithOnConflict(
-            "drafts",
-            null,
-            ContentValues().apply {
-                put("server_id", session.serverId)
-                put("account_id", session.accountId)
-                put("conversation_id", conversationId)
-                put("text", text)
-            },
-            SQLiteDatabase.CONFLICT_REPLACE,
-        )
+    fun saveDraft(session: Session, conversationId: String, draft: ChatDraft) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            writeDraft(session, conversationId, draft)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
-    fun drafts(session: Session): Map<String, String> {
-        val values = mutableMapOf<String, String>()
+    private fun writeDraft(session: Session, conversationId: String, draft: ChatDraft) {
+        val args = arrayOf(session.serverId, session.accountId, conversationId)
+        if (draft == ChatDraft()) {
+            writableDatabase.delete(
+                "drafts",
+                "server_id = ? AND account_id = ? AND conversation_id = ?",
+                args,
+            )
+        } else {
+            writableDatabase.insertWithOnConflict(
+                "drafts",
+                null,
+                ContentValues().apply {
+                    put("server_id", session.serverId)
+                    put("account_id", session.accountId)
+                    put("conversation_id", conversationId)
+                    put("text", draft.text)
+                },
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
+        }
+        if (draft.reference != null || draft.mentions.isNotEmpty())
+            saveEntity(session, "draft_links", conversationId, draft.links())
+        else
+            writableDatabase.delete(
+                "entities",
+                "server_id = ? AND account_id = ? AND id = ? AND kind = 'draft_links'",
+                args,
+            )
+    }
+
+    fun drafts(session: Session): Map<String, ChatDraft> {
+        val values = mutableMapOf<String, ChatDraft>()
         readableDatabase
             .rawQuery(
-                "SELECT conversation_id, text FROM drafts WHERE server_id = ? AND account_id = ?",
+                """SELECT d.conversation_id, d.text, e.payload FROM drafts d LEFT JOIN entities e
+                   ON e.server_id = d.server_id AND e.account_id = d.account_id
+                   AND e.id = d.conversation_id AND e.kind = 'draft_links'
+                   WHERE d.server_id = ? AND d.account_id = ?""",
                 arrayOf(session.serverId, session.accountId),
             )
-            .use { while (it.moveToNext()) values[it.getString(0)] = it.getString(1) }
+            .use {
+                while (it.moveToNext()) {
+                    values[it.getString(0)] =
+                        ChatDraft.from(
+                            text = it.getString(1),
+                            links = it.getString(2)?.let(::JSONObject),
+                        )
+                }
+            }
         return values
     }
 
@@ -216,7 +268,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             )
             if (links != MessageLinks())
                 saveEntity(session, "outbox_links", id, links.applyTo(JSONObject()))
-            if (links.nudge == null) saveDraft(session, conversationId, "")
+            if (links.nudge == null) writeDraft(session, conversationId, ChatDraft())
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()

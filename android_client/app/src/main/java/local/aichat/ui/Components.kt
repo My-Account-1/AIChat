@@ -9,7 +9,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -23,26 +23,48 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import local.aichat.data.Profile
 
 @Composable
-internal fun Header(title: String, back: (() -> Unit)? = null) {
+internal fun Header(
+    title: String,
+    back: (() -> Unit)? = null,
+    subtitle: String? = null,
+    actions: (@Composable () -> Unit)? = null,
+) {
     Row(
-        modifier = Modifier.fillMaxWidth().height(56.dp).background(PageGray),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).background(PageGray),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (back != null)
             IconButton(onClick = back) {
-                Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
+                Icon(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, contentDescription = "返回")
             }
-        Text(
-            text = title,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier.padding(horizontal = if (back == null) 20.dp else 0.dp),
-        )
+        Column(
+            Modifier.weight(1f).padding(horizontal = if (back == null) 18.dp else 6.dp),
+            horizontalAlignment =
+                if (back == null) Alignment.Start else Alignment.CenterHorizontally,
+        ) {
+            Text(
+                title,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (subtitle != null)
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+        }
+        if (actions != null) actions() else if (back != null) Spacer(Modifier.width(48.dp))
     }
 }
 
@@ -51,6 +73,7 @@ internal fun SettingRow(
     title: String,
     value: String = "",
     icon: ImageVector? = null,
+    showChevron: Boolean = true,
     click: (() -> Unit)? = null,
 ) {
     Row(
@@ -71,16 +94,20 @@ internal fun SettingRow(
             )
             Spacer(Modifier.width(18.dp))
         }
-        Text(title, fontSize = 16.sp)
-        Spacer(Modifier.width(12.dp))
-        Text(
-            value,
-            modifier = Modifier.weight(1f),
-            fontSize = 14.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 2,
-        )
-        if (click != null)
+        Text(title, modifier = Modifier.weight(1f), fontSize = 16.sp)
+        if (value.isNotEmpty()) {
+            Spacer(Modifier.width(12.dp))
+            Text(
+                value,
+                modifier = Modifier.weight(1f, fill = false),
+                fontSize = 14.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.End,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (click != null && showChevron)
             Icon(
                 Icons.AutoMirrored.Outlined.KeyboardArrowRight,
                 contentDescription = null,
@@ -90,7 +117,12 @@ internal fun SettingRow(
 }
 
 @Composable
-internal fun Avatar(profile: Profile? = null, size: Int, imageData: String? = profile?.avatar) {
+internal fun Avatar(
+    profile: Profile? = null,
+    size: Int,
+    imageData: String? = profile?.avatar,
+    description: String? = "头像",
+) {
     val image =
         remember(imageData) {
             imageData?.let {
@@ -104,7 +136,7 @@ internal fun Avatar(profile: Profile? = null, size: Int, imageData: String? = pr
         Box(modifier = modifier, contentAlignment = Alignment.Center) {
             Icon(
                 Icons.Outlined.PersonOutline,
-                contentDescription = "头像",
+                contentDescription = description,
                 tint = Color(0xFF52755E),
                 modifier = Modifier.size((size * 0.65f).dp),
             )
@@ -112,24 +144,40 @@ internal fun Avatar(profile: Profile? = null, size: Int, imageData: String? = pr
     } else
         Image(
             bitmap = image,
-            contentDescription = "头像",
+            contentDescription = description,
             modifier = modifier,
             contentScale = ContentScale.Crop,
         )
 }
 
 @Composable
-internal fun GroupAvatar(size: Int = 48) {
+internal fun GroupAvatar(avatars: List<String?>, size: Int = 48) {
     Box(
         Modifier.size(size.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFFD8E9DE)),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            Icons.Outlined.Groups,
-            contentDescription = null,
-            tint = Color(0xFF52755E),
-            modifier = Modifier.size((size * .65f).dp),
-        )
+        if (avatars.size < 2) {
+            Icon(
+                Icons.Outlined.Groups,
+                contentDescription = null,
+                tint = Color(0xFF52755E),
+                modifier = Modifier.size((size * .65f).dp),
+            )
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                for (row in avatars.take(4).chunked(2)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement =
+                            Arrangement.spacedBy(2.dp, Alignment.CenterHorizontally),
+                    ) {
+                        row.forEach {
+                            Avatar(size = (size - 8) / 2, imageData = it, description = null)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -40,7 +40,6 @@ data class ChatSummary(
     val state: String,
     val unread: Int,
     val readSeq: Long,
-    val lastSeq: Long,
     val lastText: String,
     val lastAt: String,
     val replyError: String?,
@@ -53,7 +52,6 @@ data class ChatSummary(
                 state = value.getString("state"),
                 unread = value.getInt("unread"),
                 readSeq = value.getLong("read_seq"),
-                lastSeq = value.getLong("last_seq"),
                 lastText = value.getString("last_text"),
                 lastAt = value.getString("last_at"),
                 replyError =
@@ -98,7 +96,7 @@ data class ChatData(
     val conversations: List<ChatSummary> = emptyList(),
     val messages: List<ChatMessage> = emptyList(),
     val presets: List<CharacterPreset> = emptyList(),
-    val drafts: Map<String, String> = emptyMap(),
+    val drafts: Map<String, ChatDraft> = emptyMap(),
     val outbox: List<ChatMessage> = emptyList(),
     val defaults: JSONObject = JSONObject(),
     val catalog: JSONObject = JSONObject(),
@@ -150,6 +148,16 @@ data class GroupInfo(
             .ifBlank { friend.nickname }
 
     fun displayName(friend: Friend): String = friend.remark.ifBlank { groupName(friend) }
+
+    fun avatars(owner: Profile?, friends: Map<String, Friend>): List<String?> =
+        listOf(owner?.avatar) +
+            members
+                .asSequence()
+                .filter { it.active }
+                .mapNotNull { friends[it.roleId] }
+                .take(3)
+                .map { it.avatar }
+                .toList()
 
     companion object {
         fun from(value: JSONObject): GroupInfo {
