@@ -141,6 +141,10 @@ class Message(Base):
     handled_by: Mapped[str | None]
 
 
+RUNNING_REPLY_STATES = ('preparing', 'replying', 'publishing')
+OPEN_REPLY_STATES = ('queued', *RUNNING_REPLY_STATES)
+
+
 class ReplyTask(Base):
     """同一角色可跨会话排队，配置在实际开始时取快照。"""
 
@@ -164,13 +168,13 @@ Index(
     ReplyTask.role_id,
     ReplyTask.conversation_id,
     unique = True,
-    sqlite_where = ReplyTask.status.in_(('queued', 'preparing', 'replying', 'publishing')),
+    sqlite_where = ReplyTask.status.in_(OPEN_REPLY_STATES),
 )
 Index(
     'one_running_role_task',
     ReplyTask.role_id,
     unique = True,
-    sqlite_where = ReplyTask.status.in_(('preparing', 'replying', 'publishing')),
+    sqlite_where = ReplyTask.status.in_(RUNNING_REPLY_STATES),
 )
 
 

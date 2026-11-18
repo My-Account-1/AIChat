@@ -1,4 +1,4 @@
-"""私聊事实、会话投影和用户提交。"""
+"""聊天事实、会话投影和用户提交。"""
 
 import time
 from datetime import datetime, timezone
@@ -21,6 +21,7 @@ from aichat.modules.groups.routing import ensure_group_task
 from aichat.storage.groups import GroupRoom
 from aichat.modules.sync import emit
 from aichat.storage.tables import (
+    OPEN_REPLY_STATES,
     Account,
     Appointment,
     Conversation,
@@ -28,9 +29,6 @@ from aichat.storage.tables import (
     ReplyTask,
     Role,
 )
-
-ACTIVE = ('queued', 'preparing', 'replying', 'publishing')
-
 
 def now_text() -> str:
     return datetime.now(tz = timezone.utc).isoformat()
@@ -113,7 +111,8 @@ class ChatStore:
     def ensure_task(self, *, session: Session, conversation: Conversation) -> None:
         active = session.scalar(
             statement = select(ReplyTask.id).where(
-                ReplyTask.conversation_id == conversation.id, ReplyTask.status.in_(ACTIVE)
+                ReplyTask.conversation_id == conversation.id,
+                ReplyTask.status.in_(OPEN_REPLY_STATES),
             )
         )
         pending = session.scalar(
@@ -143,7 +142,8 @@ class ChatStore:
             session.execute(
                 statement = update(ReplyTask)
                 .where(
-                    ReplyTask.conversation_id == role.conversation_id, ReplyTask.status.in_(ACTIVE)
+                    ReplyTask.conversation_id == role.conversation_id,
+                    ReplyTask.status.in_(OPEN_REPLY_STATES),
                 )
                 .values(status = 'paused')
             )

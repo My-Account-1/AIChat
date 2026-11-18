@@ -8,7 +8,6 @@ from sqlalchemy import func, select, update
 
 from aichat.config import ChatOptions, GroupOptions
 from aichat.modules.chat.conversations import (
-    ACTIVE,
     ChatStore,
     now_text,
     pending_messages,
@@ -19,6 +18,8 @@ from aichat.modules.groups.routing import GroupRouter, ensure_group_task, inbox
 from aichat.modules.schemas import DirectedBubble
 from aichat.storage.groups import GroupInput, GroupMember, GroupRoom
 from aichat.storage.tables import (
+    OPEN_REPLY_STATES,
+    RUNNING_REPLY_STATES,
     Account,
     Appointment,
     Conversation,
@@ -58,7 +59,7 @@ class ReplyStore:
             )
             session.execute(
                 statement = update(ReplyTask)
-                .where(ReplyTask.status.in_(('preparing', 'replying', 'publishing')))
+                .where(ReplyTask.status.in_(RUNNING_REPLY_STATES))
                 .values(status = 'queued', protect_first = True)
             )
 
@@ -97,7 +98,7 @@ class ReplyStore:
     def permitted(self, *, task_id: str) -> bool:
         with self.database.session() as session:
             task = session.get(entity = ReplyTask, ident = task_id)
-            return task.status in ACTIVE and self._eligible(session = session, task = task)
+            return task.status in OPEN_REPLY_STATES and self._eligible(session = session, task = task)
 
     def is_group(self, *, conversation_id: str) -> bool:
         with self.database.session() as session:
@@ -131,7 +132,7 @@ class ReplyStore:
                 statement = select(ReplyTask.id)
                 .where(
                     ReplyTask.role_id == task.role_id,
-                    ReplyTask.status.in_(('preparing', 'replying', 'publishing')),
+                    ReplyTask.status.in_(RUNNING_REPLY_STATES),
                 )
                 .limit(1)
             )
@@ -249,7 +250,7 @@ class ReplyStore:
     def begin_round(self, *, task_id: str, context: dict) -> int | None:
         with self.database.session(write = True) as session:
             task = session.get(entity = ReplyTask, ident = task_id)
-            if task.status not in ACTIVE:
+            if task.status not in OPEN_REPLY_STATES:
                 return None
             task.generation += 1
             task.input_until = context['input_until']
@@ -388,7 +389,7 @@ class ReplyStore:
     def complete(self, *, task_id: str, decision: dict) -> None:
         with self.database.session(write = True) as session:
             task = session.get(entity = ReplyTask, ident = task_id)
-            if task.status not in ACTIVE:
+            if task.status not in OPEN_REPLY_STATES:
                 return
             task.status = 'done'
             room = session.get(entity = GroupRoom, ident = task.conversation_id)
@@ -454,7 +455,7 @@ class ReplyStore:
     def fail(self, *, task_id: str, error: str) -> None:
         with self.database.session(write = True) as session:
             task = session.get(entity = ReplyTask, ident = task_id)
-            if task.status not in ACTIVE:
+            if task.status not in OPEN_REPLY_STATES:
                 return
             task.status = 'failed'
             task.error = error

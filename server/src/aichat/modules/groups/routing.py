@@ -13,9 +13,7 @@ from aichat.modules.chat.messages import directed_targets, read_links
 from aichat.modules.groups.relations import members
 from aichat.storage.database import Database
 from aichat.storage.groups import GroupInput, GroupRoom
-from aichat.storage.tables import Conversation, Message, ReplyTask
-
-ACTIVE = ('queued', 'preparing', 'replying', 'publishing')
+from aichat.storage.tables import OPEN_REPLY_STATES, Conversation, Message, ReplyTask
 
 
 def inbox(*, group_id: str, role_id: str):
@@ -38,7 +36,7 @@ def ensure_group_task(*, session: Session, group_id: str, role_id: str) -> None:
         statement = select(ReplyTask.id).where(
             ReplyTask.conversation_id == group_id,
             ReplyTask.role_id == role_id,
-            ReplyTask.status.in_(ACTIVE),
+            ReplyTask.status.in_(OPEN_REPLY_STATES),
         )
     )
     if existing is None:
@@ -122,12 +120,25 @@ class GroupRouter:
             rows[-1].received_at + self.options.quiet_seconds,
         )
 
+    def _first_batch(self, *, rows: list[Message]) -> list[Message]:
+        """积压期间已经静默结束的消息仍按原来的节奏分批。"""
+        if not rows:
+            return []
+        end = 1
+        limit = rows[0].received_at + self.options.merge_max_seconds
+        while end < len(rows) and rows[end].received_at <= min(
+            limit, rows[end - 1].received_at + self.options.quiet_seconds
+        ):
+            end += 1
+        return rows[:end]
+
     def deadline(self, *, group_id: str) -> float:
         """重组沿用群合并窗口，普通角色发言不延长等待。"""
         with self.database.session() as session:
             room = session.get(entity = GroupRoom, ident = group_id)
             events = self._events(session = session, group_id = group_id, after = room.routed_seq)
-            return self._deadline(rows = events.eligible) if events.eligible else 0
+            batch = self._first_batch(rows = events.eligible)
+            return self._deadline(rows = batch) if batch else 0
 
     def interrupted(self, *, session: Session, group_id: str, role_id: str, after: int) -> bool:
         """只由指向该角色的真实关系中断当前生成轮次。"""
@@ -164,14 +175,13 @@ class GroupRouter:
             events = self._events(session = session, group_id = group_id, after = room.routed_seq)
             if not events.rows:
                 return
-            if not events.eligible:
+            batch = self._first_batch(rows = events.eligible)
+            if not batch:
                 room.routed_seq = events.rows[-1].seq
                 return
             now = time.time()
-            if now < self._deadline(rows = events.eligible):
+            if now < self._deadline(rows = batch):
                 return
-            boundary = events.eligible[0].received_at + self.options.merge_max_seconds
-            batch = [row for row in events.eligible if row.received_at <= boundary]
             assigned = set()
             peripherals = []
             participants = []
@@ -179,7 +189,7 @@ class GroupRouter:
                 session.scalars(
                     statement = select(ReplyTask.role_id).where(
                         ReplyTask.conversation_id == group_id,
-                        ReplyTask.status.in_(ACTIVE),
+                        ReplyTask.status.in_(OPEN_REPLY_STATES),
                     )
                 )
             )

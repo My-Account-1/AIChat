@@ -12,7 +12,15 @@ from aichat.config import Settings
 from aichat.modules.accounts import AccountError
 from aichat.modules.sync import emit
 from aichat.storage.groups import GroupBoundary, GroupInput, GroupMember, GroupName, GroupRoom
-from aichat.storage.tables import Account, Appointment, Conversation, Message, ReplyTask, Role
+from aichat.storage.tables import (
+    OPEN_REPLY_STATES,
+    Account,
+    Appointment,
+    Conversation,
+    Message,
+    ReplyTask,
+    Role,
+)
 
 if TYPE_CHECKING:
     from aichat.modules.chat.conversations import ChatStore
@@ -97,7 +105,7 @@ def emit_group(*, session: Session, room: GroupRoom, account_id: str) -> dict:
 def pause_tasks(*, session: Session, group_id: str, role_id: str | None = None) -> None:
     task = update(ReplyTask).where(
         ReplyTask.conversation_id == group_id,
-        ReplyTask.status.in_(('queued', 'preparing', 'replying', 'publishing')),
+        ReplyTask.status.in_(OPEN_REPLY_STATES),
     )
     appointment = update(Appointment).where(
         Appointment.conversation_id == group_id, Appointment.status == 'scheduled'
