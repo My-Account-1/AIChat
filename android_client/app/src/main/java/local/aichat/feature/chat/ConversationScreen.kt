@@ -448,7 +448,7 @@ internal fun ConversationPage(
             )
         }
     }
-    previewAsset?.let { asset -> AttachmentPreview(asset, model) { previewAsset = null } }
+    previewAsset?.let { asset -> ImagePreview(asset, model) { previewAsset = null } }
     if (mentionPicker && group != null) {
         AlertDialog(
             onDismissRequest = { mentionPicker = false },

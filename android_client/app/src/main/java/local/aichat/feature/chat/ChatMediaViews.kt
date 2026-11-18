@@ -6,8 +6,6 @@ import android.graphics.drawable.Animatable
 import android.graphics.drawable.Drawable
 import android.media.MediaPlayer
 import android.widget.ImageView
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -188,39 +186,7 @@ internal fun ChatAttachment(
                 fitPhoto = asset.kind == "image",
             )
         }
-        "file" ->
-            Row(
-                Modifier.widthIn(max = 236.dp).heightIn(min = 52.dp).clickable { preview(asset) },
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        asset.name,
-                        style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        android.text.format.Formatter.formatShortFileSize(
-                            LocalContext.current,
-                            asset.size,
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    when (asset.processing) {
-                        "processing" -> Text("解析中…", style = MaterialTheme.typography.bodySmall)
-                        "failed" -> Text("解析失败", style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-                Icon(
-                    Icons.AutoMirrored.Outlined.InsertDriveFile,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(34.dp),
-                )
-            }
+        "file" -> FileMessage(asset, model)
         "voice" -> {
             val playing = playback.active == messageId
             Row(
@@ -254,87 +220,85 @@ internal fun ChatAttachment(
 }
 
 @Composable
-internal fun AttachmentPreview(asset: MediaAsset, model: AppViewModel, dismiss: () -> Unit) {
+private fun FileMessage(asset: MediaAsset, model: AppViewModel) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var busy by remember(asset.id) { mutableStateOf(false) }
-    val save =
-        rememberLauncherForActivityResult(
-            ActivityResultContracts.CreateDocument("application/octet-stream")
-        ) { uri ->
-            if (uri != null)
-                scope.launch {
-                    busy = true
-                    try {
-                        val file = model.assetFile(asset)
-                        withContext(Dispatchers.IO) {
-                            val output =
-                                context.contentResolver.openOutputStream(uri) ?: throw IOException()
-                            output.use { stream -> file.inputStream().use { it.copyTo(stream) } }
-                        }
-                        dismiss()
-                    } catch (_: IOException) {
-                        model.showError("文件保存失败")
-                    } finally {
-                        busy = false
-                    }
+    var opening by remember(asset.id) { mutableStateOf(false) }
+    Row(
+        Modifier.widthIn(max = 236.dp).heightIn(min = 52.dp).clickable(enabled = !opening) {
+            opening = true
+            scope.launch {
+                try {
+                    val file = model.assetFile(asset)
+                    val uri = FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.attachments",
+                        file,
+                        asset.name,
+                    )
+                    context.startActivity(
+                        Intent(Intent.ACTION_VIEW)
+                            .setDataAndType(uri, asset.mime)
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    )
+                } catch (_: ActivityNotFoundException) {
+                    model.showError("没有可打开此文件的应用")
+                } catch (_: IOException) {
+                    model.showError("文件加载失败")
+                } finally {
+                    opening = false
                 }
+            }
+        },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                asset.name,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                android.text.format.Formatter.formatShortFileSize(context, asset.size),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            when (asset.processing) {
+                "processing" -> Text("解析中…", style = MaterialTheme.typography.bodySmall)
+                "failed" -> Text("解析失败", style = MaterialTheme.typography.bodySmall)
+            }
         }
-    if (asset.kind == "file") {
-        AlertDialog(
-            onDismissRequest = dismiss,
-            title = { Text(asset.name, maxLines = 3, overflow = TextOverflow.Ellipsis) },
-            text = { Text(android.text.format.Formatter.formatShortFileSize(context, asset.size)) },
-            confirmButton = {
-                TextButton(enabled = !busy, onClick = { save.launch(asset.name) }) { Text("保存文件") }
-            },
-            dismissButton = {
-                TextButton(
-                    enabled = !busy,
-                    onClick = {
-                        busy = true
-                        scope.launch {
-                            try {
-                                val file = model.assetFile(asset)
-                                val uri =
-                                    FileProvider.getUriForFile(
-                                        context,
-                                        "${context.packageName}.attachments",
-                                        file,
-                                    )
-                                context.startActivity(
-                                    Intent(Intent.ACTION_VIEW)
-                                        .setDataAndType(uri, asset.mime)
-                                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                )
-                            } catch (_: ActivityNotFoundException) {
-                                model.showError("没有可打开此文件的应用")
-                            } catch (_: IOException) {
-                                model.showError("文件加载失败")
-                            } finally {
-                                busy = false
-                            }
-                        }
-                    },
-                ) {
-                    Text("打开文件")
-                }
-            },
-        )
-    } else {
-        Dialog(onDismissRequest = dismiss) {
-            Column(
-                Modifier.fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(MaterialTheme.colorScheme.surface)
+        Box(Modifier.size(34.dp), contentAlignment = Alignment.Center) {
+            if (opening) {
+                CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+            } else {
+                Icon(
+                    Icons.AutoMirrored.Outlined.InsertDriveFile,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ImagePreview(asset: MediaAsset, model: AppViewModel, dismiss: () -> Unit) {
+    Dialog(onDismissRequest = dismiss) {
+        Column(
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(MaterialTheme.colorScheme.surface)
+        ) {
+            ChatAssetImage(asset, model, Modifier.fillMaxWidth().height(360.dp), bound = 1800)
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.End,
             ) {
-                ChatAssetImage(asset, model, Modifier.fillMaxWidth().height(360.dp), bound = 1800)
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                    horizontalArrangement = Arrangement.End,
-                ) {
-                    TextButton(onClick = dismiss) { Text("关闭") }
-                }
+                TextButton(onClick = dismiss) { Text("关闭") }
             }
         }
     }
