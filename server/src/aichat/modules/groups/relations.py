@@ -195,10 +195,21 @@ class Groups:
         if actual != role_ids:
             raise AccountError(message = '部分角色不可加入此群')
 
-    def create(self, *, account_id: str, title: str, role_ids: set[str]) -> dict:
+    def create(
+        self, *, account_id: str, title: str, role_ids: set[str], group_id: str | None = None
+    ) -> dict:
+        """建群重试复用已有会话，成员和同步事件只写一次。"""
+        group_id = group_id or str(uuid4())
         with self.database.session(write = True) as session:
+            conversation = session.get(entity = Conversation, ident = group_id)
+            if conversation is not None:
+                if conversation.account_id != account_id or conversation.role_id is not None:
+                    raise AccountError(message = '群聊标识已使用', status = 409)
+                return group_payload(
+                    session = session,
+                    room = self._room(session = session, account_id = account_id, group_id = group_id),
+                )
             self._available(session = session, account_id = account_id, role_ids = role_ids)
-            group_id = str(uuid4())
             session.add(instance = Conversation(id = group_id, account_id = account_id))
             session.flush()
             room = GroupRoom(id = group_id, title = title, created_at = datetime.now(tz = UTC).isoformat())

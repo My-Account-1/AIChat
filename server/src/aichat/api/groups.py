@@ -16,6 +16,7 @@ Nickname = Annotated[str, StringConstraints(strip_whitespace = True, max_length 
 class NewGroup(BaseModel):
     """群名和本账号的初始角色列表。"""
 
+    id: UUID | None = None
     title: Title
     role_ids: set[UUID] = Field(min_length = 1, max_length = 100)
 
@@ -67,6 +68,7 @@ async def create(body: NewGroup, account_id: CurrentAccount, service: ApiService
         service,
         account_id,
         service.groups.create,
+        group_id = str(body.id) if body.id else None,
         title = body.title,
         role_ids = set(map(str, body.role_ids)),
     )

@@ -119,11 +119,17 @@ class Characters:
                 role = require_role(session = session, account_id = account_id, role_id = role_id),
             )
 
-    def create(self, *, account_id: str, value: RoleWrite) -> dict:
-        self.validate_config(config = value.config)
-        role_id = str(uuid4())
-        conversation_id = str(uuid4())
+    def create(self, *, account_id: str, value: RoleWrite, role_id: str | None = None) -> dict:
+        """同一创建标识返回既有角色，保持私聊和事件唯一。"""
+        role_id = role_id or str(uuid4())
         with self.database.session(write = True) as session:
+            existing = session.get(entity = Role, ident = role_id)
+            if existing is not None:
+                if existing.account_id != account_id:
+                    raise AccountError(message = '角色标识已使用', status = 409)
+                return role_payload(session = session, role = existing)
+            self.validate_config(config = value.config)
+            conversation_id = str(uuid4())
             role = Role(
                 id = role_id,
                 account_id = account_id,
@@ -234,13 +240,25 @@ class Characters:
             ]
 
     def save_preset(
-        self, *, account_id: str, config: RoleConfig, preset_id: str | None = None
+        self,
+        *,
+        account_id: str,
+        config: RoleConfig,
+        preset_id: str | None = None,
+        create_id: str | None = None,
     ) -> dict:
-        self.validate_config(config = config)
+        """发布新卡片或修改已有卡片，创建重试返回已保存配置。"""
         with self.database.session(write = True) as session:
+            if create_id is not None:
+                existing = session.get(entity = RolePreset, ident = create_id)
+                if existing is not None:
+                    if existing.account_id != account_id:
+                        raise AccountError(message = '预设标识已使用', status = 409)
+                    return {'id': existing.id, 'config': existing.config}
+            self.validate_config(config = config)
             if preset_id is None:
                 preset = RolePreset(
-                    id = str(uuid4()),
+                    id = create_id or str(uuid4()),
                     account_id = account_id,
                     config = config.model_dump(),
                     updated_at = now_text(),

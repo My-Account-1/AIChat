@@ -1,6 +1,7 @@
 """角色与预设管理入口。"""
 
 from typing import Literal
+from uuid import UUID
 
 from fastapi import APIRouter
 from pydantic import BaseModel
@@ -8,6 +9,18 @@ from starlette.concurrency import run_in_threadpool
 
 from aichat.api.dependencies import ApiServices, CurrentAccount
 from aichat.modules.schemas import RoleConfig, RoleWrite
+
+
+class NewRole(RoleWrite):
+    """交互式创建携带稳定标识供重试。"""
+
+    id: UUID | None = None
+
+
+class NewPreset(RoleConfig):
+    """预设创建标识独立于卡片配置。"""
+
+    id: UUID | None = None
 
 
 class ContactState(BaseModel):
@@ -52,8 +65,13 @@ def roles(account_id: CurrentAccount, service: ApiServices):
 
 
 @router.post('/roles', status_code = 201)
-async def create_role(body: RoleWrite, account_id: CurrentAccount, service: ApiServices):
-    value = await run_in_threadpool(service.characters.create, account_id = account_id, value = body)
+async def create_role(body: NewRole, account_id: CurrentAccount, service: ApiServices):
+    value = await run_in_threadpool(
+        service.characters.create,
+        account_id = account_id,
+        value = body,
+        role_id = str(body.id) if body.id else None,
+    )
     service.signals.notify(account_id = account_id)
     return value
 
@@ -117,9 +135,12 @@ def presets(account_id: CurrentAccount, service: ApiServices):
 
 
 @router.post('/presets', status_code = 201)
-async def create_preset(body: RoleConfig, account_id: CurrentAccount, service: ApiServices):
+async def create_preset(body: NewPreset, account_id: CurrentAccount, service: ApiServices):
     value = await run_in_threadpool(
-        service.characters.save_preset, account_id = account_id, config = body
+        service.characters.save_preset,
+        account_id = account_id,
+        config = RoleConfig.model_validate(body.model_dump(exclude = {'id'})),
+        create_id = str(body.id) if body.id else None,
     )
     service.signals.notify(account_id = account_id)
     return value
