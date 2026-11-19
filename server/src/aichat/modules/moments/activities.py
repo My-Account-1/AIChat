@@ -141,7 +141,7 @@ class MomentActivity:
                 opened = open_tasks.get(role.id)
                 if opened and (opened.status != 'queued' or opened.config_snapshot is not None):
                     continue
-                due = [clock for clock in clocks if clock.due_at <= now]
+                due = [clock for clock in clocks if clock.due_at is not None and clock.due_at <= now]
                 has_event = False
                 if role.id in pending_roles:
                     eligible = self._pending(session = session, role = role)
@@ -196,7 +196,10 @@ class MomentActivity:
                         return False
                     direct = session.scalar(statement = pending.where(MomentEvent.user_input.is_(True)).limit(1)) is not None
                 else:
-                    if not role.config.get(CLOCK_SETTINGS[kind]) or clock is None or clock.due_at > now:
+                    if (
+                        not role.config.get(CLOCK_SETTINGS[kind]) or clock is None
+                        or clock.due_at is None or clock.due_at > now
+                    ):
                         task.status = 'paused'
                         return False
                     direct = False
@@ -211,6 +214,7 @@ class MomentActivity:
                     'role': role.config, 'models': models,
                     'user': {'id': user.id, 'nickname': user.nickname, 'timezone': user.timezone},
                     'intent': clock.intent if clock is not None else '',
+                    'focus_ids': clock.focus_ids if clock is not None else [],
                 }
             task.status = 'preparing'
             return True
@@ -227,15 +231,19 @@ class MomentActivity:
                 query = self._pending(session = session, role = role)
                 query = query.where(MomentEvent.user_input.is_(not task.autonomous))
                 order = (MomentRecord.seq,)
+            elif kind == 'publish':
+                query = current.where(MomentRecord.author_id == role.id, MomentRecord.post_id.is_(None))
+                order = (MomentRecord.seq.desc(),)
             else:
-                seen = select(MomentSeen.record_id).where(
-                    MomentSeen.record_id == MomentRecord.id, MomentSeen.role_id == role.id,
-                ).correlate(MomentRecord).exists()
-                query = current.where(~seen, MomentRecord.author_id != role.id)
+                anchors = task.config_snapshot['focus_ids']
                 order = (MomentRecord.seq,)
-                if kind == 'publish':
-                    query = current.where(MomentRecord.author_id == role.id, MomentRecord.post_id.is_(None))
-                    order = (MomentRecord.seq.desc(),)
+                if anchors:
+                    query = current.where(MomentRecord.id.in_(anchors))
+                else:
+                    seen = select(MomentSeen.record_id).where(
+                        MomentSeen.record_id == MomentRecord.id, MomentSeen.role_id == role.id,
+                    ).correlate(MomentRecord).exists()
+                    query = current.where(~seen, MomentRecord.author_id != role.id)
             for row in session.scalars(statement = query.order_by(*order).limit(self.options.moment_batch)):
                 post_id = row.post_id or row.id
                 focus.append(record_payload(row = row) | {'text': body(row)})
@@ -358,16 +366,44 @@ class MomentActivity:
                         session.merge(instance = MomentSeen(role_id = role.id, record_id = ident))
             clock_kind = 'browse' if kind == 'event' else kind
             clock = self._clock(session = session, role = role, kind = clock_kind, now = now)
-            if clock is not None:
-                next_action = decision.next_action if decision else None
-                if kind != 'event' or (next_action and next_action.delay_seconds and next_action.kind != 'end'):
-                    clock.explicit = bool(next_action and next_action.delay_seconds and next_action.kind != 'end')
-                    clock.intent = next_action.intent if clock.explicit else ''
-                    clock.due_at = now + (next_action.delay_seconds if clock.explicit
-                                          else self.schedule.interval(scene = clock_kind))
+            self._plan_next(
+                clock = clock,
+                kind = kind,
+                decision = decision,
+                focus_ids = [item['id'] for item in context.focus],
+                now = now,
+            )
+            if kind == 'event' and error is None:
+                publish_clock = session.get(entity = MomentClock, ident = (role.id, 'publish'))
+                if publish_clock is not None and publish_clock.due_at is None:
+                    publish_clock.due_at = now
             task.status = 'failed' if error else 'done'
             task.error = error
         self.signals.notify(account_id = task.account_id)
+
+    def _plan_next(
+        self,
+        *,
+        clock: MomentClock | None,
+        kind: str,
+        decision: MomentDecision | None,
+        focus_ids: list[str],
+        now: float,
+    ) -> None:
+        """续约保留原关注记录，默认浏览继续发现新内容。"""
+        if clock is None:
+            return
+        action = decision.next_action if decision else None
+        explicit = action is not None and action.kind != 'end'
+        if kind == 'event' and not explicit and (clock.due_at is not None or decision is None):
+            return
+        clock.explicit = explicit
+        clock.intent = action.intent if explicit else ''
+        clock.focus_ids = focus_ids if explicit and clock.kind == 'browse' else []
+        if explicit:
+            clock.due_at = now + action.delay_seconds if action.delay_seconds is not None else None
+        else:
+            clock.due_at = now + self.schedule.interval(scene = clock.kind)
 
     async def execute(self, *, task_id: str) -> None:
         """准备阶段整理资料，回复阶段只决定角色实际采取的行动。"""

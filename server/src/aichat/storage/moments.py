@@ -49,9 +49,10 @@ class MomentClock(Base):
     __tablename__ = 'moment_clocks'
     role_id: Mapped[str] = mapped_column(ForeignKey('roles.id'), primary_key = True)
     kind: Mapped[str] = mapped_column(primary_key = True)
-    due_at: Mapped[float]
+    due_at: Mapped[float | None]
     explicit: Mapped[bool] = mapped_column(default = False)
     intent: Mapped[str] = mapped_column(default = '')
+    focus_ids: Mapped[list[str]] = mapped_column(JSON, default = list)
 
 
 class MomentSeen(Base):
