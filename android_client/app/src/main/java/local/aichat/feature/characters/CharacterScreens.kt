@@ -503,6 +503,12 @@ internal fun FriendPage(
         }
         SettingRow("记忆", click = memory)
         SettingRow("好友设置", click = edit)
+        SwitchRow(
+            "消息免打扰",
+            checked = friend.conversationId in state.alerts.muted,
+            enabled = true,
+            modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 20.dp),
+        ) { model.setMuted(friend.conversationId, it) }
         Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 20.dp)) {
             SwitchRow("停用联系", friend.state == "inactive", !state.busy) {
                 model.contact(friend.id, active = !it)

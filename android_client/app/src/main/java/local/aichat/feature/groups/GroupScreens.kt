@@ -167,6 +167,12 @@ internal fun GroupSettings(
             )
             HorizontalDivider(thickness = .5.dp)
             SwitchRow(
+                "消息免打扰",
+                checked = group.id in state.alerts.muted,
+                enabled = true,
+                modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
+            ) { model.setMuted(group.id, it) }
+            SwitchRow(
                 "允许 AI 自主交流",
                 checked = group.allowAutonomy,
                 enabled = !state.busy,

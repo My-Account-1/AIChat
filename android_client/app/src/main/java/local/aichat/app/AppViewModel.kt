@@ -1,6 +1,7 @@
 package local.aichat.app
 
 import android.app.Application
+import android.net.Network
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.io.IOException
@@ -14,6 +15,7 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import local.aichat.data.*
+import local.aichat.platform.DefaultNetwork
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -30,10 +32,14 @@ data class AppState(
     val chat: ChatData = ChatData(),
     val momentDraft: MomentDraft? = null,
     val typing: Set<String> = emptySet(),
+    val alerts: AlertSettings = AlertSettings(),
+    val alert: MessageAlert? = null,
 )
 
 /** 应用状态集中协调连接，业务指令由账号和聊天 Repository 承担。 */
 class AppViewModel(application: Application) : AndroidViewModel(application) {
+    private val network = DefaultNetwork(application)
+    private val alerts = MessageAlerts(application.getSharedPreferences("message_alerts", Application.MODE_PRIVATE))
     private val remote = RemoteApi()
     private val accounts = AccountRepository(local = LocalStore(application), remote = remote)
     private val chats = ChatRepository(accounts = accounts)
@@ -50,6 +56,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val mutable = MutableStateFlow(AppState())
     val state = mutable.asStateFlow()
     private var connection: Job? = null
+    private var networkWatch: Job? = null
+    private var lastNetwork: Network? = null
     private var sending: Job? = null
     private var foreground = false
     private var timezoneRefresh = true
@@ -78,15 +86,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             if (accounts.session != session) return@withLock
+            val identity = identity(session)
             mutable.update {
+                val sameAccount = session != null && it.identityKey == identity
+                val settings = if (sameAccount) it.alerts else alerts.settings(identity)
+                val alert = if (foreground && sameAccount && it.initialized)
+                    alerts.latest(it.chat.messages.lastOrNull()?.seq ?: 0L, data.first, settings)
+                else null
                 it.copy(
                     initialized = true,
                     signedIn = session != null,
-                    identityKey = identity(session),
+                    identityKey = identity,
                     profile = profile,
                     address = address,
                     chat = data.first,
                     momentDraft = data.second,
+                    alerts = settings,
+                    alert = if (sameAccount) alert ?: it.alert else null,
                 )
             }
         }
@@ -94,13 +110,47 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun resume() {
         foreground = true
         timezoneRefresh = true
+        lastNetwork = network.active
+        networkWatch = viewModelScope.launch {
+            network.changes().conflate().collect { current ->
+                val previous = lastNetwork
+                lastNetwork = current
+                if (previous != current) {
+                    connection?.cancelAndJoin()
+                    mutable.update { it.copy(connected = false, typing = emptySet()) }
+                    startConnection()
+                }
+            }
+        }
         startConnection()
     }
 
     fun pause() {
         foreground = false
+        networkWatch?.cancel()
         connection?.cancel()
-        mutable.update { it.copy(connected = false, typing = emptySet()) }
+        mutable.update { it.copy(connected = false, typing = emptySet(), alert = null) }
+    }
+
+    fun setPreview(enabled: Boolean) {
+        val current = mutable.value
+        val settings = current.alerts.copy(preview = enabled)
+        alerts.save(current.identityKey, settings)
+        mutable.update { it.copy(alerts = settings, alert = null) }
+    }
+
+    fun setMuted(conversationId: String, muted: Boolean) {
+        val current = mutable.value
+        val conversations = current.alerts.muted
+        val settings = current.alerts.copy(muted = if (muted) conversations + conversationId else conversations - conversationId)
+        alerts.save(current.identityKey, settings)
+        mutable.update {
+            it.copy(alerts = settings, alert = it.alert?.takeUnless { alert -> muted && alert.conversationId == conversationId })
+        }
+    }
+
+    fun clearAlert(messageId: String) {
+        mutable.update { it.copy(alert = it.alert?.takeUnless { alert -> alert.messageId == messageId }) }
     }
 
     fun clearError() {

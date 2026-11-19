@@ -108,6 +108,28 @@ internal fun AppNavigation(model: AppViewModel) {
         if (stack.getOrNull(stack.lastIndex - 1)?.page == next) back() else push(next)
     }
 
+    LaunchedEffect(state.alert?.messageId, page) {
+        val notice = state.alert ?: return@LaunchedEffect
+        val opened = when (page) {
+            is Page.GroupChat -> page.id == notice.conversationId
+            is Page.PrivateChat -> page.roleId == notice.roleId
+            else -> false
+        }
+        try {
+            if (!opened && navIdentity == state.identityKey) {
+                val result = snackbar.showSnackbar(
+                    message = notice.title + " · " + notice.text,
+                    actionLabel = "查看",
+                    duration = SnackbarDuration.Short,
+                )
+                if (result == SnackbarResult.ActionPerformed) {
+                    open(notice.roleId?.let { Page.PrivateChat(it) } ?: Page.GroupChat(notice.conversationId))
+                }
+            }
+        } finally {
+            model.clearAlert(notice.messageId)
+        }
+    }
     LaunchedEffect(state.error) {
         state.error?.let {
             snackbar.showSnackbar(it)
@@ -223,6 +245,7 @@ internal fun AppNavigation(model: AppViewModel) {
                                 back = ::back,
                                 defaults = { push(Page.Defaults) },
                                 activity = { push(Page.Limits) },
+                                preview = model::setPreview,
                             )
                             Page.Defaults -> DefaultModelsPage(
                                 state,
