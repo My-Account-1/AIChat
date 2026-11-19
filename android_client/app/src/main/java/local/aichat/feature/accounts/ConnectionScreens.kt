@@ -35,6 +35,15 @@ internal fun LoginPage(state: AppState, login: (String, String) -> Unit, server:
         Spacer(Modifier.height(54.dp))
         Text("登录 AIChat", fontSize = 26.sp, fontWeight = FontWeight.Medium)
         Spacer(Modifier.height(40.dp))
+        if (state.address.isBlank()) {
+            PrimaryButton(
+                text = "连接服务器",
+                busy = state.busy,
+                enabled = true,
+                click = server,
+            )
+            return@Column
+        }
         Field(value = username, change = { username = it }, label = "账号", enabled = !state.busy)
         Spacer(Modifier.height(16.dp))
         TextField(
@@ -53,7 +62,7 @@ internal fun LoginPage(state: AppState, login: (String, String) -> Unit, server:
         PrimaryButton(
             text = "登录",
             busy = state.busy,
-            enabled = username.isNotBlank() && password.isNotEmpty() && state.address.isNotBlank(),
+            enabled = username.isNotBlank() && password.isNotEmpty(),
             click = {
                 login(username, password)
                 password = ""

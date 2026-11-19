@@ -128,11 +128,16 @@ class RemoteApi {
     }
 
     private fun failure(code: Int, text: String): ApiException {
-        val detail = runCatching { JSONObject(text).optString("detail") }.getOrDefault("")
-        return ApiException(
-            code,
-            if (detail.isBlank() || detail.startsWith("[")) "提交内容有误" else detail,
-        )
+        val detail = runCatching { JSONObject(text).opt("detail") as? String }.getOrNull()
+        val message = detail?.takeIf(String::isNotBlank) ?: when (code) {
+            401 -> "请重新登录"
+            404 -> "未找到请求的内容"
+            413 -> "附件超过服务器大小限制"
+            429 -> "请求过多，请稍后再试"
+            in 500..599 -> "服务器暂时不可用，请稍后再试"
+            else -> "提交内容有误"
+        }
+        return ApiException(code, message)
     }
 
     fun changes(session: Session) = callbackFlow {
