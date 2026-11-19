@@ -1,5 +1,6 @@
 package local.aichat.feature.accounts
 
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -99,7 +100,11 @@ internal fun SettingsPage(
         modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 20.dp),
         change = preview,
     )
-    SettingRow(title = "服务器", value = state.address, click = if (state.busy) null else server)
+    SettingRow(
+        title = "服务器",
+        value = Uri.parse(state.address).authority.orEmpty(),
+        click = if (state.busy) null else server,
+    )
     SettingRow(title = "连接状态", value = if (state.connected) "已连接" else "连接中")
     Spacer(Modifier.height(20.dp))
     TextButton(
