@@ -40,6 +40,7 @@ data class ChatSummary(
     val state: String,
     val unread: Int,
     val readSeq: Long,
+    val lastSeq: Long,
     val lastText: String,
     val lastAt: String,
     val replyError: String?,
@@ -52,6 +53,7 @@ data class ChatSummary(
                 state = value.getString("state"),
                 unread = value.getInt("unread"),
                 readSeq = value.getLong("read_seq"),
+                lastSeq = value.getLong("last_seq"),
                 lastText = value.getString("last_text"),
                 lastAt = value.getString("last_at"),
                 replyError =
@@ -94,7 +96,7 @@ data class CharacterPreset(val id: String, val config: JSONObject)
 data class ChatData(
     val friends: List<Friend> = emptyList(),
     val conversations: List<ChatSummary> = emptyList(),
-    val messages: List<ChatMessage> = emptyList(),
+    val messagesByConversation: Map<String, List<ChatMessage>> = emptyMap(),
     val presets: List<CharacterPreset> = emptyList(),
     val drafts: Map<String, ChatDraft> = emptyMap(),
     val outbox: List<ChatMessage> = emptyList(),

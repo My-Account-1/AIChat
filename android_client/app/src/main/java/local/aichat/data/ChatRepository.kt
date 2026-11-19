@@ -4,30 +4,11 @@ import org.json.JSONObject
 
 /** 聊天指令与离线待发送事实在账号连接之上协作。 */
 class ChatRepository(private val accounts: AccountRepository) {
+    private val projection = ChatProjection(accounts.local)
     private val local
         get() = accounts.local
 
-    fun cached(session: Session? = accounts.session): ChatData {
-        if (session == null) return ChatData()
-        return ChatData(
-            friends = local.entities(session, "role").map(Friend::from),
-            conversations = local.entities(session, "conversation").map(ChatSummary::from),
-            messages =
-                local.entities(session, "message").map(ChatMessage::from).sortedBy { it.seq },
-            presets =
-                local.entities(session, "preset").map {
-                    CharacterPreset(it.getString("id"), it.getJSONObject("config"))
-                },
-            drafts = local.drafts(session),
-            outbox = local.outbox(session),
-            defaults = local.entities(session, "defaults").firstOrNull() ?: JSONObject(),
-            activityLimits = local.entities(session, "activity_limits").firstOrNull() ?: JSONObject(),
-            catalog = local.cache(session).catalog ?: JSONObject(),
-            groups = local.entities(session, "group").map(GroupInfo::from),
-            stickers = local.entities(session, "sticker").map(MediaAsset::from),
-            moments = local.entities(session, "moment").map(MomentPost::from).sortedByDescending { it.seq },
-        )
-    }
+    fun cached(session: Session? = accounts.session): ChatData = projection.read(session)
 
     fun syncDefaults() {
         val session = accounts.session ?: return

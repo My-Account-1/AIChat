@@ -93,6 +93,7 @@ internal fun GroupSettings(
     back: () -> Unit,
     manage: () -> Unit,
     profile: (String) -> Unit,
+    search: () -> Unit,
 ) {
     var edit by remember { mutableStateOf<EditGroupValue?>(null) }
     var confirmation by remember { mutableStateOf<JSONObject?>(null) }
@@ -166,6 +167,7 @@ internal fun GroupSettings(
                 },
             )
             HorizontalDivider(thickness = .5.dp)
+            SettingRow("查找聊天记录", click = search)
             SwitchRow(
                 "消息免打扰",
                 checked = group.id in state.alerts.muted,

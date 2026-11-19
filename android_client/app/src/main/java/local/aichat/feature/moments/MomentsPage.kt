@@ -212,19 +212,24 @@ private fun MomentCard(
                 MomentPhotos(assets = post.images, model = model, preview = preview)
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (!actionsOpen) Row(
+                Row(
                     Modifier.weight(1f),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(messageTime(post.createdAt, includeTime = true),
-                        color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        messageTime(post.createdAt, includeTime = true),
+                        modifier = if (actionsOpen) Modifier.weight(1f, fill = false) else Modifier,
+                        color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                     if (post.audience != null) {
                         Icon(Icons.Outlined.Lock, contentDescription = "指定好友可见",
                             modifier = Modifier.size(14.dp), tint = colors.onSurfaceVariant)
                     }
                 }
-                if (actionsOpen) Spacer(Modifier.weight(1f))
                 MomentActions(
                     liked = post.liked,
                     enabled = enabled,

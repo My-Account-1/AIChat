@@ -29,6 +29,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import local.aichat.app.AppState
 import local.aichat.data.ChatData
+import local.aichat.data.ChatMessage
 import local.aichat.data.Friend
 import local.aichat.data.GroupInfo
 import local.aichat.ui.Avatar
@@ -41,7 +42,7 @@ private class SearchIndex(chat: ChatData) {
     val friendsById = friends.associateBy(Friend::id)
     val privateChats = friends.associateBy(Friend::conversationId)
     val groups = chat.groups.filter { it.state != "dissolved" }.associateBy(GroupInfo::id)
-    val messages = chat.messages
+    val messagesByConversation = chat.messagesByConversation
 
     fun title(id: String) = groups[id]?.title ?: privateChats[id]?.displayName
 }
@@ -59,7 +60,7 @@ internal fun SearchPage(
     val colors = MaterialTheme.colorScheme
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    val index = remember(state.chat.friends, state.chat.groups, state.chat.messages) { SearchIndex(state.chat) }
+    val index = remember(state.chat.friends, state.chat.groups, state.chat.messagesByConversation) { SearchIndex(state.chat) }
     val scope = index.title(conversationId.orEmpty())
     val label = when {
         contactsOnly -> "搜索联系人"
@@ -79,11 +80,14 @@ internal fun SearchPage(
     }
     val matches = remember(index, term, conversationId, contactsOnly) {
         if (term.isEmpty() || contactsOnly) emptyList()
-        else index.messages.asReversed().filter { message ->
-            index.title(message.conversationId) != null &&
-                (conversationId == null || message.conversationId == conversationId) &&
-                (message.text.contains(term, ignoreCase = true) ||
-                    message.links.asset?.name?.contains(term, ignoreCase = true) == true)
+        else {
+            val sources = if (conversationId == null) index.messagesByConversation.values
+            else listOf(index.messagesByConversation[conversationId].orEmpty())
+            sources.asSequence().flatten().filter { message ->
+                index.title(message.conversationId) != null &&
+                    (message.text.contains(term, ignoreCase = true) ||
+                        message.links.asset?.name?.contains(term, ignoreCase = true) == true)
+            }.sortedByDescending(ChatMessage::seq).toList()
         }
     }
     LaunchedEffect(Unit) {

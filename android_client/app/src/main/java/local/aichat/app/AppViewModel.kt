@@ -33,7 +33,7 @@ data class AppState(
     val momentDraft: MomentDraft? = null,
     val typing: Set<String> = emptySet(),
     val alerts: AlertSettings = AlertSettings(),
-    val alert: MessageAlert? = null,
+    val pendingAlerts: List<MessageAlert> = emptyList(),
 )
 
 /** 应用状态集中协调连接，业务指令由账号和聊天 Repository 承担。 */
@@ -90,9 +90,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             mutable.update {
                 val sameAccount = session != null && it.identityKey == identity
                 val settings = if (sameAccount) it.alerts else alerts.settings(identity)
-                val alert = if (foreground && sameAccount && it.initialized)
-                    alerts.latest(it.chat.messages.lastOrNull()?.seq ?: 0L, data.first, settings)
-                else null
+                val pending = if (foreground && sameAccount && it.initialized) {
+                    val candidates = alerts.candidates(it.chat, data.first, settings)
+                    if (candidates.isEmpty()) it.pendingAlerts else candidates
+                } else {
+                    emptyList()
+                }
                 it.copy(
                     initialized = true,
                     signedIn = session != null,
@@ -102,7 +105,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     chat = data.first,
                     momentDraft = data.second,
                     alerts = settings,
-                    alert = if (sameAccount) alert ?: it.alert else null,
+                    pendingAlerts = pending,
                 )
             }
         }
@@ -129,14 +132,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         foreground = false
         networkWatch?.cancel()
         connection?.cancel()
-        mutable.update { it.copy(connected = false, typing = emptySet(), alert = null) }
+        mutable.update { it.copy(connected = false, typing = emptySet(), pendingAlerts = emptyList()) }
     }
 
     fun setPreview(enabled: Boolean) {
         val current = mutable.value
         val settings = current.alerts.copy(preview = enabled)
         alerts.save(current.identityKey, settings)
-        mutable.update { it.copy(alerts = settings, alert = null) }
+        mutable.update { it.copy(alerts = settings, pendingAlerts = emptyList()) }
     }
 
     fun setMuted(conversationId: String, muted: Boolean) {
@@ -145,12 +148,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val settings = current.alerts.copy(muted = if (muted) conversations + conversationId else conversations - conversationId)
         alerts.save(current.identityKey, settings)
         mutable.update {
-            it.copy(alerts = settings, alert = it.alert?.takeUnless { alert -> muted && alert.conversationId == conversationId })
+            it.copy(
+                alerts = settings,
+                pendingAlerts = it.pendingAlerts.filterNot { alert -> muted && alert.conversationId == conversationId },
+            )
         }
     }
 
     fun clearAlert(messageId: String) {
-        mutable.update { it.copy(alert = it.alert?.takeUnless { alert -> alert.messageId == messageId }) }
+        mutable.update {
+            if (it.pendingAlerts.firstOrNull()?.messageId == messageId) it.copy(pendingAlerts = emptyList())
+            else it
+        }
     }
 
     fun clearError() {

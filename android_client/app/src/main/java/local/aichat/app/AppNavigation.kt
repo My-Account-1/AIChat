@@ -41,6 +41,7 @@ private sealed interface Page : Serializable {
     data object PublishMoment : Page
     data class Search(val contactsOnly: Boolean = false, val conversationId: String? = null) : Page
     data class Role(val id: String, val fromGroup: Boolean = false) : Page
+    data class FriendSettings(val roleId: String) : Page
     data class PrivateChat(val roleId: String, val anchor: String? = null) : Page
     data class GroupChat(val id: String, val anchor: String? = null) : Page
     data class GroupInfo(val id: String) : Page
@@ -60,6 +61,7 @@ private sealed interface Page : Serializable {
         fun group(id: String) = state.chat.groups.any { it.id == id && it.state != "dissolved" }
         return when (this) {
             is Role -> role(id, showRevoked = fromGroup)
+            is FriendSettings -> role(roleId)
             is PrivateChat -> role(roleId)
             is GroupChat -> group(id)
             is GroupInfo -> group(id)
@@ -108,15 +110,17 @@ internal fun AppNavigation(model: AppViewModel) {
         if (stack.getOrNull(stack.lastIndex - 1)?.page == next) back() else push(next)
     }
 
-    LaunchedEffect(state.alert?.messageId, page) {
-        val notice = state.alert ?: return@LaunchedEffect
-        val opened = when (page) {
-            is Page.GroupChat -> page.id == notice.conversationId
-            is Page.PrivateChat -> page.roleId == notice.roleId
-            else -> false
+    LaunchedEffect(state.pendingAlerts, page) {
+        val first = state.pendingAlerts.firstOrNull() ?: return@LaunchedEffect
+        val notice = state.pendingAlerts.firstOrNull { candidate ->
+            when (page) {
+                is Page.GroupChat -> page.id != candidate.conversationId
+                is Page.PrivateChat -> page.roleId != candidate.roleId
+                else -> true
+            }
         }
         try {
-            if (!opened && navIdentity == state.identityKey) {
+            if (notice != null && navIdentity == state.identityKey) {
                 val result = snackbar.showSnackbar(
                     message = notice.title + " · " + notice.text,
                     actionLabel = "查看",
@@ -127,7 +131,7 @@ internal fun AppNavigation(model: AppViewModel) {
                 }
             }
         } finally {
-            model.clearAlert(notice.messageId)
+            model.clearAlert(first.messageId)
         }
     }
     LaunchedEffect(state.error) {
@@ -301,12 +305,21 @@ internal fun AppNavigation(model: AppViewModel) {
                                 FriendPage(
                                     state = state,
                                     friend = friend,
-                                    model = model,
                                     back = ::back,
                                     chat = { open(Page.PrivateChat(friend.id)) },
-                                    edit = { edit(CharacterEditKind.EditRole, friend.config, friend.id, friend.remark) },
+                                    edit = { push(Page.FriendSettings(friend.id)) },
                                     memory = { push(Page.Memory(friend.id)) },
                                     commonGroups = { push(Page.SharedGroups(friend.id)) },
+                                )
+                            }
+                            is Page.FriendSettings -> {
+                                val friend = state.chat.friends.first { it.id == page.roleId }
+                                FriendSettings(
+                                    state = state,
+                                    friend = friend,
+                                    model = model,
+                                    back = ::back,
+                                    edit = { edit(CharacterEditKind.EditRole, friend.config, friend.id, friend.remark) },
                                 )
                             }
                             is Page.SharedGroups -> CommonGroups(
@@ -340,6 +353,7 @@ internal fun AppNavigation(model: AppViewModel) {
                                 back = ::back,
                                 manage = { push(Page.GroupMembers(page.id)) },
                                 profile = { push(Page.Role(it, fromGroup = true)) },
+                                search = { push(Page.Search(conversationId = page.id)) },
                             )
                             is Page.GroupChat -> ConversationPage(
                                 state = state,
@@ -347,7 +361,6 @@ internal fun AppNavigation(model: AppViewModel) {
                                 model = model,
                                 back = ::back,
                                 profile = { push(Page.GroupInfo(page.id)) },
-                                search = { push(Page.Search(conversationId = page.id)) },
                                 initialMessageId = page.anchor,
                                 memberProfile = { push(Page.Role(it, fromGroup = true)) },
                             )

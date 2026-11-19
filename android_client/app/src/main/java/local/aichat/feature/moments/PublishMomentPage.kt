@@ -226,7 +226,7 @@ internal fun PublishMomentPage(
         AlertDialog(
             onDismissRequest = { if (!finishing) exit = false },
             title = { Text("保留当前内容？") },
-            confirmButton = { TextButton(onClick = { leave(true) }, enabled = !finishing) { Text("保留") } },
+            confirmButton = { Button(onClick = { leave(true) }, enabled = !finishing) { Text("保留") } },
             dismissButton = { TextButton(onClick = { leave(false) }, enabled = !finishing) { Text("不保留") } },
         )
     }

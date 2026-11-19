@@ -9,7 +9,7 @@ import org.json.JSONObject
 
 /** 缓存按服务器和账号分区，整页投影与游标原子提交。 */
 class LocalStore(context: Context, databaseName: String = "aichat.db") :
-    SQLiteOpenHelper(context, databaseName, null, 2) {
+    SQLiteOpenHelper(context, databaseName, null, 3) {
     private val preferences = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
     private val vault = TokenVault()
 
@@ -32,16 +32,21 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             "CREATE TABLE accounts(server_id TEXT, account_id TEXT, profile TEXT, catalog TEXT, cursor INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(server_id, account_id))"
         )
         db.execSQL(
-            "CREATE TABLE events(server_id TEXT, account_id TEXT, id TEXT, seq INTEGER NOT NULL, kind TEXT NOT NULL, entity_id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(server_id, account_id, id))"
+            """CREATE TABLE entities(revision INTEGER PRIMARY KEY AUTOINCREMENT,
+               server_id TEXT, account_id TEXT, kind TEXT, id TEXT, payload TEXT,
+               UNIQUE(server_id, account_id, kind, id))"""
         )
         db.execSQL(
-            "CREATE TABLE entities(server_id TEXT, account_id TEXT, kind TEXT, id TEXT, payload TEXT NOT NULL, PRIMARY KEY(server_id, account_id, kind, id))"
+            "CREATE INDEX entity_revisions ON entities(server_id, account_id, revision)"
         )
         db.execSQL(
-            "CREATE TABLE drafts(server_id TEXT, account_id TEXT, conversation_id TEXT, text TEXT NOT NULL, PRIMARY KEY(server_id, account_id, conversation_id))"
+            """CREATE TABLE drafts(server_id TEXT, account_id TEXT, conversation_id TEXT,
+               text TEXT NOT NULL, links TEXT NOT NULL, PRIMARY KEY(server_id, account_id, conversation_id))"""
         )
         db.execSQL(
-            "CREATE TABLE outbox(server_id TEXT, account_id TEXT, id TEXT, conversation_id TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY(server_id, account_id, id))"
+            """CREATE TABLE outbox(server_id TEXT, account_id TEXT, id TEXT, conversation_id TEXT NOT NULL,
+               text TEXT NOT NULL, links TEXT NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL,
+               PRIMARY KEY(server_id, account_id, id))"""
         )
     }
 
@@ -153,7 +158,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         )
     }
 
-    fun saveEntity(session: Session, kind: String, id: String, value: JSONObject) {
+    fun saveEntity(session: Session, kind: String, id: String, value: JSONObject?) {
         writableDatabase.insertWithOnConflict(
             "entities",
             null,
@@ -162,20 +167,30 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                 put("account_id", session.accountId)
                 put("kind", kind)
                 put("id", id)
-                put("payload", value.toString())
+                put("payload", value?.toString())
             },
             SQLiteDatabase.CONFLICT_REPLACE,
         )
     }
 
-    fun entities(session: Session, kind: String): List<JSONObject> {
-        val result = mutableListOf<JSONObject>()
+    /** 隐藏标记占用同一个实体位置，内存投影也能按版本应用删除。 */
+    internal data class EntityChange(val revision: Long, val kind: String, val id: String, val value: JSONObject?)
+
+    internal fun changes(session: Session, after: Long): List<EntityChange> {
+        val result = mutableListOf<EntityChange>()
         readableDatabase
             .rawQuery(
-                "SELECT payload FROM entities WHERE server_id = ? AND account_id = ? AND kind = ?",
-                arrayOf(session.serverId, session.accountId, kind),
+                """SELECT revision, kind, id, payload FROM entities
+                   WHERE server_id = ? AND account_id = ? AND revision > ? ORDER BY revision""",
+                arrayOf(session.serverId, session.accountId, after.toString()),
             )
-            .use { while (it.moveToNext()) result.add(JSONObject(it.getString(0))) }
+            .use {
+                while (it.moveToNext()) {
+                    result.add(
+                        EntityChange(it.getLong(0), it.getString(1), it.getString(2), it.getString(3)?.let(::JSONObject))
+                    )
+                }
+            }
         return result
     }
 
@@ -207,28 +222,18 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                     put("account_id", session.accountId)
                     put("conversation_id", conversationId)
                     put("text", draft.text)
+                    put("links", draft.links().toString())
                 },
                 SQLiteDatabase.CONFLICT_REPLACE,
             )
         }
-        if (draft.reference != null || draft.mentions.isNotEmpty())
-            saveEntity(session, "draft_links", conversationId, draft.links())
-        else
-            writableDatabase.delete(
-                "entities",
-                "server_id = ? AND account_id = ? AND id = ? AND kind = 'draft_links'",
-                args,
-            )
     }
 
     fun drafts(session: Session): Map<String, ChatDraft> {
         val values = mutableMapOf<String, ChatDraft>()
         readableDatabase
             .rawQuery(
-                """SELECT d.conversation_id, d.text, e.payload FROM drafts d LEFT JOIN entities e
-                   ON e.server_id = d.server_id AND e.account_id = d.account_id
-                   AND e.id = d.conversation_id AND e.kind = 'draft_links'
-                   WHERE d.server_id = ? AND d.account_id = ?""",
+                "SELECT conversation_id, text, links FROM drafts WHERE server_id = ? AND account_id = ?",
                 arrayOf(session.serverId, session.accountId),
             )
             .use {
@@ -236,7 +241,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                     values[it.getString(0)] =
                         ChatDraft.from(
                             text = it.getString(1),
-                            links = it.getString(2)?.let(::JSONObject),
+                            links = JSONObject(it.getString(2)),
                         )
                 }
             }
@@ -263,12 +268,11 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                     put("id", id)
                     put("conversation_id", conversationId)
                     put("text", text)
+                    put("links", links.cached().toString())
                     put("created_at", java.time.Instant.now().toString())
                     put("status", "pending")
                 },
             )
-            if (links != MessageLinks())
-                saveEntity(session, "outbox_links", id, links.cached())
             if (consumeDraft) writeDraft(session, conversationId, ChatDraft())
             db.setTransactionSuccessful()
         } finally {
@@ -280,10 +284,8 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         val result = mutableListOf<ChatMessage>()
         readableDatabase
             .rawQuery(
-                """SELECT o.id, o.conversation_id, o.text, o.created_at, o.status, e.payload
-                   FROM outbox o LEFT JOIN entities e ON e.server_id = o.server_id
-                    AND e.account_id = o.account_id AND e.id = o.id AND e.kind = 'outbox_links'
-                   WHERE o.server_id = ? AND o.account_id = ? ORDER BY o.created_at""",
+                """SELECT id, conversation_id, text, created_at, status, links FROM outbox
+                   WHERE server_id = ? AND account_id = ? ORDER BY created_at""",
                 arrayOf(session.serverId, session.accountId),
             )
             .use {
@@ -298,9 +300,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                         createdAt = it.getString(3),
                         status = it.getString(4),
                         senderId = session.accountId,
-                        links =
-                            it.getString(5)?.let { value -> MessageLinks.from(JSONObject(value)) }
-                                ?: MessageLinks(),
+                        links = MessageLinks.from(JSONObject(it.getString(5))),
                     )
                 )
             }
@@ -336,11 +336,6 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             "server_id = ? AND account_id = ? AND id = ?",
             arrayOf(session.serverId, session.accountId, id),
         )
-        writableDatabase.delete(
-            "entities",
-            "server_id = ? AND account_id = ? AND id = ? AND kind = 'outbox_links'",
-            arrayOf(session.serverId, session.accountId, id),
-        )
     }
 
     fun applyPage(session: Session, page: JSONObject) {
@@ -348,25 +343,11 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         db.beginTransaction()
         try {
             ensureAccount(session)
+            val appliedThrough = cursor(session)
             val events = page.getJSONArray("events")
             for (index in 0 until events.length()) {
                 val event = events.getJSONObject(index)
-                val inserted =
-                    db.insertWithOnConflict(
-                        "events",
-                        null,
-                        ContentValues().apply {
-                            put("server_id", session.serverId)
-                            put("account_id", session.accountId)
-                            put("id", event.getString("id"))
-                            put("seq", event.getLong("seq"))
-                            put("kind", event.getString("kind"))
-                            put("entity_id", event.getString("entity_id"))
-                            put("payload", event.getJSONObject("payload").toString())
-                        },
-                        SQLiteDatabase.CONFLICT_IGNORE,
-                    )
-                if (inserted == -1L) continue
+                if (event.getLong("seq") <= appliedThrough) continue
                 when (event.getString("kind")) {
                     "profile.upsert" ->
                         db.update(
@@ -378,15 +359,11 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                             arrayOf(session.serverId, session.accountId),
                         )
                     "preset.deleted", "moment.hidden" ->
-                        db.delete(
-                            "entities",
-                            "server_id = ? AND account_id = ? AND kind = ? AND id = ?",
-                            arrayOf(
-                                session.serverId,
-                                session.accountId,
-                                event.getString("kind").substringBefore('.'),
-                                event.getString("entity_id"),
-                            ),
+                        saveEntity(
+                            session = session,
+                            kind = event.getString("kind").substringBefore('.'),
+                            id = event.getString("entity_id"),
+                            value = null,
                         )
                     "role.upsert",
                     "conversation.upsert",
@@ -412,7 +389,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             db.update(
                 "accounts",
                 ContentValues().apply {
-                    put("cursor", maxOf(cursor(session), page.getLong("cursor")))
+                    put("cursor", maxOf(appliedThrough, page.getLong("cursor")))
                 },
                 "server_id = ? AND account_id = ?",
                 arrayOf(session.serverId, session.accountId),

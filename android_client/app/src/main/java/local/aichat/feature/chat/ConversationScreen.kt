@@ -86,7 +86,7 @@ internal fun ConversationPage(
     model: AppViewModel,
     back: () -> Unit,
     profile: () -> Unit,
-    search: () -> Unit,
+    search: (() -> Unit)? = null,
     initialMessageId: String? = null,
     memberProfile: (String) -> Unit = {},
 ) {
@@ -160,10 +160,7 @@ internal fun ConversationPage(
             focusComposer = false
         }
     }
-    val messages =
-        remember(state.chat.messages, conversationId) {
-            state.chat.messages.filter { it.conversationId == conversationId }
-        }
+    val messages = state.chat.messagesByConversation[conversationId].orEmpty()
     val outbox =
         remember(state.chat.outbox, conversationId) {
             state.chat.outbox.filter { it.conversationId == conversationId }
@@ -185,7 +182,8 @@ internal fun ConversationPage(
     }
     val summary = state.chat.conversations.firstOrNull { it.id == conversationId }
     val latest = messages.lastOrNull()?.seq ?: 0L
-    fun send(asset: MediaAsset? = null, consumeDraft: Boolean = true) {
+    fun send(asset: MediaAsset? = null) {
+        val consumeDraft = asset == null
         val value = if (consumeDraft) draft else ChatDraft()
         val links =
             MessageLinks(
@@ -202,7 +200,7 @@ internal fun ConversationPage(
     }
     fun upload(kind: String, source: () -> MediaInput, settled: (Boolean) -> Unit = {}) {
         model.uploadMedia(kind, source, settled = settled) { asset ->
-            send(asset, consumeDraft = kind != "voice")
+            send(asset)
         }
     }
     fun togglePanel(next: ComposerPanel) {
@@ -245,14 +243,29 @@ internal fun ConversationPage(
             model.markRead(conversationId, latest)
     }
     Header(
-        title = if (group == null) target.title else "${target.title}(${participants.size + 1})",
+        title = target.title,
         back = back,
         subtitle =
             if (conversationId in state.typing && target.state == "active") "对方正在输入…" else null,
-        wideActions = true,
+        wideActions = search != null,
+        titleEnd = {
+            if (group != null) {
+                Text("(${participants.size + 1})", style = MaterialTheme.typography.titleMedium)
+            }
+            if (conversationId in state.alerts.muted) {
+                Icon(
+                    Icons.Outlined.NotificationsOff,
+                    contentDescription = "消息免打扰",
+                    modifier = Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
         actions = {
-            IconButton(onClick = search) {
-                Icon(Icons.Outlined.Search, contentDescription = "查找聊天记录")
+            if (search != null) {
+                IconButton(onClick = search) {
+                    Icon(Icons.Outlined.Search, contentDescription = "查找聊天记录")
+                }
             }
             IconButton(onClick = profile) {
                 Icon(
@@ -449,7 +462,7 @@ internal fun ConversationPage(
                 state.chat.stickers,
                 state.busy,
                 upload = { kind, source -> upload(kind, source) },
-                sendSticker = { send(it, consumeDraft = false) },
+                sendSticker = { send(it) },
             )
         }
     }

@@ -30,13 +30,18 @@ internal class MessageAlerts(private val preferences: SharedPreferences) {
             .apply()
     }
 
-    /** 只提示新发布的角色消息，补收一批时选择最后一条符合条件的消息。 */
-    fun latest(after: Long, chat: ChatData, settings: AlertSettings): MessageAlert? {
-        for (message in chat.messages.asReversed()) {
-            if (message.seq <= after) break
-            if (message.senderKind != "role" || message.conversationId in settings.muted) continue
-            val summary = chat.conversations.firstOrNull { it.id == message.conversationId }
-            if (summary?.state != "active") continue
+    /** 每个有新消息的会话提供一个候选，导航根据当前打开的会话选择提醒。 */
+    fun candidates(previous: ChatData, chat: ChatData, settings: AlertSettings): List<MessageAlert> =
+        chat.conversations.mapNotNull { summary ->
+            if (summary.state != "active" || summary.id in settings.muted) return@mapNotNull null
+            val current = chat.messagesByConversation[summary.id].orEmpty()
+            val before = previous.messagesByConversation[summary.id].orEmpty()
+            if (current === before) return@mapNotNull null
+            // 本地发送回执可先于其他会话补收，比较各会话角色消息的位置。
+            val after = before.asReversed().firstOrNull { it.senderKind == "role" }?.seq ?: 0L
+            val message = current.asReversed().asSequence()
+                .takeWhile { it.seq > maxOf(after, summary.readSeq) }
+                .firstOrNull { it.senderKind == "role" } ?: return@mapNotNull null
             val title = if (summary.roleId == null)
                 chat.groups.first { it.id == message.conversationId }.title
             else chat.friends.first { it.id == summary.roleId }.displayName
@@ -49,8 +54,6 @@ internal class MessageAlerts(private val preferences: SharedPreferences) {
                     else -> "收到新消息"
                 }
             }
-            return MessageAlert(message.id, message.conversationId, summary.roleId, title, text)
-        }
-        return null
-    }
+            message.seq to MessageAlert(message.id, message.conversationId, summary.roleId, title, text)
+        }.sortedByDescending { it.first }.map { it.second }
 }

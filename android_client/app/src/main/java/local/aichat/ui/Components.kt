@@ -59,6 +59,7 @@ internal fun Header(
     back: (() -> Unit)? = null,
     subtitle: String? = null,
     wideActions: Boolean = false,
+    titleEnd: (@Composable () -> Unit)? = null,
     actions: (@Composable () -> Unit)? = null,
 ) {
     val side = if (wideActions) 96.dp else 76.dp
@@ -77,13 +78,20 @@ internal fun Header(
             horizontalAlignment =
                 if (back == null) Alignment.Start else Alignment.CenterHorizontally,
         ) {
-            Text(
-                title,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    title,
+                    modifier = Modifier.weight(1f, fill = false),
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                titleEnd?.invoke()
+            }
             if (subtitle != null)
                 Text(
                     subtitle,

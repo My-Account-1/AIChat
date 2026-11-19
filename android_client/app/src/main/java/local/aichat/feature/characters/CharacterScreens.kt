@@ -452,21 +452,12 @@ private fun QuietTimeRow(
 internal fun FriendPage(
     state: AppState,
     friend: Friend,
-    model: AppViewModel,
     back: () -> Unit,
     chat: () -> Unit,
     edit: () -> Unit,
     memory: () -> Unit,
     commonGroups: () -> Unit,
 ) {
-    var confirmation by remember { mutableStateOf<JSONObject?>(null) }
-    var remaining by remember { mutableIntStateOf(0) }
-    LaunchedEffect(confirmation) {
-        while (remaining > 0) {
-            delay(1000)
-            remaining--
-        }
-    }
     Header("好友资料", back)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Row(
@@ -486,6 +477,10 @@ internal fun FriendPage(
             }
         }
         Spacer(Modifier.height(12.dp))
+        if (friend.state != "revoked") {
+            Box(Modifier.padding(horizontal = 24.dp)) { PrimaryButton("发消息", state.busy, true, chat) }
+            Spacer(Modifier.height(12.dp))
+        }
         SettingRow("添加时间", value = shortDate(friend.addedAt))
         val shared =
             state.chat.groups.filter { group ->
@@ -503,6 +498,28 @@ internal fun FriendPage(
         }
         SettingRow("记忆", click = memory)
         SettingRow("好友设置", click = edit)
+    }
+}
+
+@Composable
+internal fun FriendSettings(
+    state: AppState,
+    friend: Friend,
+    model: AppViewModel,
+    back: () -> Unit,
+    edit: () -> Unit,
+) {
+    var confirmation by remember { mutableStateOf<JSONObject?>(null) }
+    var remaining by remember { mutableIntStateOf(0) }
+    LaunchedEffect(confirmation) {
+        while (remaining > 0) {
+            delay(1000)
+            remaining--
+        }
+    }
+    Header("好友设置", back)
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        SettingRow("备注与角色配置", click = edit)
         SwitchRow(
             "消息免打扰",
             checked = friend.conversationId in state.alerts.muted,
@@ -514,8 +531,6 @@ internal fun FriendPage(
                 model.contact(friend.id, active = !it)
             }
         }
-        Spacer(Modifier.height(24.dp))
-        Box(Modifier.padding(horizontal = 24.dp)) { PrimaryButton("发消息", state.busy, true, chat) }
         Spacer(Modifier.height(18.dp))
         TextButton(
             onClick = {

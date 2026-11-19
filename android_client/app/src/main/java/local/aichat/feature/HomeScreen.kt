@@ -20,6 +20,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -141,9 +146,14 @@ internal fun HomePage(
             val groups = state.chat.groups.associateBy { it.id }
             val failedConversations =
                 state.chat.outbox.filter { it.status == "failed" }.map { it.conversationId }.toSet()
+            val pendingConversations = state.chat.outbox.map { it.conversationId }.toSet()
             val conversations =
                 state.chat.conversations
                     .filter { it.state !in listOf("revoked", "dissolved") }
+                    .filter {
+                        it.roleId == null || it.lastSeq > 0 || it.state == "inactive" ||
+                            it.id in state.chat.drafts || it.id in pendingConversations
+                    }
                     .sortedByDescending { it.lastAt }
             if (conversations.isEmpty()) EmptyFriends(add = add)
             else
@@ -152,6 +162,7 @@ internal fun HomePage(
                         val friend = friends[conversation.roleId]
                         val group = groups[conversation.id]
                         val title = group?.title ?: friend?.displayName ?: return@items
+                        val muted = conversation.id in state.alerts.muted
                         Row(
                             modifier =
                                 Modifier.fillMaxWidth()
@@ -167,7 +178,14 @@ internal fun HomePage(
                                 if (group != null)
                                     GroupAvatar(group.avatars(state.profile, friends))
                                 else Avatar(size = 48, imageData = friend?.avatar)
-                                if (conversation.unread > 0) {
+                                if (conversation.unread > 0 && muted) {
+                                    Box(
+                                        Modifier.align(Alignment.TopEnd).offset(x = 2.dp, y = (-2).dp)
+                                            .size(8.dp)
+                                            .background(MaterialTheme.colorScheme.error, RoundedCornerShape(50))
+                                            .semantics { contentDescription = "有未读消息" },
+                                    )
+                                } else if (conversation.unread > 0) {
                                     Text(
                                         text = if (conversation.unread > 99) "99+" else conversation.unread.toString(),
                                         modifier = Modifier.align(Alignment.TopEnd)
@@ -197,24 +215,44 @@ internal fun HomePage(
                                     )
                                 }
                                 Spacer(Modifier.height(3.dp))
-                                val draft = state.chat.drafts[conversation.id]?.text.orEmpty()
+                                val draft = state.chat.drafts[conversation.id]
                                 val failed = conversation.id in failedConversations
-                                Text(
-                                    when {
-                                        draft.isNotBlank() -> "[草稿] $draft"
-                                        failed -> "[发送失败]"
-                                        conversation.state == "inactive" ->
-                                            "[已停用] ${conversation.lastText}"
-                                        else -> conversation.lastText
-                                    },
-                                    fontSize = 13.sp,
-                                    color =
-                                        if (draft.isNotBlank() || failed)
-                                            MaterialTheme.colorScheme.error
-                                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                val pending = conversation.id in pendingConversations
+                                val draftText = draft?.text?.takeIf { it.isNotBlank() }
+                                    ?: if (draft?.reference != null) "引用消息" else null
+                                val colors = MaterialTheme.colorScheme
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = buildAnnotatedString {
+                                            when {
+                                                draftText != null -> {
+                                                    withStyle(SpanStyle(color = colors.error)) { append("[草稿] ") }
+                                                    append(draftText)
+                                                }
+                                                failed -> withStyle(SpanStyle(color = colors.error)) {
+                                                    append("[发送失败]")
+                                                }
+                                                pending -> append("[待发送]")
+                                                conversation.state == "inactive" ->
+                                                    append("[已停用] ${conversation.lastText}")
+                                                else -> append(conversation.lastText)
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        fontSize = 13.sp,
+                                        color = colors.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (muted) {
+                                        Icon(
+                                            Icons.Outlined.NotificationsOff,
+                                            contentDescription = "消息免打扰",
+                                            modifier = Modifier.padding(start = 8.dp).size(16.dp),
+                                            tint = colors.onSurfaceVariant,
+                                        )
+                                    }
+                                }
                             }
                         }
                         HorizontalDivider(

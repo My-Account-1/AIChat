@@ -34,9 +34,6 @@ data class MomentPost(
                     author = MomentPerson(it.getString("author_id"), it.getString("author_name")),
                     text = it.getString("text"),
                     replyTo = it.optionalString("reply_to_comment_id"),
-                    mentioned = it.getJSONArray("mentioned_ids").let { ids ->
-                        List(ids.length()) { index -> ids.getString(index) }
-                    },
                 )
             },
             audience = value.optJSONArray("audience")?.let { ids ->
@@ -53,7 +50,6 @@ data class MomentComment(
     val author: MomentPerson,
     val text: String,
     val replyTo: String?,
-    val mentioned: List<String>,
 )
 
 private inline fun <T> JSONArray.objects(read: (JSONObject) -> T): List<T> =
