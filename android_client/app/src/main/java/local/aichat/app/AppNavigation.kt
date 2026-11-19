@@ -11,6 +11,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.io.Serializable
 import java.util.UUID
 import local.aichat.feature.HomePage
+import local.aichat.feature.SearchPage
 import local.aichat.feature.TabBar
 import local.aichat.feature.accounts.*
 import local.aichat.feature.characters.*
@@ -38,6 +39,7 @@ private sealed interface Page : Serializable {
     data object NewGroup : Page
     data object Moments : Page
     data object PublishMoment : Page
+    data class Search(val contactsOnly: Boolean = false, val conversationId: String? = null) : Page
     data class Role(val id: String, val fromGroup: Boolean = false) : Page
     data class PrivateChat(val roleId: String, val anchor: String? = null) : Page
     data class GroupChat(val id: String, val anchor: String? = null) : Page
@@ -174,6 +176,17 @@ internal fun AppNavigation(model: AppViewModel) {
                                 createGroup = { push(Page.NewGroup) },
                                 openGroup = { push(Page.GroupChat(it)) },
                                 moments = { push(Page.Moments) },
+                                search = { push(Page.Search(contactsOnly = tab == 1)) },
+                            )
+                            is Page.Search -> SearchPage(
+                                state = state,
+                                contactsOnly = page.contactsOnly,
+                                conversationId = page.conversationId,
+                                back = ::back,
+                                openFriend = { push(Page.Role(it)) },
+                                openChat = { id, roleId, anchor ->
+                                    push(if (roleId == null) Page.GroupChat(id, anchor) else Page.PrivateChat(roleId, anchor))
+                                },
                             )
                             Page.Moments -> MomentsPage(
                                 state = state,
@@ -247,6 +260,7 @@ internal fun AppNavigation(model: AppViewModel) {
                                         remark = remark,
                                         roleId = page.entityId?.takeIf { page.kind == CharacterEditKind.EditRole },
                                         presetId = page.entityId?.takeIf { page.kind == CharacterEditKind.EditPreset },
+                                        requestId = entry.key,
                                         isPreset = page.kind.preset,
                                     ) { id ->
                                         if (stack.last().key == entry.key) {
@@ -283,7 +297,7 @@ internal fun AppNavigation(model: AppViewModel) {
                                 open = { push(Page.GroupChat(it)) },
                             )
                             Page.NewGroup -> SelectGroupMembers(state, group = null, back = ::back) { title, roles ->
-                                model.createGroup(title, roles) { id ->
+                                model.createGroup(requestId = entry.key, title = title, roles = roles) { id ->
                                     if (stack.last().key == entry.key) {
                                         back()
                                         push(Page.GroupChat(id))
@@ -310,6 +324,7 @@ internal fun AppNavigation(model: AppViewModel) {
                                 model = model,
                                 back = ::back,
                                 profile = { push(Page.GroupInfo(page.id)) },
+                                search = { push(Page.Search(conversationId = page.id)) },
                                 initialMessageId = page.anchor,
                                 memberProfile = { push(Page.Role(it, fromGroup = true)) },
                             )
@@ -335,6 +350,10 @@ internal fun AppNavigation(model: AppViewModel) {
                                 model = model,
                                 back = ::back,
                                 profile = { push(Page.Role(page.roleId)) },
+                                search = {
+                                    val friend = state.chat.friends.first { it.id == page.roleId }
+                                    push(Page.Search(conversationId = friend.conversationId))
+                                },
                                 initialMessageId = page.anchor,
                             )
                             Page.Server -> Unit

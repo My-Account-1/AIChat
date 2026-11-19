@@ -9,6 +9,9 @@ data class ChatDraft(
     val reference: String? = null,
     val mentions: List<DraftMention> = emptyList(),
 ) {
+    fun startsMention(value: String, at: Int): Boolean =
+        value.getOrNull(at) == '@' && text.getOrNull(at) != '@'
+
     fun edit(value: String): ChatDraft {
         if (value == text) return this
         val prefix = text.commonPrefixWith(value).length

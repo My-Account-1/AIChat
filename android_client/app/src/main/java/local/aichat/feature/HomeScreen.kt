@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
@@ -86,12 +87,18 @@ internal fun HomePage(
     createGroup: () -> Unit,
     openGroup: (String) -> Unit,
     moments: () -> Unit,
+    search: () -> Unit,
 ) {
     val titles = listOf("消息", "联系人", "发现", "我")
     var menu by remember { mutableStateOf(false) }
     Header(
         title = titles[tab],
         actions = {
+            if (tab == 0 || tab == 1) {
+                IconButton(onClick = search) {
+                    Icon(Icons.Outlined.Search, contentDescription = "搜索")
+                }
+            }
             when (tab) {
                 0 ->
                     Box {
@@ -156,20 +163,22 @@ internal fun HomePage(
                                     .padding(horizontal = 14.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            BadgedBox(
-                                badge = {
-                                    if (conversation.unread > 0)
-                                        Badge {
-                                            Text(
-                                                if (conversation.unread > 99) "99+"
-                                                else "${conversation.unread}"
-                                            )
-                                        }
-                                }
-                            ) {
+                            Box(Modifier.size(48.dp)) {
                                 if (group != null)
                                     GroupAvatar(group.avatars(state.profile, friends))
                                 else Avatar(size = 48, imageData = friend?.avatar)
+                                if (conversation.unread > 0) {
+                                    Text(
+                                        text = if (conversation.unread > 99) "99+" else conversation.unread.toString(),
+                                        modifier = Modifier.align(Alignment.TopEnd)
+                                            .offset(x = 3.dp, y = (-2).dp)
+                                            .background(MaterialTheme.colorScheme.error, RoundedCornerShape(12.dp))
+                                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                                        color = MaterialTheme.colorScheme.onError,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                    )
+                                }
                             }
                             Column(Modifier.weight(1f).padding(start = 14.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {

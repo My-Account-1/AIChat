@@ -1,5 +1,6 @@
 package local.aichat.feature.moments
 
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -47,6 +48,7 @@ import kotlinx.coroutines.withContext
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.data.Friend
+import local.aichat.data.MomentDraft
 import local.aichat.platform.mediaInput
 import local.aichat.ui.Avatar
 import local.aichat.ui.Header
@@ -59,12 +61,14 @@ internal fun PublishMomentPage(
     back: () -> Unit,
     saved: () -> Unit,
 ) {
-    var id by rememberSaveable { mutableStateOf(UUID.randomUUID().toString()) }
-    var text by rememberSaveable { mutableStateOf("") }
-    var photos by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
-    var choice by rememberSaveable { mutableStateOf<List<String>?>(null) }
+    val previous = state.momentDraft
+    var id by rememberSaveable { mutableStateOf(previous?.id ?: UUID.randomUUID().toString()) }
+    var text by rememberSaveable { mutableStateOf(previous?.text.orEmpty()) }
+    var photos by rememberSaveable { mutableStateOf(previous?.photos.orEmpty()) }
+    var choice by rememberSaveable { mutableStateOf(previous?.audience) }
     var showPeople by rememberSaveable { mutableStateOf(false) }
     var exit by rememberSaveable { mutableStateOf(false) }
+    var finishing by remember { mutableStateOf(false) }
     val resolver = LocalContext.current.contentResolver
     val friends = state.chat.friends.filter { it.state == "active" }
     val selected = choice?.intersect(friends.map(Friend::id).toSet())
@@ -82,10 +86,31 @@ internal fun PublishMomentPage(
         if (uri != null) changePhotos((photos + uri.toString()).distinct().take(9))
     }
     fun goBack() {
-        if (state.busy) return
+        if (state.busy || finishing) return
         if (showPeople) showPeople = false
-        else if (text.isNotBlank() || photos.isNotEmpty()) exit = true
+        else if (text.isNotBlank() || photos.isNotEmpty() || choice != null || previous != null) exit = true
         else back()
+    }
+    fun leave(keep: Boolean) {
+        if (keep) {
+            try {
+                for (location in photos) {
+                    resolver.takePersistableUriPermission(location.toUri(), Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            } catch (_: SecurityException) {
+                exit = false
+                model.showError("无法保留所选图片，请重新选择")
+                return
+            }
+        }
+        val draft = if (keep && (text.isNotBlank() || photos.isNotEmpty() || choice != null))
+            MomentDraft(id = id, text = text, photos = photos, audience = choice)
+        else null
+        finishing = true
+        model.saveMomentDraft(draft) { success ->
+            finishing = false
+            if (success) back() else exit = false
+        }
     }
     BackHandler { goBack() }
     if (showPeople) {
@@ -199,10 +224,10 @@ internal fun PublishMomentPage(
     }
     if (exit) {
         AlertDialog(
-            onDismissRequest = { exit = false },
-            title = { Text("放弃这条动态？") },
-            confirmButton = { TextButton(onClick = back) { Text("放弃") } },
-            dismissButton = { TextButton(onClick = { exit = false }) { Text("继续编辑") } },
+            onDismissRequest = { if (!finishing) exit = false },
+            title = { Text("保留当前内容？") },
+            confirmButton = { TextButton(onClick = { leave(true) }, enabled = !finishing) { Text("保留") } },
+            dismissButton = { TextButton(onClick = { leave(false) }, enabled = !finishing) { Text("不保留") } },
         )
     }
 }
@@ -298,35 +323,4 @@ private fun MomentPersonRow(friend: Friend, selected: Boolean, toggle: (Boolean)
         Text(friend.displayName, Modifier.weight(1f).padding(horizontal = 12.dp))
         Checkbox(checked = selected, onCheckedChange = null)
     }
-}
-
-@Composable
-internal fun MomentPeopleDialog(
-    title: String,
-    friends: List<Friend>,
-    initial: Collection<String>,
-    dismiss: () -> Unit,
-    confirm: (List<String>) -> Unit,
-) {
-    var ids by rememberSaveable { mutableStateOf(initial.toList()) }
-    AlertDialog(
-        onDismissRequest = dismiss,
-        title = { Text(title) },
-        text = {
-            if (friends.isEmpty()) Text("暂无可提及的好友")
-            else {
-                LazyColumn(Modifier.heightIn(max = 300.dp)) {
-                    items(friends, key = Friend::id) { friend ->
-                        MomentPersonRow(friend, friend.id in ids) { checked ->
-                            ids = if (checked) ids + friend.id else ids - friend.id
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = { confirm(ids) }) { Text("完成") }
-        },
-        dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
-    )
 }

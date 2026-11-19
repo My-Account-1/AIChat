@@ -58,8 +58,10 @@ internal fun Header(
     title: String,
     back: (() -> Unit)? = null,
     subtitle: String? = null,
+    wideActions: Boolean = false,
     actions: (@Composable () -> Unit)? = null,
 ) {
+    val side = if (wideActions) 96.dp else 76.dp
     Box(
         modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).background(MaterialTheme.colorScheme.background),
     ) {
@@ -69,8 +71,8 @@ internal fun Header(
             }
         Column(
             Modifier.align(Alignment.Center).fillMaxWidth().padding(
-                start = if (back == null) 18.dp else 76.dp,
-                end = if (back != null) 76.dp else 64.dp,
+                start = if (back == null) 18.dp else side,
+                end = if (back != null || wideActions) side else 64.dp,
             ),
             horizontalAlignment =
                 if (back == null) Alignment.Start else Alignment.CenterHorizontally,

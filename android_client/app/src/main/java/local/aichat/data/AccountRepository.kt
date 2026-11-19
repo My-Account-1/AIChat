@@ -1,5 +1,6 @@
 package local.aichat.data
 
+import java.io.IOException
 import java.net.URI
 import java.net.URISyntaxException
 import org.json.JSONObject
@@ -100,6 +101,15 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         } while (page.getBoolean("has_more"))
     }
 
+    /** 写操作已获确认，实时连接仍会补收暂时取不到的事件。 */
+    fun pullAfterWrite() {
+        try {
+            pullEvents()
+        } catch (_: IOException) {
+            // 保留已确认的写入结果，由连接重试推进游标。
+        }
+    }
+
     fun update(changes: JSONObject) {
         val current = session!!
         remote.request(
@@ -109,7 +119,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
             method = "PATCH",
             body = changes,
         )
-        pullEvents()
+        pullAfterWrite()
     }
 
     fun logout() {

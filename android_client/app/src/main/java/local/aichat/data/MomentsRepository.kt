@@ -1,5 +1,7 @@
 package local.aichat.data
 
+import android.content.SharedPreferences
+import java.io.IOException
 import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
@@ -8,10 +10,27 @@ import org.json.JSONObject
 internal class MomentsRepository(
     private val accounts: AccountRepository,
     private val media: MediaRepository,
+    private val drafts: SharedPreferences,
 ) {
+    private fun draftKey(session: Session) = session.serverId + ":" + session.accountId
+
+    fun draft(session: Session): MomentDraft? =
+        drafts.getString(draftKey(session), null)?.let(MomentDraft::decode)
+
+    fun saveDraft(session: Session, draft: MomentDraft?) {
+        val key = draftKey(session)
+        val editor = drafts.edit()
+        if (draft == null) editor.remove(key) else editor.putString(key, draft.encode())
+        if (!editor.commit()) throw IOException("草稿保存失败")
+    }
+
+    fun clearPublishedDraft(session: Session) {
+        drafts.edit().remove(draftKey(session)).apply()
+    }
+
     private fun write(path: String, method: String, body: JSONObject) {
         accounts.command(path = path, method = method, body = body)
-        accounts.pullEvents()
+        accounts.pullAfterWrite()
     }
 
     fun publish(id: String, text: String, audience: Set<String>?, images: List<Pair<String, () -> MediaInput>>) {

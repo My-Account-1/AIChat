@@ -76,7 +76,7 @@ internal fun ChatMediaPanels(
                         files.launch(arrayOf("*/*"))
                     },
                 )
-                Row(Modifier.fillMaxWidth().height(208.dp).padding(start = 16.dp, top = 26.dp)) {
+                Row(Modifier.fillMaxWidth().padding(start = 16.dp, top = 16.dp, bottom = 20.dp)) {
                     actions.forEach { item ->
                         Column(
                             Modifier.width(82.dp).clickable(enabled = !busy, role = Role.Button, onClick = item.select),

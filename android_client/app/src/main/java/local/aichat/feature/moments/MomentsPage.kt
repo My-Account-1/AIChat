@@ -17,6 +17,7 @@ import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,6 +47,8 @@ internal fun MomentsPage(
     publish: () -> Unit,
     openAuthor: (String) -> Unit,
 ) {
+    val commentDrafts = rememberSaveableStateHolder()
+    var actionPost by remember { mutableStateOf<String?>(null) }
     var commentPost by rememberSaveable { mutableStateOf<String?>(null) }
     var replyTo by rememberSaveable { mutableStateOf<String?>(null) }
     var previewPost by rememberSaveable { mutableStateOf<String?>(null) }
@@ -71,8 +74,15 @@ internal fun MomentsPage(
             model.showError("这条动态或评论已不可见")
         }
     }
-    BackHandler(enabled = commentAvailable) { closeComment() }
-    Header(title = "朋友圈", back = { if (commentAvailable) closeComment() else back() }) {
+    fun goBack() {
+        when {
+            commentAvailable -> closeComment()
+            actionPost != null -> actionPost = null
+            else -> back()
+        }
+    }
+    BackHandler(enabled = commentAvailable || actionPost != null) { goBack() }
+    Header(title = "朋友圈", back = ::goBack) {
         IconButton(onClick = publish, enabled = !state.busy) {
             Icon(Icons.Outlined.CameraAlt, contentDescription = "发布动态")
         }
@@ -109,14 +119,19 @@ internal fun MomentsPage(
                     avatar = if (item.author.id == profile.id) profile.avatar else friends[item.author.id]?.avatar,
                     model = model,
                     enabled = !state.busy,
-                    mentionName = { friends[it]?.takeIf { friend -> friend.state == "active" }?.displayName },
+                    actionsOpen = actionPost == item.id,
+                    toggleActions = { actionPost = if (actionPost == item.id) null else item.id },
                     openAuthor = { openAuthor(item.author.id) },
                     preview = {
                         previewPost = item.id
                         previewId = it.id
                     },
-                    like = { model.momentLike(item.id, !item.liked) },
+                    like = {
+                        actionPost = null
+                        model.momentLike(item.id, !item.liked)
+                    },
                     comment = { id ->
+                        actionPost = null
                         replyTo = id
                         commentPost = item.id
                     },
@@ -125,7 +140,8 @@ internal fun MomentsPage(
             }
         }
         if (post != null && commentAvailable) {
-            key(post.id, replyTo) {
+            val targetKey = post.id + ":" + replyTo.orEmpty()
+            commentDrafts.SaveableStateProvider(targetKey) {
                 MomentCommentBar(
                     postId = post.id,
                     target = parent?.let { personName(it.author) },
@@ -133,7 +149,10 @@ internal fun MomentsPage(
                     model = model,
                     busy = state.busy,
                     send = { id, text, mentions ->
-                        model.momentComment(post.id, id, text, parent?.id, mentions) { closeComment() }
+                        model.momentComment(post.id, id, text, parent?.id, mentions) {
+                            commentDrafts.removeState(targetKey)
+                            closeComment()
+                        }
                     },
                 )
             }
@@ -167,7 +186,8 @@ private fun MomentCard(
     avatar: String?,
     model: AppViewModel,
     enabled: Boolean,
-    mentionName: (String) -> String?,
+    actionsOpen: Boolean,
+    toggleActions: () -> Unit,
     openAuthor: () -> Unit,
     preview: (MediaAsset) -> Unit,
     like: () -> Unit,
@@ -192,7 +212,7 @@ private fun MomentCard(
                 MomentPhotos(assets = post.images, model = model, preview = preview)
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Row(
+                if (!actionsOpen) Row(
                     Modifier.weight(1f),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -204,39 +224,67 @@ private fun MomentCard(
                             modifier = Modifier.size(14.dp), tint = colors.onSurfaceVariant)
                     }
                 }
-                MomentActions(liked = post.liked, enabled = enabled, like = like, comment = { comment(null) })
+                if (actionsOpen) Spacer(Modifier.weight(1f))
+                MomentActions(
+                    liked = post.liked,
+                    enabled = enabled,
+                    expanded = actionsOpen,
+                    toggle = toggleActions,
+                    like = like,
+                    comment = { comment(null) },
+                )
             }
             if (post.likes.isNotEmpty() || post.comments.isNotEmpty()) {
-                MomentInteractions(post, authorName, mentionName, enabled, comment)
+                MomentInteractions(post, authorName, enabled, comment)
             }
         }
     }
 }
 
 @Composable
-private fun MomentActions(liked: Boolean, enabled: Boolean, like: () -> Unit, comment: () -> Unit) {
-    var menu by remember { mutableStateOf(false) }
-    Box {
-        IconButton(onClick = { menu = true }, enabled = enabled) {
-            Box(
-                Modifier.size(width = 36.dp, height = 27.dp)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(5.dp)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(Icons.Outlined.MoreHoriz, "动态操作", tint = MaterialTheme.colorScheme.tertiary)
+private fun MomentActions(
+    liked: Boolean,
+    enabled: Boolean,
+    expanded: Boolean,
+    toggle: () -> Unit,
+    like: () -> Unit,
+    comment: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    if (expanded) {
+        Surface(shape = RoundedCornerShape(7.dp), color = colors.inverseSurface, contentColor = colors.inverseOnSurface) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                val buttonColors = ButtonDefaults.textButtonColors(contentColor = colors.inverseOnSurface)
+                TextButton(
+                    onClick = like,
+                    enabled = enabled,
+                    colors = buttonColors,
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                ) {
+                    Icon(if (liked) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder, null, Modifier.size(19.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text(if (liked) "取消点赞" else "点赞", maxLines = 1)
+                }
+                TextButton(
+                    onClick = comment,
+                    enabled = enabled,
+                    colors = buttonColors,
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                ) {
+                    Icon(Icons.Outlined.ChatBubbleOutline, null, Modifier.size(19.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("评论", maxLines = 1)
+                }
             }
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(
-                text = { Text(if (liked) "取消点赞" else "点赞") },
-                leadingIcon = { Icon(if (liked) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder, null) },
-                onClick = { menu = false; like() },
-            )
-            DropdownMenuItem(
-                text = { Text("评论") },
-                leadingIcon = { Icon(Icons.Outlined.ChatBubbleOutline, null) },
-                onClick = { menu = false; comment() },
-            )
+    }
+    IconButton(onClick = toggle, enabled = enabled) {
+        Box(
+            Modifier.size(width = 36.dp, height = 27.dp)
+                .background(colors.surfaceContainerHigh, RoundedCornerShape(5.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Outlined.MoreHoriz, "动态操作", tint = colors.tertiary)
         }
     }
 }
@@ -245,7 +293,6 @@ private fun MomentActions(liked: Boolean, enabled: Boolean, like: () -> Unit, co
 private fun MomentInteractions(
     post: MomentPost,
     authorName: (MomentPerson) -> String,
-    mentionName: (String) -> String?,
     enabled: Boolean,
     comment: (String) -> Unit,
 ) {
@@ -271,9 +318,6 @@ private fun MomentInteractions(
                     withStyle(who) { append(authorName(comments.getValue(target).author)) }
                 }
                 append("：")
-                for (name in row.mentioned.mapNotNull(mentionName)) {
-                    withStyle(who) { append("@$name ") }
-                }
                 append(row.text)
             }
             Box(

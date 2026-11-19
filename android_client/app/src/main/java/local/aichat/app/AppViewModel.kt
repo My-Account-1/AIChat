@@ -28,6 +28,7 @@ data class AppState(
     val connected: Boolean = false,
     val error: String? = null,
     val chat: ChatData = ChatData(),
+    val momentDraft: MomentDraft? = null,
     val typing: Set<String> = emptySet(),
 )
 
@@ -38,7 +39,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val chats = ChatRepository(accounts = accounts)
     private val memory = MemoryRepository(accounts = accounts)
     private val media = MediaRepository(accounts, File(application.cacheDir, "attachments"), remote)
-    private val moments = MomentsRepository(accounts = accounts, media = media)
+    private val moments = MomentsRepository(
+        accounts = accounts,
+        media = media,
+        drafts = application.getSharedPreferences("moment_drafts", Application.MODE_PRIVATE),
+    )
     private val guard = Mutex()
     private val projection = Mutex()
     private val localWrites = Channel<suspend () -> Unit>(Channel.UNLIMITED)
@@ -62,13 +67,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun refresh() =
         projection.withLock {
             val session = accounts.session
-            val (profile, address, chat) =
+            val (profile, address, data) =
                 withContext(Dispatchers.IO) {
                     accounts.local.readProjection {
                         Triple(
                             session?.let(accounts.local::cache)?.profile,
                             accounts.local.address,
-                            chats.cached(session),
+                            chats.cached(session) to session?.let(moments::draft),
                         )
                     }
                 }
@@ -80,7 +85,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     identityKey = identity(session),
                     profile = profile,
                     address = address,
-                    chat = chat,
+                    chat = data.first,
+                    momentDraft = data.second,
                 )
             }
         }
@@ -216,6 +222,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         remark: String,
         roleId: String?,
         presetId: String?,
+        requestId: String,
         isPreset: Boolean,
         saved: (String) -> Unit,
     ) {
@@ -225,14 +232,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 val path =
                     if (isPreset) "/v1/presets" + (presetId?.let { "/$it" } ?: "")
                     else "/v1/roles" + (roleId?.let { "/$it" } ?: "")
-                val method = if (roleId != null || presetId != null) "PUT" else "POST"
-                result =
-                    chats.command(
-                        path,
-                        method,
-                        if (isPreset) config
-                        else JSONObject().put("config", config).put("remark", remark),
+                val body = if (isPreset) JSONObject(config.toString())
+                    else JSONObject().put("config", config).put("remark", remark)
+                result = if (roleId != null || presetId != null) {
+                    chats.command(path = path, method = "PUT", body = body)
+                } else {
+                    chats.create(
+                        path = path,
+                        kind = if (isPreset) "preset" else "role",
+                        body = body.put("id", requestId),
                     )
+                }
             },
             completed = { saved(result.getString("id")) },
         )
@@ -339,18 +349,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun flushMessages() {
-        if (sending?.isActive == true) return
+        if (!foreground || sending?.isActive == true) return
         val session = accounts.session ?: return
         sending =
             viewModelScope.launch {
+                var failures = 0
                 try {
-                    withContext(Dispatchers.IO) {
-                        guard.withLock { if (accounts.session == session) chats.flushOutbox() }
+                    while (foreground && accounts.session == session) {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                guard.withLock { if (accounts.session == session) chats.flushOutbox() }
+                            }
+                            break
+                        } catch (error: IOException) {
+                            if (error is ApiException && error.status == 401) {
+                                failed(error, session)
+                                break
+                            }
+                            refresh()
+                            failures = (failures + 1).coerceAtMost(5)
+                            delay(retryDelay(failures))
+                        }
                     }
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (error: IOException) {
-                    if (error is ApiException && error.status == 401) failed(error, session)
                 } finally {
                     sending = null
                     refresh()
@@ -383,6 +403,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun retryReply(conversationId: String) =
         action(block = { chats.command("/v1/conversations/$conversationId/retry", "POST") })
 
+    fun saveMomentDraft(draft: MomentDraft?, settled: (Boolean) -> Unit) {
+        val session = checkNotNull(accounts.session)
+        localWrites.trySend {
+            try {
+                withContext(Dispatchers.IO) { moments.saveDraft(session, draft) }
+                refresh()
+                settled(true)
+            } catch (error: IOException) {
+                showError(error.message ?: "草稿保存失败")
+                settled(false)
+            }
+        }
+    }
+
     fun publishMoment(
         id: String,
         text: String,
@@ -390,7 +424,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         images: List<Pair<String, () -> MediaInput>>,
         saved: () -> Unit,
     ) = action(
-        block = { moments.publish(id = id, text = text, audience = audience, images = images) },
+        block = {
+            moments.publish(id = id, text = text, audience = audience, images = images)
+            moments.clearPublishedDraft(checkNotNull(accounts.session))
+        },
         completed = saved,
     )
 
@@ -412,16 +449,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun momentMentionable(postId: String): Set<String> =
         withContext(Dispatchers.IO) { moments.mentionable(postId) }
 
-    fun createGroup(title: String, roles: Set<String>, saved: (String) -> Unit) {
+    fun createGroup(requestId: String, title: String, roles: Set<String>, saved: (String) -> Unit) {
         var groupId = ""
         action(
             block = {
                 groupId =
                     chats
-                        .command(
-                            "/v1/groups",
-                            "POST",
-                            JSONObject()
+                        .create(
+                            path = "/v1/groups",
+                            kind = "group",
+                            body = JSONObject()
+                                .put("id", requestId)
                                 .put("title", title)
                                 .put("role_ids", JSONArray(roles.toList())),
                         )
@@ -547,6 +585,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         flushMessages()
     }
 
+    private fun retryDelay(failures: Int) =
+        (1000L shl failures).coerceAtMost(30_000L) + Random.nextLong(0, 700)
+
     private fun startConnection() {
         if (
             !foreground ||
@@ -580,7 +621,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         mutable.update { it.copy(connected = false, typing = emptySet()) }
                         failures = (failures + 1).coerceAtMost(5)
-                        delay((1000L shl failures).coerceAtMost(30000L) + Random.nextLong(0, 700))
+                        delay(retryDelay(failures))
                     } catch (error: IllegalArgumentException) {
                         failed(error, connectionLost = true)
                         break

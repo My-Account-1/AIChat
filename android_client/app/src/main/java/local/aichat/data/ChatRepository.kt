@@ -1,6 +1,5 @@
 package local.aichat.data
 
-import java.io.IOException
 import org.json.JSONObject
 
 /** 聊天指令与离线待发送事实在账号连接之上协作。 */
@@ -40,7 +39,16 @@ class ChatRepository(private val accounts: AccountRepository) {
 
     fun command(path: String, method: String, body: JSONObject? = null): JSONObject {
         val result = accounts.command(path, method, body)
-        accounts.pullEvents()
+        accounts.pullAfterWrite()
+        return result
+    }
+
+    /** 创建回执先落入本地投影，打开新资料页时可以直接读取。 */
+    fun create(path: String, kind: String, body: JSONObject): JSONObject {
+        val session = checkNotNull(accounts.session)
+        val result = accounts.command(path = path, method = "POST", body = body)
+        local.saveEntity(session, kind, result.getString("id"), result)
+        accounts.pullAfterWrite()
         return result
     }
 
@@ -57,9 +65,12 @@ class ChatRepository(private val accounts: AccountRepository) {
                                 JSONObject().put("id", message.id).put("text", message.text)
                             ),
                     )
-                } catch (error: IOException) {
+                } catch (error: ApiException) {
+                    if (error.status == 401 || error.status in 500..599 ||
+                        error.status in listOf(408, 425, 429)
+                    ) throw error
                     local.outboxStatus(session, message.id, "failed")
-                    throw error
+                    continue
                 }
             local.confirmSent(session, confirmed)
         }

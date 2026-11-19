@@ -10,6 +10,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AlternateEmail
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -19,14 +20,25 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.io.IOException
 import java.util.UUID
 import local.aichat.app.AppViewModel
 import local.aichat.data.ApiException
+import local.aichat.data.ChatDraft
 import local.aichat.data.Friend
+import local.aichat.ui.MentionPicker
+import org.json.JSONObject
+
+private const val CommentLimit = 4000
+private val DraftSaver = listSaver(
+    save = { draft: ChatDraft -> listOf(draft.text, draft.links().toString()) },
+    restore = { ChatDraft.from(it[0], JSONObject(it[1])) },
+)
 
 @Composable
 internal fun MomentCommentBar(
@@ -37,42 +49,48 @@ internal fun MomentCommentBar(
     busy: Boolean,
     send: (String, String, Set<String>) -> Unit,
 ) {
-    var text by rememberSaveable { mutableStateOf("") }
-    var mentions by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
-    var pick by rememberSaveable { mutableStateOf(false) }
+    var draft by rememberSaveable(stateSaver = DraftSaver) { mutableStateOf(ChatDraft()) }
+    var editor by rememberSaveable(stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(draft.text, TextRange(draft.text.length)))
+    }
+    var pick by remember { mutableStateOf(false) }
     var id by rememberSaveable { mutableStateOf(UUID.randomUUID().toString()) }
     var eligible by remember { mutableStateOf<Set<String>?>(null) }
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = remember { FocusRequester() }
     val colors = MaterialTheme.colorScheme
-    val selected = friends.filter { it.id in mentions }
     val label = target?.let { "回复 $it" } ?: "写评论"
-    val canSend = !busy && text.isNotBlank() && !pick
+    val canSend = !busy && draft.text.isNotBlank() && !pick
+
     fun submit() {
-        if (canSend) send(id, text.trim(), selected.map(Friend::id).toSet())
+        if (canSend) send(id, draft.text.trim(), draft.mentions.map { it.roleId }.toSet())
     }
+
+    fun chooseMention() {
+        eligible = null
+        keyboard?.hide()
+        pick = true
+    }
+
     LaunchedEffect(pick, postId) {
-        if (pick) {
+        if (!pick) {
+            focus.requestFocus()
+            keyboard?.show()
+        } else {
             try {
                 eligible = model.momentMentionable(postId)
             } catch (error: IOException) {
                 model.showError((error as? ApiException)?.message ?: "暂时无法读取可提及的好友")
                 pick = false
             }
-        } else {
-            focus.requestFocus()
-            keyboard?.show()
         }
     }
     HorizontalDivider()
-    Column(
-        Modifier.fillMaxWidth().background(colors.surfaceContainer)
-            .padding(horizontal = 8.dp, vertical = 5.dp),
-    ) {
-        if (selected.isNotEmpty()) {
+    Column(Modifier.fillMaxWidth().background(colors.surfaceContainer).padding(horizontal = 8.dp, vertical = 6.dp)) {
+        if (target != null) {
             Text(
-                selected.joinToString("  ") { "@${it.displayName}" },
-                modifier = Modifier.padding(start = 8.dp, top = 3.dp),
+                label,
+                modifier = Modifier.padding(start = 8.dp, bottom = 4.dp),
                 color = colors.tertiary,
                 style = MaterialTheme.typography.bodySmall,
                 maxLines = 1,
@@ -81,14 +99,22 @@ internal fun MomentCommentBar(
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             BasicTextField(
-                value = text,
-                onValueChange = {
-                    text = it.take(4000)
-                    id = UUID.randomUUID().toString()
+                value = editor,
+                onValueChange = { value ->
+                    if (value.text.length <= CommentLimit) {
+                        editor = value
+                        if (value.text != draft.text) {
+                            val at = value.selection.start - 1
+                            if (friends.isNotEmpty() && value.selection.collapsed && draft.startsMention(value.text, at)) {
+                                chooseMention()
+                            }
+                            draft = draft.edit(value.text)
+                            id = UUID.randomUUID().toString()
+                        }
+                    }
                 },
                 enabled = !busy,
-                modifier = Modifier.weight(1f).focusRequester(focus)
-                    .semantics { contentDescription = label },
+                modifier = Modifier.weight(1f).focusRequester(focus).semantics { contentDescription = label },
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
                 cursorBrush = SolidColor(colors.primary),
                 minLines = 1,
@@ -102,18 +128,13 @@ internal fun MomentCommentBar(
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         contentAlignment = Alignment.CenterStart,
                     ) {
-                        if (text.isEmpty()) {
-                            Text(label, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
+                        if (draft.text.isEmpty()) Text(label, color = colors.onSurfaceVariant, maxLines = 1)
                         field()
                     }
                 },
             )
             if (friends.isNotEmpty()) {
-                IconButton(
-                    onClick = { eligible = null; keyboard?.hide(); pick = true },
-                    enabled = !busy && !pick,
-                ) {
+                IconButton(onClick = ::chooseMention, enabled = !busy && !pick) {
                     if (pick && eligible == null) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                     else Icon(Icons.Outlined.AlternateEmail, contentDescription = "提及好友")
                 }
@@ -123,14 +144,24 @@ internal fun MomentCommentBar(
     }
     val allowed = eligible
     if (pick && allowed != null) {
-        MomentPeopleDialog(
+        MentionPicker(
             title = "提及好友",
             friends = friends.filter { it.id in allowed },
-            initial = mentions.filter { it in allowed },
+            name = Friend::displayName,
             dismiss = { pick = false },
-            confirm = {
-                mentions = it
-                id = UUID.randomUUID().toString()
+            select = { friend ->
+                val updated = draft.mention(
+                    roleId = friend.id,
+                    name = friend.displayName,
+                    start = editor.selection.min,
+                    end = editor.selection.max,
+                    maxLength = CommentLimit,
+                )
+                if (updated != draft) {
+                    draft = updated
+                    editor = TextFieldValue(updated.text, TextRange(updated.mentions.last().end + 1))
+                    id = UUID.randomUUID().toString()
+                }
                 pick = false
             },
         )

@@ -5,7 +5,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
@@ -87,6 +86,7 @@ internal fun ConversationPage(
     model: AppViewModel,
     back: () -> Unit,
     profile: () -> Unit,
+    search: () -> Unit,
     initialMessageId: String? = null,
     memberProfile: (String) -> Unit = {},
 ) {
@@ -249,7 +249,11 @@ internal fun ConversationPage(
         back = back,
         subtitle =
             if (conversationId in state.typing && target.state == "active") "对方正在输入…" else null,
+        wideActions = true,
         actions = {
+            IconButton(onClick = search) {
+                Icon(Icons.Outlined.Search, contentDescription = "查找聊天记录")
+            }
             IconButton(onClick = profile) {
                 Icon(
                     Icons.Outlined.MoreHoriz,
@@ -428,8 +432,7 @@ internal fun ConversationPage(
                             if (
                                 participants.isNotEmpty() &&
                                     value.selection.collapsed &&
-                                    value.text.getOrNull(at) == '@' &&
-                                    draft.text.getOrNull(at) != '@'
+                                    draft.startsMention(value.text, at)
                             )
                                 mentionPicker = true
                             edit(draft.edit(value.text))
@@ -452,30 +455,15 @@ internal fun ConversationPage(
     }
     previewAsset?.let { asset -> ImagePreview(asset, model) { previewAsset = null } }
     if (mentionPicker && group != null) {
-        AlertDialog(
-            onDismissRequest = { mentionPicker = false },
-            title = { Text("提及成员") },
-            text = {
-                LazyColumn(Modifier.heightIn(max = 300.dp)) {
-                    items(participants, key = { it.id }) { member ->
-                        Row(
-                            Modifier.fillMaxWidth()
-                                .heightIn(min = 52.dp)
-                                .clickable {
-                                    mention(member, group)
-                                    mentionPicker = false
-                                }
-                                .padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Avatar(size = 34, imageData = member.avatar)
-                            Spacer(Modifier.width(12.dp))
-                            Text(group.groupName(member))
-                        }
-                    }
-                }
+        MentionPicker(
+            title = "提及成员",
+            friends = participants,
+            name = group::groupName,
+            dismiss = { mentionPicker = false },
+            select = {
+                mention(it, group)
+                mentionPicker = false
             },
-            confirmButton = { TextButton(onClick = { mentionPicker = false }) { Text("取消") } },
         )
     }
     actionMessage?.let { message ->

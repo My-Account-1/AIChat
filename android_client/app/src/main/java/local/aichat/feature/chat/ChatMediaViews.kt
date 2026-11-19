@@ -231,6 +231,15 @@ private fun FileMessage(asset: MediaAsset, model: AppViewModel) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var opening by remember(asset.id) { mutableStateOf(false) }
+    val fileType = when (asset.name.substringAfterLast('.', "").lowercase()) {
+        "doc", "docx" -> "DOC"
+        "xls", "xlsx", "csv" -> "表格"
+        "ppt", "pptx" -> "PPT"
+        "pdf" -> "PDF"
+        "txt", "md" -> "文本"
+        "zip", "rar", "7z" -> "压缩"
+        else -> null
+    }
     Row(
         Modifier.widthIn(max = 236.dp).heightIn(min = 52.dp).clickable(enabled = !opening) {
             opening = true
@@ -280,6 +289,19 @@ private fun FileMessage(asset: MediaAsset, model: AppViewModel) {
         Box(Modifier.size(34.dp), contentAlignment = Alignment.Center) {
             if (opening) {
                 CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+            } else if (fileType != null) {
+                val colors = MaterialTheme.colorScheme
+                Box(
+                    Modifier.fillMaxSize().background(colors.tertiaryContainer, RoundedCornerShape(6.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        fileType,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onTertiaryContainer,
+                        maxLines = 1,
+                    )
+                }
             } else {
                 Icon(
                     Icons.AutoMirrored.Outlined.InsertDriveFile,

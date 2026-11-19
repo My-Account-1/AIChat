@@ -98,7 +98,7 @@ class MediaRepository(
         }
         val asset =
             MediaAsset.from(remote.upload(uploader, id, kind, input))
-        if (kind == "sticker") accounts.pullEvents()
+        if (kind == "sticker") accounts.pullAfterWrite()
         return asset
     }
 

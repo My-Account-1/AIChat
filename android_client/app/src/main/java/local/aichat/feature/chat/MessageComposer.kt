@@ -90,7 +90,7 @@ internal fun MessageComposer(
                 contentDescription = if (panel == ComposerPanel.Stickers) "关闭表情" else "表情",
             )
         }
-        if (voice == null && value.text.isNotBlank() && panel != ComposerPanel.Attachments)
+        if (voice == null && value.text.isNotBlank() && !busy)
             Button(
                 onClick = send,
                 enabled = !busy,
@@ -100,15 +100,15 @@ internal fun MessageComposer(
                     ButtonDefaults.buttonColors(
                         disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant
                     ),
-                contentPadding = PaddingValues(horizontal = 14.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp),
             ) {
-                Text("发送")
+                Text("发送", maxLines = 1)
             }
         if (busy) {
             Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
             }
-        } else if (voice != null || value.text.isBlank() || panel == ComposerPanel.Attachments) {
+        } else {
             IconButton(onClick = attach) {
                 Icon(Icons.Outlined.AddCircleOutline, contentDescription = "附件")
             }
