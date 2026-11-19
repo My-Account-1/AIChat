@@ -11,6 +11,7 @@ data class AlertSettings(
 /** 提醒使用稳定会话身份定位页面，文本已按预览偏好生成。 */
 data class MessageAlert(
     val messageId: String,
+    val sequence: Long,
     val conversationId: String,
     val roleId: String?,
     val title: String,
@@ -54,6 +55,13 @@ internal class MessageAlerts(private val preferences: SharedPreferences) {
                     else -> "收到新消息"
                 }
             }
-            message.seq to MessageAlert(message.id, message.conversationId, summary.roleId, title, text)
-        }.sortedByDescending { it.first }.map { it.second }
+            MessageAlert(
+                messageId = message.id,
+                sequence = message.seq,
+                conversationId = summary.id,
+                roleId = summary.roleId,
+                title = if (settings.preview) title else "AIChat",
+                text = text,
+            )
+        }.sortedByDescending(MessageAlert::sequence)
 }

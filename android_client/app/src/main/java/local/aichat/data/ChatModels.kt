@@ -18,6 +18,11 @@ data class Friend(
     val displayName: String
         get() = remark.ifBlank { nickname }
 
+    fun matchesName(term: String, groupName: String = ""): Boolean =
+        displayName.contains(term, ignoreCase = true) ||
+            nickname.contains(term, ignoreCase = true) ||
+            groupName.contains(term, ignoreCase = true)
+
     val avatar: String?
         get() = if (config.isNull("avatar")) null else config.getString("avatar")
 

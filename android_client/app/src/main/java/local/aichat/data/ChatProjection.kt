@@ -53,9 +53,16 @@ internal class ChatProjection(private val store: LocalStore) {
         val result = current.toMutableMap()
         val messages = changes.map { ChatMessage.from(checkNotNull(it.value)) }
         for ((conversation, delta) in messages.groupBy(ChatMessage::conversationId)) {
-            val byId = current[conversation].orEmpty().associateBy(ChatMessage::id).toMutableMap()
-            delta.associateByTo(byId, ChatMessage::id)
-            result[conversation] = byId.values.sortedBy(ChatMessage::seq)
+            val previous = current[conversation].orEmpty()
+            val ordered = delta.sortedBy(ChatMessage::seq)
+            result[conversation] = if (previous.isEmpty() || previous.last().seq < ordered.first().seq) {
+                previous + ordered
+            } else {
+                // 旧消息的媒体状态补收时按原序号替换。
+                val byId = previous.associateBy(ChatMessage::id).toMutableMap()
+                ordered.associateByTo(byId, ChatMessage::id)
+                byId.values.sortedBy(ChatMessage::seq)
+            }
         }
         return result
     }

@@ -6,9 +6,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.io.Serializable
 import java.util.UUID
@@ -25,6 +23,7 @@ import local.aichat.feature.groups.SelectGroupMembers
 import local.aichat.feature.memory.MemoryScreen
 import local.aichat.feature.moments.MomentsPage
 import local.aichat.feature.moments.PublishMomentPage
+import local.aichat.platform.MessageDestination
 import local.aichat.ui.ChatTheme
 import org.json.JSONObject
 
@@ -84,14 +83,19 @@ private sealed interface Page : Serializable {
 private data class Entry(val page: Page, val key: String = UUID.randomUUID().toString()) : Serializable
 
 @Composable
-internal fun AppNavigation(model: AppViewModel) {
+internal fun AppNavigation(
+    model: AppViewModel,
+    notificationDestination: MessageDestination?,
+    clearDestination: () -> Unit,
+    requestNotifications: () -> Unit,
+    notificationSettings: () -> Unit,
+) {
     val state by model.state.collectAsStateWithLifecycle()
     var navIdentity by rememberSaveable { mutableStateOf(state.identityKey) }
     var stack by rememberSaveable { mutableStateOf<List<Entry>>(arrayListOf(Entry(Page.Home))) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val holder = rememberSaveableStateHolder()
     val snackbar = remember { SnackbarHostState() }
-    val messageBanner = remember { SnackbarHostState() }
     val entry = stack.last()
     val page = entry.page
 
@@ -113,8 +117,9 @@ internal fun AppNavigation(model: AppViewModel) {
         if (stack.getOrNull(stack.lastIndex - 1)?.page == next) back() else push(next)
     }
 
-    LaunchedEffect(state.pendingAlerts, page) {
+    LaunchedEffect(state.pendingAlerts, page, navIdentity) {
         val first = state.pendingAlerts.firstOrNull() ?: return@LaunchedEffect
+        if (navIdentity != state.identityKey) return@LaunchedEffect
         val notice = state.pendingAlerts.firstOrNull { candidate ->
             when (page) {
                 is Page.GroupChat -> page.id != candidate.conversationId
@@ -122,20 +127,23 @@ internal fun AppNavigation(model: AppViewModel) {
                 else -> true
             }
         }
-        try {
-            if (notice != null && navIdentity == state.identityKey) {
-                val result = messageBanner.showSnackbar(
-                    message = notice.title + " · " + notice.text,
-                    actionLabel = "查看",
-                    duration = SnackbarDuration.Short,
-                )
-                if (result == SnackbarResult.ActionPerformed) {
-                    open(notice.roleId?.let { Page.PrivateChat(it) } ?: Page.GroupChat(notice.conversationId))
-                }
+        if (notice != null) model.notifications.post(state.identityKey, notice)
+        model.clearAlert(first.messageId)
+    }
+    LaunchedEffect(state.initialized, navIdentity, notificationDestination) {
+        val target = notificationDestination ?: return@LaunchedEffect
+        if (!state.initialized || navIdentity != state.identityKey) return@LaunchedEffect
+        if (state.signedIn && target.identity == state.identityKey) {
+            val summary = state.chat.conversations.firstOrNull { it.id == target.conversationId }
+            if (summary != null && summary.state !in listOf("revoked", "dissolved")) {
+                val next = summary.roleId?.let { Page.PrivateChat(it) } ?: Page.GroupChat(summary.id)
+                if (next != page && next.available(state)) open(next)
             }
-        } finally {
-            model.clearAlert(first.messageId)
         }
+        clearDestination()
+    }
+    LaunchedEffect(state.signedIn) {
+        if (state.signedIn) requestNotifications()
     }
     LaunchedEffect(state.error) {
         state.error?.let {
@@ -179,232 +187,228 @@ internal fun AppNavigation(model: AppViewModel) {
                 }
             },
         ) { padding ->
-            Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
-                Column(Modifier.fillMaxSize()) {
-                    if (!state.initialized || navIdentity != state.identityKey || !page.available(state)) return@Column
-                    holder.SaveableStateProvider(entry.key) {
-                        when {
-                            page == Page.Server -> ServerPage(
+            Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
+                if (!state.initialized || navIdentity != state.identityKey || !page.available(state)) return@Column
+                holder.SaveableStateProvider(entry.key) {
+                    when {
+                        page == Page.Server -> ServerPage(
+                            state = state,
+                            save = { address ->
+                                model.selectServer(address) { if (stack.last().key == entry.key) back() }
+                            },
+                            back = ::back,
+                        )
+                        !state.signedIn -> LoginPage(state, login = model::login, server = { push(Page.Server) })
+                        else -> when (page) {
+                            Page.Home -> HomePage(
                                 state = state,
-                                save = { address ->
-                                    model.selectServer(address) { if (stack.last().key == entry.key) back() }
+                                tab = tab,
+                                profile = { push(Page.Profile) },
+                                settings = { push(Page.Settings) },
+                                add = { push(Page.ChoosePreset) },
+                                presets = { push(Page.Presets) },
+                                open = { id, chatting ->
+                                    push(if (chatting) Page.PrivateChat(id) else Page.Role(id))
+                                },
+                                createGroup = { push(Page.NewGroup) },
+                                openGroup = { push(Page.GroupChat(it)) },
+                                moments = { push(Page.Moments) },
+                                search = { push(Page.Search(contactsOnly = tab == 1)) },
+                            )
+                            is Page.Search -> SearchPage(
+                                state = state,
+                                contactsOnly = page.contactsOnly,
+                                conversationId = page.conversationId,
+                                back = ::back,
+                                openFriend = { push(Page.Role(it)) },
+                                openChat = { id, roleId, anchor ->
+                                    push(if (roleId == null) Page.GroupChat(id, anchor) else Page.PrivateChat(roleId, anchor))
+                                },
+                            )
+                            Page.Moments -> MomentsPage(
+                                state = state,
+                                model = model,
+                                back = ::back,
+                                publish = { push(Page.PublishMoment) },
+                                openAuthor = { id ->
+                                    push(if (id == state.profile?.id) Page.Profile else Page.Role(id))
+                                },
+                            )
+                            Page.PublishMoment -> PublishMomentPage(
+                                state = state,
+                                model = model,
+                                back = ::back,
+                                saved = {
+                                    if (stack.last().key == entry.key) {
+                                        holder.removeState(stack[stack.lastIndex - 1].key)
+                                        back()
+                                    }
+                                },
+                            )
+                            Page.Profile -> ProfilePage(state, model, nickname = { push(Page.Nickname) }, back = ::back)
+                            Page.Nickname -> NicknamePage(
+                                state = state,
+                                save = { value ->
+                                    model.nickname(value) { if (stack.last().key == entry.key) back() }
                                 },
                                 back = ::back,
                             )
-                            !state.signedIn -> LoginPage(state, login = model::login, server = { push(Page.Server) })
-                            else -> when (page) {
-                                Page.Home -> HomePage(
-                                    state = state,
-                                    tab = tab,
-                                    profile = { push(Page.Profile) },
-                                    settings = { push(Page.Settings) },
-                                    add = { push(Page.ChoosePreset) },
-                                    presets = { push(Page.Presets) },
-                                    open = { id, chatting ->
-                                        push(if (chatting) Page.PrivateChat(id) else Page.Role(id))
-                                    },
-                                    createGroup = { push(Page.NewGroup) },
-                                    openGroup = { push(Page.GroupChat(it)) },
-                                    moments = { push(Page.Moments) },
-                                    search = { push(Page.Search(contactsOnly = tab == 1)) },
-                                )
-                                is Page.Search -> SearchPage(
-                                    state = state,
-                                    contactsOnly = page.contactsOnly,
-                                    conversationId = page.conversationId,
-                                    back = ::back,
-                                    openFriend = { push(Page.Role(it)) },
-                                    openChat = { id, roleId, anchor ->
-                                        push(if (roleId == null) Page.GroupChat(id, anchor) else Page.PrivateChat(roleId, anchor))
-                                    },
-                                )
-                                Page.Moments -> MomentsPage(
-                                    state = state,
-                                    model = model,
-                                    back = ::back,
-                                    publish = { push(Page.PublishMoment) },
-                                    openAuthor = { id ->
-                                        push(if (id == state.profile?.id) Page.Profile else Page.Role(id))
-                                    },
-                                )
-                                Page.PublishMoment -> PublishMomentPage(
-                                    state = state,
-                                    model = model,
-                                    back = ::back,
-                                    saved = {
+                            Page.Settings -> SettingsPage(
+                                state = state,
+                                server = { push(Page.Server) },
+                                logout = model::logout,
+                                back = ::back,
+                                defaults = { push(Page.Defaults) },
+                                activity = { push(Page.Limits) },
+                                preview = model::setPreview,
+                                notifications = notificationSettings,
+                            )
+                            Page.Defaults -> DefaultModelsPage(
+                                state,
+                                back = ::back,
+                                save = { prepare, reply ->
+                                    model.defaults(prepare, reply) { if (stack.last().key == entry.key) back() }
+                                },
+                            )
+                            Page.Limits -> ActivityLimitsPage(
+                                state,
+                                save = { value, saved ->
+                                    model.activityLimits(value) { if (stack.last().key == entry.key) saved() }
+                                },
+                                back = ::back,
+                            )
+                            Page.ChoosePreset -> PresetChooser(state, back = ::back) { config ->
+                                edit(CharacterEditKind.NewRole, config ?: state.chat.defaults)
+                            }
+                            Page.Presets -> PresetManager(
+                                state = state,
+                                back = ::back,
+                                create = { edit(CharacterEditKind.NewPreset, state.chat.defaults) },
+                                edit = { edit(CharacterEditKind.EditPreset, it.config, id = it.id) },
+                                delete = model::deletePreset,
+                            )
+                            is Page.Editor -> CharacterEditor(
+                                state = state,
+                                mode = page.kind,
+                                seed = page.seed,
+                                initialRemark = page.remark,
+                                back = ::back,
+                                save = { config, remark ->
+                                    model.saveCharacter(
+                                        config = config,
+                                        remark = remark,
+                                        roleId = page.entityId?.takeIf { page.kind == CharacterEditKind.EditRole },
+                                        presetId = page.entityId?.takeIf { page.kind == CharacterEditKind.EditPreset },
+                                        requestId = entry.key,
+                                        isPreset = page.kind.preset,
+                                    ) { id ->
                                         if (stack.last().key == entry.key) {
-                                            holder.removeState(stack[stack.lastIndex - 1].key)
                                             back()
-                                        }
-                                    },
-                                )
-                                Page.Profile -> ProfilePage(state, model, nickname = { push(Page.Nickname) }, back = ::back)
-                                Page.Nickname -> NicknamePage(
-                                    state = state,
-                                    save = { value ->
-                                        model.nickname(value) { if (stack.last().key == entry.key) back() }
-                                    },
-                                    back = ::back,
-                                )
-                                Page.Settings -> SettingsPage(
-                                    state = state,
-                                    server = { push(Page.Server) },
-                                    logout = model::logout,
-                                    back = ::back,
-                                    defaults = { push(Page.Defaults) },
-                                    activity = { push(Page.Limits) },
-                                    preview = model::setPreview,
-                                )
-                                Page.Defaults -> DefaultModelsPage(
-                                    state,
-                                    back = ::back,
-                                    save = { prepare, reply ->
-                                        model.defaults(prepare, reply) { if (stack.last().key == entry.key) back() }
-                                    },
-                                )
-                                Page.Limits -> ActivityLimitsPage(
-                                    state,
-                                    save = { value, saved ->
-                                        model.activityLimits(value) { if (stack.last().key == entry.key) saved() }
-                                    },
-                                    back = ::back,
-                                )
-                                Page.ChoosePreset -> PresetChooser(state, back = ::back) { config ->
-                                    edit(CharacterEditKind.NewRole, config ?: state.chat.defaults)
-                                }
-                                Page.Presets -> PresetManager(
-                                    state = state,
-                                    back = ::back,
-                                    create = { edit(CharacterEditKind.NewPreset, state.chat.defaults) },
-                                    edit = { edit(CharacterEditKind.EditPreset, it.config, id = it.id) },
-                                    delete = model::deletePreset,
-                                )
-                                is Page.Editor -> CharacterEditor(
-                                    state = state,
-                                    mode = page.kind,
-                                    seed = page.seed,
-                                    initialRemark = page.remark,
-                                    back = ::back,
-                                    save = { config, remark ->
-                                        model.saveCharacter(
-                                            config = config,
-                                            remark = remark,
-                                            roleId = page.entityId?.takeIf { page.kind == CharacterEditKind.EditRole },
-                                            presetId = page.entityId?.takeIf { page.kind == CharacterEditKind.EditPreset },
-                                            requestId = entry.key,
-                                            isPreset = page.kind.preset,
-                                        ) { id ->
-                                            if (stack.last().key == entry.key) {
+                                            if (page.kind == CharacterEditKind.NewRole) {
                                                 back()
-                                                if (page.kind == CharacterEditKind.NewRole) {
-                                                    back()
-                                                    push(Page.Role(id))
-                                                }
+                                                push(Page.Role(id))
                                             }
                                         }
-                                    },
-                                )
-                                is Page.Role -> {
-                                    val friend = state.chat.friends.first { it.id == page.id }
-                                    FriendPage(
-                                        state = state,
-                                        friend = friend,
-                                        back = ::back,
-                                        chat = { open(Page.PrivateChat(friend.id)) },
-                                        edit = { push(Page.FriendSettings(friend.id)) },
-                                        memory = { push(Page.Memory(friend.id)) },
-                                        commonGroups = { push(Page.SharedGroups(friend.id)) },
-                                    )
-                                }
-                                is Page.FriendSettings -> {
-                                    val friend = state.chat.friends.first { it.id == page.roleId }
-                                    FriendSettings(
-                                        state = state,
-                                        friend = friend,
-                                        model = model,
-                                        back = ::back,
-                                        edit = { edit(CharacterEditKind.EditRole, friend.config, friend.id, friend.remark) },
-                                    )
-                                }
-                                is Page.SharedGroups -> CommonGroups(
-                                    friends = state.chat.friends.associateBy { it.id },
-                                    account = state.profile,
-                                    groups = state.chat.groups.filter { item ->
-                                        item.state != "dissolved" &&
-                                            item.members.any { it.active && it.roleId == page.roleId }
-                                    },
-                                    back = ::back,
-                                    open = { push(Page.GroupChat(it)) },
-                                )
-                                Page.NewGroup -> SelectGroupMembers(state, group = null, back = ::back) { title, roles ->
-                                    model.createGroup(requestId = entry.key, title = title, roles = roles) { id ->
-                                        if (stack.last().key == entry.key) {
-                                            back()
-                                            push(Page.GroupChat(id))
-                                        }
                                     }
-                                }
-                                is Page.GroupMembers -> {
-                                    val group = state.chat.groups.first { it.id == page.id }
-                                    SelectGroupMembers(state, group = group, back = ::back) { _, roles ->
-                                        model.groupMembers(group.id, roles) { if (stack.last().key == entry.key) back() }
-                                    }
-                                }
-                                is Page.GroupInfo -> GroupSettings(
+                                },
+                            )
+                            is Page.Role -> {
+                                val friend = state.chat.friends.first { it.id == page.id }
+                                FriendPage(
                                     state = state,
-                                    group = state.chat.groups.first { it.id == page.id },
-                                    model = model,
+                                    friend = friend,
                                     back = ::back,
-                                    manage = { push(Page.GroupMembers(page.id)) },
-                                    profile = { push(Page.Role(it, fromGroup = true)) },
-                                    search = { push(Page.Search(conversationId = page.id)) },
+                                    chat = { open(Page.PrivateChat(friend.id)) },
+                                    edit = { push(Page.FriendSettings(friend.id)) },
+                                    memory = { push(Page.Memory(friend.id)) },
+                                    commonGroups = { push(Page.SharedGroups(friend.id)) },
                                 )
-                                is Page.GroupChat -> ConversationPage(
-                                    state = state,
-                                    target = ConversationTarget.Group(state.chat.groups.first { it.id == page.id }),
-                                    model = model,
-                                    back = ::back,
-                                    profile = { push(Page.GroupInfo(page.id)) },
-                                    initialMessageId = page.anchor,
-                                    memberProfile = { push(Page.Role(it, fromGroup = true)) },
-                                )
-                                is Page.Memory -> {
-                                    val friend = state.chat.friends.first { it.id == page.roleId }
-                                    MemoryScreen(
-                                        friend = friend,
-                                        anchorId = page.anchor,
-                                        conversationId = page.source,
-                                        model = model,
-                                        back = ::back,
-                                        select = { replace(page.copy(anchor = it)) },
-                                        selectSource = { replace(page.copy(source = it, anchor = null)) },
-                                        openChat = {
-                                            push(page.source?.let { Page.GroupChat(it, page.anchor) }
-                                                ?: Page.PrivateChat(friend.id, page.anchor))
-                                        },
-                                    )
-                                }
-                                is Page.PrivateChat -> ConversationPage(
-                                    state = state,
-                                    target = ConversationTarget.Direct(state.chat.friends.first { it.id == page.roleId }),
-                                    model = model,
-                                    back = ::back,
-                                    profile = { push(Page.Role(page.roleId)) },
-                                    search = {
-                                        val friend = state.chat.friends.first { it.id == page.roleId }
-                                        push(Page.Search(conversationId = friend.conversationId))
-                                    },
-                                    initialMessageId = page.anchor,
-                                )
-                                Page.Server -> Unit
                             }
+                            is Page.FriendSettings -> {
+                                val friend = state.chat.friends.first { it.id == page.roleId }
+                                FriendSettings(
+                                    state = state,
+                                    friend = friend,
+                                    model = model,
+                                    back = ::back,
+                                    edit = { edit(CharacterEditKind.EditRole, friend.config, friend.id, friend.remark) },
+                                )
+                            }
+                            is Page.SharedGroups -> CommonGroups(
+                                friends = state.chat.friends.associateBy { it.id },
+                                account = state.profile,
+                                groups = state.chat.groups.filter { item ->
+                                    item.state != "dissolved" &&
+                                        item.members.any { it.active && it.roleId == page.roleId }
+                                },
+                                back = ::back,
+                                open = { push(Page.GroupChat(it)) },
+                            )
+                            Page.NewGroup -> SelectGroupMembers(state, group = null, back = ::back) { title, roles ->
+                                model.createGroup(requestId = entry.key, title = title, roles = roles) { id ->
+                                    if (stack.last().key == entry.key) {
+                                        back()
+                                        push(Page.GroupChat(id))
+                                    }
+                                }
+                            }
+                            is Page.GroupMembers -> {
+                                val group = state.chat.groups.first { it.id == page.id }
+                                SelectGroupMembers(state, group = group, back = ::back) { _, roles ->
+                                    model.groupMembers(group.id, roles) { if (stack.last().key == entry.key) back() }
+                                }
+                            }
+                            is Page.GroupInfo -> GroupSettings(
+                                state = state,
+                                group = state.chat.groups.first { it.id == page.id },
+                                model = model,
+                                back = ::back,
+                                manage = { push(Page.GroupMembers(page.id)) },
+                                profile = { push(Page.Role(it, fromGroup = true)) },
+                                search = { push(Page.Search(conversationId = page.id)) },
+                            )
+                            is Page.GroupChat -> ConversationPage(
+                                state = state,
+                                target = ConversationTarget.Group(state.chat.groups.first { it.id == page.id }),
+                                model = model,
+                                back = ::back,
+                                profile = { push(Page.GroupInfo(page.id)) },
+                                initialMessageId = page.anchor,
+                                memberProfile = { push(Page.Role(it, fromGroup = true)) },
+                            )
+                            is Page.Memory -> {
+                                val friend = state.chat.friends.first { it.id == page.roleId }
+                                MemoryScreen(
+                                    friend = friend,
+                                    anchorId = page.anchor,
+                                    conversationId = page.source,
+                                    model = model,
+                                    connected = state.connected,
+                                    back = ::back,
+                                    select = { replace(page.copy(anchor = it)) },
+                                    selectSource = { replace(page.copy(source = it, anchor = null)) },
+                                    openChat = {
+                                        push(page.source?.let { Page.GroupChat(it, page.anchor) }
+                                            ?: Page.PrivateChat(friend.id, page.anchor))
+                                    },
+                                )
+                            }
+                            is Page.PrivateChat -> ConversationPage(
+                                state = state,
+                                target = ConversationTarget.Direct(state.chat.friends.first { it.id == page.roleId }),
+                                model = model,
+                                back = ::back,
+                                profile = { push(Page.Role(page.roleId)) },
+                                search = {
+                                    val friend = state.chat.friends.first { it.id == page.roleId }
+                                    push(Page.Search(conversationId = friend.conversationId))
+                                },
+                                initialMessageId = page.anchor,
+                            )
+                            Page.Server -> Unit
                         }
                     }
                 }
-                SnackbarHost(
-                    hostState = messageBanner,
-                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 56.dp),
-                )
             }
         }
     }

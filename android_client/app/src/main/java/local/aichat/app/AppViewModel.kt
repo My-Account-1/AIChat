@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.io.IOException
 import java.io.File
+import java.time.Instant
 import java.time.ZoneId
 import java.util.UUID
 import kotlin.random.Random
@@ -16,6 +17,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import local.aichat.data.*
 import local.aichat.platform.DefaultNetwork
+import local.aichat.platform.MessageNotifications
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -39,6 +41,7 @@ data class AppState(
 /** 应用状态集中协调连接，业务指令由账号和聊天 Repository 承担。 */
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val network = DefaultNetwork(application)
+    internal val notifications = MessageNotifications(application, MainActivity::class.java)
     private val alerts = MessageAlerts(application.getSharedPreferences("message_alerts", Application.MODE_PRIVATE))
     private val remote = RemoteApi()
     private val accounts = AccountRepository(local = LocalStore(application), remote = remote)
@@ -87,6 +90,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             if (accounts.session != session) return@withLock
             val identity = identity(session)
+            val previous = mutable.value
             mutable.update {
                 val sameAccount = session != null && it.identityKey == identity
                 val settings = if (sameAccount) it.alerts else alerts.settings(identity)
@@ -107,6 +111,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     alerts = settings,
                     pendingAlerts = pending,
                 )
+            }
+            if (!previous.initialized || previous.identityKey != identity ||
+                previous.chat.conversations !== data.first.conversations
+            ) {
+                notifications.reconcile(identity, data.first.conversations, mutable.value.alerts.muted)
             }
         }
 
@@ -139,6 +148,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val current = mutable.value
         val settings = current.alerts.copy(preview = enabled)
         alerts.save(current.identityKey, settings)
+        notifications.clear()
         mutable.update { it.copy(alerts = settings, pendingAlerts = emptyList()) }
     }
 
@@ -147,6 +157,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val conversations = current.alerts.muted
         val settings = current.alerts.copy(muted = if (muted) conversations + conversationId else conversations - conversationId)
         alerts.save(current.identityKey, settings)
+        if (muted) notifications.cancel(current.identityKey, conversationId)
         mutable.update {
             it.copy(
                 alerts = settings,
@@ -598,11 +609,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         query: String,
         before: Long? = null,
         conversationId: String? = null,
+        start: Instant? = null,
+        end: Instant? = null,
     ): MemoryPageData =
         withContext(Dispatchers.IO) {
-            if (query.isBlank())
-                memory.browse(roleId = roleId, before = before, conversationId = conversationId)
-            else memory.search(roleId = roleId, query = query, conversationId = conversationId)
+            memory.page(
+                roleId = roleId,
+                query = query,
+                before = before,
+                conversationId = conversationId,
+                start = start,
+                end = end,
+            )
         }
 
     suspend fun memoryNearby(

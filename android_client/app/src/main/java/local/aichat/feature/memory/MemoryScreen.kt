@@ -5,8 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -37,6 +37,7 @@ internal fun MemoryScreen(
     anchorId: String?,
     conversationId: String?,
     model: AppViewModel,
+    connected: Boolean,
     back: () -> Unit,
     select: (String?) -> Unit,
     selectSource: (String?) -> Unit,
@@ -44,16 +45,25 @@ internal fun MemoryScreen(
 ) {
     var text by rememberSaveable(friend.id, conversationId) { mutableStateOf("") }
     var query by rememberSaveable(friend.id, conversationId) { mutableStateOf("") }
+    var start by rememberSaveable(friend.id) { mutableStateOf<Long?>(null) }
+    var end by rememberSaveable(friend.id) { mutableStateOf<Long?>(null) }
+    var picker by rememberSaveable { mutableStateOf("") }
     var refresh by remember { mutableIntStateOf(0) }
+    var sourceRefresh by remember { mutableIntStateOf(0) }
     var records by
-        remember(friend.id, conversationId, query, refresh) {
+        remember(friend.id, conversationId, query, start, end, refresh) {
             mutableStateOf(emptyList<MemoryRecord>())
         }
     var sources by remember(friend.id) { mutableStateOf(emptyList<MemorySource>()) }
-    var nextBefore by remember(friend.id, conversationId, query, refresh) { mutableStateOf<Long?>(null) }
-    var loading by remember(friend.id, conversationId, query, refresh) { mutableStateOf(true) }
-    var failed by remember(friend.id, conversationId, query, refresh) { mutableStateOf(false) }
-    val scope = key(friend.id, conversationId, query, refresh) { rememberCoroutineScope() }
+    var sourceLoading by remember(friend.id) { mutableStateOf(true) }
+    var sourceFailed by remember(friend.id) { mutableStateOf(false) }
+    var nextBefore by remember(friend.id, conversationId, query, start, end, refresh) {
+        mutableStateOf<Long?>(null)
+    }
+    var loading by remember(friend.id, conversationId, query, start, end, refresh) { mutableStateOf(true) }
+    var failed by remember(friend.id, conversationId, query, start, end, refresh) { mutableStateOf(false) }
+    val scope = key(friend.id, conversationId, query, start, end, refresh) { rememberCoroutineScope() }
+    val scroll = key(friend.id, conversationId, query, start, end, refresh) { rememberLazyListState() }
     val focus = LocalFocusManager.current
 
     suspend fun load(before: Long?) {
@@ -66,6 +76,8 @@ internal fun MemoryScreen(
                     query = query,
                     before = before,
                     conversationId = conversationId,
+                    start = dateBoundary(start),
+                    end = dateBoundary(end, nextDay = true),
                 )
             records = if (before == null) page.records else records + page.records
             nextBefore = page.nextBefore
@@ -82,14 +94,18 @@ internal fun MemoryScreen(
         refresh++
     }
 
-    LaunchedEffect(friend.id, conversationId, refresh) {
+    LaunchedEffect(friend.id, connected, sourceRefresh) {
+        sourceLoading = true
+        sourceFailed = false
         try {
             sources = model.memorySources(friend.id)
         } catch (_: IOException) {
-            sources = emptyList()
+            sourceFailed = true
+        } finally {
+            sourceLoading = false
         }
     }
-    LaunchedEffect(friend.id, conversationId, query, refresh) { load(before = null) }
+    LaunchedEffect(friend.id, conversationId, query, start, end, refresh) { load(before = null) }
     if (anchorId != null) {
         BackHandler { select(null) }
         NearbyPage(
@@ -102,6 +118,34 @@ internal fun MemoryScreen(
         )
         return
     }
+    if (picker == "source") {
+        MemorySourcePage(
+            sources = sources,
+            currentId = conversationId ?: friend.conversationId,
+            loading = sourceLoading,
+            failed = sourceFailed,
+            retry = { sourceRefresh++ },
+            back = { picker = "" },
+            select = {
+                picker = ""
+                selectSource(it)
+            },
+        )
+        return
+    }
+    if (picker == "date") {
+        MemoryDatePage(
+            start = start,
+            end = end,
+            back = { picker = "" },
+            apply = { from, until ->
+                start = from
+                end = until
+                picker = ""
+            },
+        )
+        return
+    }
 
     val sourceTitle = when (conversationId) {
         null -> "私聊"
@@ -110,23 +154,19 @@ internal fun MemoryScreen(
     }
     Header(title = "记忆", back = back)
     Column(Modifier.fillMaxSize().imePadding()) {
-        if (sources.size > 1) {
-            LazyRow(
-                Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                items(sources, key = { it.id }) { source ->
-                    FilterChip(
-                        selected = (conversationId ?: friend.conversationId) == source.id,
-                        onClick = { selectSource(source.id.takeIf { source.separate }) },
-                        label = {
-                            Text(if (source.left) "${source.title} · 已退出" else source.title)
-                        },
-                    )
-                }
-            }
-        }
+        val current = sources.firstOrNull { it.id == (conversationId ?: friend.conversationId) }
+        SettingRow("记忆来源", value = current?.title ?: sourceTitle, click = {
+            sourceRefresh++
+            picker = "source"
+        })
+        SettingRow(
+            "日期",
+            value = start?.let {
+                val from = pickerDate(it)
+                if (it == end) from.toString() else "$from 至 ${pickerDate(checkNotNull(end))}"
+            } ?: "全部日期",
+            click = { picker = "date" },
+        )
         Row(
             Modifier.fillMaxWidth()
                 .background(MaterialTheme.colorScheme.surface)
@@ -153,7 +193,7 @@ internal fun MemoryScreen(
             style = MaterialTheme.typography.labelLarge,
         )
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-        LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = scroll) {
             if (records.isEmpty() && !loading && !failed) {
                 item {
                     Text(
@@ -167,7 +207,11 @@ internal fun MemoryScreen(
                 RecordRow(record = record, open = { select(record.id) }, compact = true)
             }
             if (failed)
-                item { SettingRow(title = "加载失败，重试", click = { scope.launch { load(null) } }) }
+                item {
+                    SettingRow(title = "加载失败，重试", click = {
+                        if (!loading) scope.launch { load(before = nextBefore) }
+                    })
+                }
             else if (nextBefore != null)
                 item {
                     SettingRow(

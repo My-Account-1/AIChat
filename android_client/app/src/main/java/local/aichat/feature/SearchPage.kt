@@ -27,6 +27,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import local.aichat.app.AppState
 import local.aichat.data.ChatData
 import local.aichat.data.ChatMessage
@@ -70,24 +72,26 @@ internal fun SearchPage(
     val term = query.trim()
     val friends = remember(index, term, conversationId) {
         if (term.isEmpty() || conversationId != null) emptyList()
-        else index.friends.filter {
-            it.displayName.contains(term, ignoreCase = true) || it.nickname.contains(term, ignoreCase = true)
-        }.sortedBy(Friend::displayName)
+        else index.friends.filter { it.matchesName(term) }.sortedBy(Friend::displayName)
     }
     val groups = remember(index, term, conversationId, contactsOnly) {
         if (term.isEmpty() || contactsOnly || conversationId != null) emptyList()
         else index.groups.values.filter { it.title.contains(term, ignoreCase = true) }.sortedBy(GroupInfo::title)
     }
-    val matches = remember(index, term, conversationId, contactsOnly) {
-        if (term.isEmpty() || contactsOnly) emptyList()
-        else {
+    val matches by produceState<List<ChatMessage>?>(emptyList(), index, term, conversationId, contactsOnly) {
+        if (term.isEmpty() || contactsOnly) {
+            value = emptyList()
+        } else {
+            value = null
             val sources = if (conversationId == null) index.messagesByConversation.values
             else listOf(index.messagesByConversation[conversationId].orEmpty())
-            sources.asSequence().flatten().filter { message ->
-                index.title(message.conversationId) != null &&
-                    (message.text.contains(term, ignoreCase = true) ||
-                        message.links.asset?.name?.contains(term, ignoreCase = true) == true)
-            }.sortedByDescending(ChatMessage::seq).toList()
+            value = withContext(Dispatchers.Default) {
+                sources.asSequence().flatten().filter { message ->
+                    index.title(message.conversationId) != null &&
+                        (message.text.contains(term, ignoreCase = true) ||
+                            message.links.asset?.name?.contains(term, ignoreCase = true) == true)
+                }.sortedByDescending(ChatMessage::seq).toList()
+            }
         }
     }
     LaunchedEffect(Unit) {
@@ -151,8 +155,9 @@ internal fun SearchPage(
                 open = { keyboard?.hide(); openChat(group.id, null, null) },
             )
         }
-        if (matches.isNotEmpty()) item { SearchHeading(scope ?: "聊天记录") }
-        items(matches, key = { "message:" + it.id }) { message ->
+        if (matches == null) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        if (matches.orEmpty().isNotEmpty()) item { SearchHeading(scope ?: "聊天记录") }
+        items(matches.orEmpty(), key = { "message:" + it.id }) { message ->
             val group = index.groups[message.conversationId]
             val friend = index.privateChats[message.conversationId]
             val asset = message.links.asset
@@ -169,7 +174,7 @@ internal fun SearchPage(
                 open = { keyboard?.hide(); openChat(message.conversationId, friend?.id, message.id) },
             )
         }
-        if (term.isNotEmpty() && friends.isEmpty() && groups.isEmpty() && matches.isEmpty()) {
+        if (term.isNotEmpty() && friends.isEmpty() && groups.isEmpty() && matches?.isEmpty() == true) {
             item { SearchHeading("没有找到相关结果") }
         }
     }

@@ -86,10 +86,12 @@ internal fun SettingsPage(
     defaults: () -> Unit,
     activity: () -> Unit,
     preview: (Boolean) -> Unit,
+    notifications: () -> Unit,
 ) {
     Header(title = "设置", back = back)
     SettingRow(title = "新好友默认模型", click = defaults)
     SettingRow(title = "自主活动额度", click = activity.takeIf { state.chat.activityLimits.has("private") })
+    SettingRow(title = "消息通知", click = notifications)
     SwitchRow(
         "消息预览",
         checked = state.alerts.preview,

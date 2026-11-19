@@ -1,25 +1,19 @@
 package local.aichat.data
 
+import java.time.Instant
 import org.json.JSONArray
 import org.json.JSONObject
 
 /** 记忆页按需读取原文和命中，消息同步保持原有游标。 */
 internal class MemoryRepository(private val accounts: AccountRepository) {
-    fun browse(roleId: String, before: Long?, conversationId: String?): MemoryPageData {
-        val query =
-            listOfNotNull(
-                before?.let { "before=$it" },
-                conversationId?.let { "conversation_id=$it" },
-            )
-        val suffix = if (query.isEmpty()) "" else query.joinToString("&", prefix = "?")
-        val page = accounts.command("/v1/roles/$roleId/memory$suffix", "GET")
-        return MemoryPageData(
-            records = records(page.getJSONArray("records")),
-            nextBefore = if (page.isNull("next_before")) null else page.getLong("next_before"),
-        )
-    }
-
-    fun search(roleId: String, query: String, conversationId: String?): MemoryPageData {
+    fun page(
+        roleId: String,
+        query: String,
+        before: Long?,
+        conversationId: String?,
+        start: Instant?,
+        end: Instant?,
+    ): MemoryPageData {
         val result =
             accounts.command(
                 path = "/v1/roles/$roleId/memory/search",
@@ -27,8 +21,18 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
                 body =
                     JSONObject()
                         .put("query", query)
-                        .put("conversation_id", conversationId ?: JSONObject.NULL),
+                        .put("conversation_id", conversationId ?: JSONObject.NULL)
+                        .put("before", before ?: JSONObject.NULL)
+                        .put("start", start?.toString() ?: JSONObject.NULL)
+                        .put("end", end?.toString() ?: JSONObject.NULL)
+                        .put("limit", if (query.isBlank()) 30 else 8),
             )
+        if (query.isBlank()) {
+            return MemoryPageData(
+                records = records(result.getJSONArray("records")),
+                nextBefore = if (result.isNull("next_before")) null else result.getLong("next_before"),
+            )
+        }
         val hits = result.getJSONArray("hits")
         val found =
             (0 until hits.length()).map { index ->
@@ -55,10 +59,10 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
         return (0 until values.length()).map { index ->
             val value = values.getJSONObject(index)
             MemorySource(
-                value.getString("id"),
-                value.getString("title"),
-                value.getString("source") != "private_chat",
-                value.getString("state") == "left",
+                id = value.getString("id"),
+                title = value.getString("title"),
+                kind = value.getString("source"),
+                state = value.getString("state"),
             )
         }
     }
@@ -87,6 +91,9 @@ data class MemoryRecord(
     val revoked: Boolean = false,
 )
 
-data class MemorySource(val id: String, val title: String, val separate: Boolean, val left: Boolean)
+/** 已退出的群仍保留可查询的历史。 */
+data class MemorySource(val id: String, val title: String, val kind: String, val state: String) {
+    val conversationId: String? get() = id.takeUnless { kind == "private_chat" }
+}
 
 data class MemoryPageData(val records: List<MemoryRecord>, val nextBefore: Long? = null)
