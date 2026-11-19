@@ -2,13 +2,16 @@
 
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from aichat.api.dependencies import ApiServices, BearerToken, CurrentAccount
 from aichat.config import SceneLimits
 from aichat.modules.schemas import avatar_text
+
+
+PROTOCOL_VERSION = 1
 
 
 class LoginRequest(BaseModel):
@@ -52,8 +55,13 @@ router = APIRouter(prefix = '/v1')
 
 
 @router.get('/server')
-def server_info(service: ApiServices):
-    return {'server_id': service.server_id, 'protocol_version': 6, 'name': 'AIChat'}
+def server_info(request: Request, service: ApiServices):
+    return {
+        'server_id': service.server_id,
+        'protocol_version': PROTOCOL_VERSION,
+        'server_version': request.app.version,
+        'name': 'AIChat',
+    }
 
 
 @router.post('/auth/login')

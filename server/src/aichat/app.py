@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from importlib.metadata import version
 
 import httpx
 from fastapi import FastAPI
@@ -103,7 +104,7 @@ def create_app(
             await media_http.aclose()
             database.engine.dispose()
 
-    app = FastAPI(title = 'AIChat', version = '0.2.0', lifespan = lifespan)
+    app = FastAPI(title = 'AIChat', version = version('aichat-server'), lifespan = lifespan)
     app.state.services = Services(
         settings = actual,
         accounts = account_module,

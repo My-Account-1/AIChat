@@ -5,6 +5,8 @@ import java.net.URI
 import java.net.URISyntaxException
 import org.json.JSONObject
 
+private const val ProtocolVersion = 1
+
 /** 统一服务器身份校验、登录和缓存补收，调用由上层串行执行。 */
 class AccountRepository(val local: LocalStore, private val remote: RemoteApi = RemoteApi()) {
     @Volatile
@@ -68,7 +70,8 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         val identity = remote.request(address = address, path = "/v1/server")
         val id = identity.opt("server_id") as? String
         require(!id.isNullOrBlank()) { "该地址未返回 AIChat 服务器信息" }
-        require(identity.optInt("protocol_version") == 6) { "服务器版本暂不支持" }
+        val protocol = identity.optInt("protocol_version")
+        require(protocol == ProtocolVersion) { "需要协议 $ProtocolVersion 的服务器，当前为 $protocol" }
         return id
     }
 

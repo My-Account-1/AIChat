@@ -5,12 +5,15 @@ from pathlib import Path
 from uuid import uuid4
 
 import sqlite_vec
-from sqlalchemy import create_engine, event, inspect
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 
 from aichat.storage.tables import Base, ServerIdentity
 # 注册各 Module 的 ORM 实体，供统一创建表结构。
 from aichat.storage import activity, groups, media, memory, moments  # noqa: F401
+
+
+SCHEMA_VERSION = 1
 
 
 class Database:
@@ -45,29 +48,40 @@ class Database:
                 else 'BEGIN'
             )
 
-        schema = inspect(self.engine)
-        required_columns = {'reply_tasks': 'activity_kind', 'moment_clocks': 'focus_ids'}
-        for table, required in required_columns.items():
-            if not schema.has_table(table):
-                continue
-            fields = {column['name'] for column in schema.get_columns(table)}
-            if required not in fields:
-                self.engine.dispose()
-                raise RuntimeError('数据库结构与运行版本不一致，请使用同版本数据目录或新的 data_dir。')
-        Base.metadata.create_all(bind = self.engine)
-        with self.engine.begin() as connection:
-            connection.exec_driver_sql(
-                'CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(tokens, tokenize = "unicode61")'
-            )
-            connection.exec_driver_sql(
-                'CREATE VIRTUAL TABLE IF NOT EXISTS moment_fts USING fts5(tokens, tokenize = "unicode61")'
-            )
+        try:
+            self._initialize_schema()
+        except Exception:
+            self.engine.dispose()
+            raise
         with self.session(write = True) as session:
             identity = session.get(entity = ServerIdentity, ident = 'server_id')
             if identity is None:
                 identity = ServerIdentity(key = 'server_id', value = str(uuid4()))
                 session.add(instance = identity)
             self.server_id = identity.value
+
+    def _initialize_schema(self) -> None:
+        """在同一个写事务中建立完整结构并登记结构号。"""
+        with self.engine.connect().execution_options(sqlite_write = True) as connection, connection.begin():
+            stored_version = connection.exec_driver_sql('PRAGMA user_version').scalar_one()
+            if stored_version == SCHEMA_VERSION:
+                return
+            has_tables = connection.exec_driver_sql(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' LIMIT 1"
+            ).first() is not None
+            if stored_version != 0 or has_tables:
+                raise RuntimeError(
+                    f'数据库结构号为 {stored_version}，当前版本要求 {SCHEMA_VERSION}。'
+                    '请选择匹配的数据库或新的 data_dir。'
+                )
+            Base.metadata.create_all(bind = connection)
+            connection.exec_driver_sql(
+                'CREATE VIRTUAL TABLE memory_fts USING fts5(tokens, tokenize = "unicode61")'
+            )
+            connection.exec_driver_sql(
+                'CREATE VIRTUAL TABLE moment_fts USING fts5(tokens, tokenize = "unicode61")'
+            )
+            connection.exec_driver_sql(f'PRAGMA user_version = {SCHEMA_VERSION}')
 
     @contextmanager
     def session(self, *, write: bool = False):

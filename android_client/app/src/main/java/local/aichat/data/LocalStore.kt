@@ -7,9 +7,11 @@ import android.database.sqlite.SQLiteOpenHelper
 import java.util.UUID
 import org.json.JSONObject
 
+private const val SchemaVersion = 1
+
 /** 缓存按服务器和账号分区，整页投影与游标原子提交。 */
 class LocalStore(context: Context, databaseName: String = "aichat.db") :
-    SQLiteOpenHelper(context, databaseName, null, 3) {
+    SQLiteOpenHelper(context, databaseName, null, SchemaVersion) {
     private val preferences = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
     private val vault = TokenVault()
 
@@ -51,7 +53,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        for (table in listOf("sessions", "accounts", "events", "entities", "drafts", "outbox")) db
+        for (table in listOf("sessions", "accounts", "entities", "drafts", "outbox")) db
             .execSQL("DROP TABLE IF EXISTS $table")
         onCreate(db)
         clearActive()
