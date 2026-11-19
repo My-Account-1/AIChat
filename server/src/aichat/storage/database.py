@@ -46,11 +46,14 @@ class Database:
             )
 
         schema = inspect(self.engine)
-        if schema.has_table('reply_tasks'):
-            fields = {column['name'] for column in schema.get_columns('reply_tasks')}
-            if 'activity_kind' not in fields:
+        required_columns = {'reply_tasks': 'activity_kind', 'moment_clocks': 'focus_ids'}
+        for table, required in required_columns.items():
+            if not schema.has_table(table):
+                continue
+            fields = {column['name'] for column in schema.get_columns(table)}
+            if required not in fields:
                 self.engine.dispose()
-                raise RuntimeError('当前数据库为早期结构。请为朋友圈版本指定新的 data_dir。')
+                raise RuntimeError('数据库结构与运行版本不一致，请使用同版本数据目录或新的 data_dir。')
         Base.metadata.create_all(bind = self.engine)
         with self.engine.begin() as connection:
             connection.exec_driver_sql(
