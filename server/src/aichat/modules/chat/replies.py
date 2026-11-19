@@ -381,20 +381,32 @@ class ReplyEngine:
                 'content': '本轮内部准备材料：\n' + material + '\n请以角色口吻回复 JSON。',
             },
         ]
-        result = await self.gateway.complete(
-            task_id = task_id,
-            account_id = account_id,
-            model = model,
-            stage = 'reply',
-            messages = messages,
-            json_mode = True,
-        )
-        messages.append(result)
-        try:
-            payload = json.loads(s = result.get('content') or '')
-            bubbles = ReplyMessages.model_validate(obj = payload)
-        except (ValueError, ValidationError) as error:
-            raise ModelFailure('回复消息格式无效') from error
+        for attempt in range(2):
+            result = await self.gateway.complete(
+                task_id = task_id,
+                account_id = account_id,
+                model = model,
+                stage = 'reply' if attempt == 0 else 'reply_format',
+                messages = messages,
+                json_mode = True,
+            )
+            messages.append(result)
+            try:
+                payload = json.loads(s = result.get('content') or '')
+                bubbles = ReplyMessages.model_validate(obj = payload)
+            except ValueError as error:
+                if attempt == 1:
+                    raise ModelFailure('回复消息格式无效') from error
+                messages.append({
+                    'role': 'user',
+                    'content': (
+                        '把上一条回复整理成一个有效 JSON 对象。'
+                        'messages 是气泡数组，保留回复原意，去掉时间戳和发言者标签。'
+                        '例如：{"messages":["回复正文"],"next_action":{"kind":"wait","intent":"等待回应"}}'
+                    ),
+                })
+                continue
+            break
         if not context.get('group') and any(
             isinstance(value, DirectedBubble) and (value.mentioned_ids or value.reference_id or value.nudge_target_id)
             for value in bubbles.messages
