@@ -1,7 +1,6 @@
 """准备材料与角色表达的固定双阶段执行。"""
 
 import json
-from asyncio import to_thread
 from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -10,7 +9,6 @@ from pydantic import ValidationError
 
 from aichat.adapters.chat_completions import CompletionGateway, ModelFailure, preparation_tools
 from aichat.config import ModelService, Settings
-from aichat.modules.accounts import AccountError
 from aichat.modules.chat.recall import MEMORY_TOOLS, Recall
 from aichat.modules.media.processing import MediaProcessor, text_block
 from aichat.modules.memory.search import Memory, MemoryScope
@@ -245,11 +243,7 @@ class ReplyEngine:
             tools = tools,
             recall = recall,
         )
-        if (
-            tools is local_tools
-            or not recall.budget
-            or not await self._memory_available(recall = recall)
-        ):
+        if tools is local_tools:
             return prepared
         # 关闭原生思考时，供应商原生工具与本地函数分成独立请求。
         supplemental = [
@@ -259,7 +253,7 @@ class ReplyEngine:
                 'role': 'user',
                 'content': '现有准备资料：\n'
                 + prepared.text
-                + '\n按需通过聊天记忆补充，给出合并后的准备资料。',
+                + '\n按需查询本地资料。记忆可从其他会话或朋友圈补充。给出合并后的准备资料。',
             },
         ]
         local = await self._prepare_round(
@@ -273,14 +267,6 @@ class ReplyEngine:
             recall = recall,
         )
         return Preparation(text = local.text, messages = prepared.messages, recall = recall)
-
-    async def _memory_available(self, *, recall: Recall) -> bool:
-        try:
-            return await to_thread(
-                self.memory.available, scope = recall.scope, excluded = recall.recent
-            )
-        except AccountError:
-            return False
 
     async def _prepare_round(
         self,

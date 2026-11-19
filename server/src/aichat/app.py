@@ -90,7 +90,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app):
         tasks = [asyncio.create_task(coro = method()) for method in (
-            processing.serve, worker.serve, index.serve, memories.moments.serve,
+            processing.serve, worker.serve, index.serve, memories.moments.serve, assets.serve,
         )]
         try:
             yield

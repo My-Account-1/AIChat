@@ -1,25 +1,29 @@
 """受账号归属约束的附件字节与素材目录。"""
 
+import asyncio
 import hashlib
+import logging
 import mimetypes
 import re
 import wave
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import BinaryIO
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from PIL import Image, UnidentifiedImageError
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from aichat.config import PARSED_FORMATS, PLAIN_FORMATS, MediaOptions
 from aichat.modules.accounts import AccountError
 from aichat.modules.sync import emit
 from aichat.storage.database import Database
-from aichat.storage.media import Asset, MediaNote, MessageAsset
+from aichat.storage.media import Asset, MediaCall, MediaNote, MessageAsset
+from aichat.storage.moments import MomentRecord
 
 IMAGE_TYPES = {'JPEG': 'image/jpeg', 'PNG': 'image/png', 'WEBP': 'image/webp', 'GIF': 'image/gif'}
+logger = logging.getLogger(__name__)
 
 
 def asset_payload(asset: Asset) -> dict:
@@ -234,16 +238,51 @@ class Assets:
         with self.database.session() as session:
             return resolve_asset(session = session, account_id = account_id, asset_id = asset_id)
 
-    def discard_unpublished(self, *, asset_id: str) -> None:
+    def _unpublished(self):
+        images = func.json_each(MomentRecord.images).table_valued('value', joins_implicitly = True)
+        return select(Asset).where(
+            Asset.owner_id.is_not(None),
+            Asset.kind != 'sticker',
+            ~select(MessageAsset.message_id).where(MessageAsset.asset_id == Asset.id).exists(),
+            ~select(MediaNote.asset_id).where(MediaNote.asset_id == Asset.id).exists(),
+            ~select(MediaCall.asset_id).where(MediaCall.asset_id == Asset.id).exists(),
+            ~select(MomentRecord.id).where(
+                MomentRecord.account_id == Asset.owner_id,
+                images.c.value == Asset.id,
+            ).exists(),
+        )
+
+    def discard_unpublished(self, *, asset_id: str, before: str | None = None) -> None:
+        """在写事务内核实身份与引用，避免和发布或同 ID 上传交错。"""
         with self.database.session(write = True) as session:
-            if session.scalar(
-                statement = select(MessageAsset.message_id)
-                .where(MessageAsset.asset_id == asset_id)
-                .limit(1)
-            ):
-                return
-            session.delete(instance = session.get(entity = Asset, ident = asset_id))
-        self.path(asset_id = asset_id).unlink(missing_ok = True)
+            query = self._unpublished().where(Asset.id == asset_id)
+            if before is not None:
+                query = query.where(Asset.created_at < before)
+            asset = session.scalar(statement = query)
+            if asset is not None:
+                session.delete(instance = asset)
+                session.flush()
+                self.path(asset_id = asset_id).unlink(missing_ok = True)
+
+    def prune_unpublished(self, *, now: datetime) -> None:
+        """按年龄回收上传后未发布的素材，已发布记录和表情不占用此保留窗口。"""
+        before = (now - timedelta(days = self.options.unpublished_retention_days)).isoformat()
+        with self.database.session() as session:
+            ids = list(session.scalars(statement = self._unpublished()
+                .with_only_columns(Asset.id)
+                .where(Asset.created_at < before)
+                .order_by(Asset.created_at, Asset.id)))
+        for asset_id in ids:
+            try:
+                self.discard_unpublished(asset_id = asset_id, before = before)
+            except OSError:
+                logger.exception('无法清理未发布附件 %s', asset_id)
+
+    async def serve(self) -> None:
+        """启动时及运行期间定期扫描到期的上传。"""
+        while True:
+            await asyncio.to_thread(self.prune_unpublished, now = datetime.now(tz = UTC))
+            await asyncio.sleep(delay = 3600)
 
     def stickers(self, *, account_id: str) -> list[dict]:
         with self.database.session() as session:

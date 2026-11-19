@@ -96,6 +96,7 @@ class MediaOptions(BaseModel):
     file_bytes: int = Field(default = 32 * 1024**2, ge = 1024, le = 100 * 1024**2)
     voice_bytes: int = Field(default = 8 * 1024**2, ge = 1024, le = 8 * 1024**2)
     voice_seconds: int = Field(default = 120, ge = 1, le = 120)
+    unpublished_retention_days: int = Field(default = 30, ge = 1)
     images_per_round: int = Field(default = 3, ge = 1, le = 8)
     files_per_round: int = Field(default = 2, ge = 1, le = 8)
     annotation_model: str = 'deepseek-flash'
