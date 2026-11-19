@@ -117,6 +117,17 @@ class Recall:
             used += encoded + 1
         return added
 
+    def _include_results(self, *, result: dict, ceiling: int) -> list[dict]:
+        """片段按时间展示，注入模型时先为各片段的命中位置预留预算。"""
+        hits = result.get('hits', [])
+        anchors = {hit['anchor_id'] for hit in hits}
+        records = [
+            *result.get('records', []),
+            *(record for hit in hits for record in hit['records']),
+        ]
+        records.sort(key = lambda record: record['id'] not in anchors)
+        return self._include(records = records, ceiling = ceiling)
+
     async def automatic(self, *, context: dict) -> None:
         """近期输入已在回复上下文，只回补更早的相关记录。"""
         self.update_recent(context = context)
@@ -134,10 +145,7 @@ class Recall:
                 )
             except AccountError:
                 return
-            self._include(
-                records = [record for hit in result['hits'] for record in hit['records']],
-                ceiling = self.budget * 3 // 4,
-            )
+            self._include_results(result = result, ceiling = self.budget * 3 // 4)
 
     async def call(self, *, name: str, arguments: str) -> dict:
         try:
@@ -181,10 +189,8 @@ class Recall:
                 request = request,
                 excluded = self.recent | self.records.keys(),
             )
-            records = result.get('records', [])
-            records.extend(record for hit in result.get('hits', []) for record in hit['records'])
             return {
-                'records': self._include(records = records, ceiling = self.budget),
+                'records': self._include_results(result = result, ceiling = self.budget),
                 'next_before': result.get('next_before'),
             }
         except ValidationError:
