@@ -95,7 +95,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 val sameAccount = session != null && it.identityKey == identity
                 val settings = if (sameAccount) it.alerts else alerts.settings(identity)
                 val pending = if (foreground && sameAccount && it.initialized) {
-                    val candidates = alerts.candidates(it.chat, data.first, settings)
+                    val candidates = alerts.candidates(it.chat, data.first, checkNotNull(session).accountId, settings)
                     if (candidates.isEmpty()) it.pendingAlerts else candidates
                 } else {
                     emptyList()
@@ -113,9 +113,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             if (!previous.initialized || previous.identityKey != identity ||
-                previous.chat.conversations !== data.first.conversations
+                previous.chat.conversations !== data.first.conversations ||
+                previous.chat.contacts !== data.first.contacts
             ) {
-                notifications.reconcile(identity, data.first.conversations, mutable.value.alerts.muted)
+                notifications.reconcile(identity, data.first.visibleConversations, mutable.value.alerts.muted)
             }
         }
 
@@ -284,6 +285,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun avatar(load: () -> String) =
         action(block = { accounts.update(JSONObject().put("avatar", load())) })
+
+    suspend fun findPerson(username: String): ContactLookup =
+        withContext(Dispatchers.IO) { chats.findPerson(username) }
+
+    fun requestContact(peerId: String, requestId: String, saved: () -> Unit) =
+        action(block = { chats.requestContact(peerId, requestId) }, completed = saved)
+
+    fun acceptContact(requestId: String, saved: () -> Unit = {}) =
+        action(block = { chats.acceptContact(requestId) }, completed = saved)
+
+    fun changeContact(
+        contact: HumanContact,
+        change: ContactChange,
+        remark: String = "",
+        saved: () -> Unit = {},
+    ) = action(block = { chats.changeContact(contact, change, remark) }, completed = saved)
 
     fun logout() = action(block = { accounts.logout() }, connectionChange = true)
 

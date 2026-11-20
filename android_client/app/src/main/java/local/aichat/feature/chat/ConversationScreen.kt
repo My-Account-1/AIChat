@@ -34,6 +34,8 @@ import local.aichat.data.Friend
 import local.aichat.data.GroupInfo
 import local.aichat.data.MediaAsset
 import local.aichat.data.MediaInput
+import local.aichat.data.HumanContact
+import local.aichat.data.ContactChange
 import local.aichat.data.MessageLinks
 import local.aichat.platform.voiceInput
 import local.aichat.ui.*
@@ -74,6 +76,12 @@ internal sealed interface ConversationTarget {
         override val state
             get() = group.state
     }
+
+    data class Human(val contact: HumanContact) : ConversationTarget {
+        override val id get() = checkNotNull(contact.conversationId)
+        override val title get() = contact.displayName
+        override val state get() = contact.state
+    }
 }
 
 private const val MessageLimit = 8000
@@ -93,6 +101,7 @@ internal fun ConversationPage(
     val conversationId = target.id
     val group = (target as? ConversationTarget.Group)?.group
     val direct = (target as? ConversationTarget.Direct)?.friend
+    val human = (target as? ConversationTarget.Human)?.contact
     val friends = remember(state.chat.friends) { state.chat.friends.associateBy { it.id } }
     val participants =
         remember(group, friends) {
@@ -103,6 +112,7 @@ internal fun ConversationPage(
         val account = state.profile
         if (account != null && id == account.id)
             return group?.userNickname.orEmpty().ifBlank { account.nickname }
+        if (human != null && id == human.id) return human.displayName
         val friend = friends[id] ?: return fallback
         return group?.displayName(friend) ?: friend.displayName
     }
@@ -227,7 +237,7 @@ internal fun ConversationPage(
                 it.index == list.firstVisibleItemIndex
             }
         val wasFollowing = firstVisible?.key == latestId && list.firstVisibleItemScrollOffset == 0
-        val ownSend = followSentMessage && displayed.firstOrNull()?.senderKind == "user"
+        val ownSend = followSentMessage && displayed.firstOrNull()?.senderId == state.profile?.id
         if (
             next != latestId &&
                 next != null &&
@@ -277,24 +287,31 @@ internal fun ConversationPage(
     )
     HorizontalDivider(thickness = 0.5.dp)
     Column(Modifier.fillMaxSize().imePadding()) {
-        if (target.state == "inactive") {
+        if (target.state in listOf("inactive", "removed")) {
             Row(
                 Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    if (group == null) "已停用联系" else "群聊已停用",
+                    when {
+                        target.state == "removed" -> "你们已不是好友"
+                        group != null -> "群聊已停用"
+                        else -> "已停用联系"
+                    },
                     Modifier.weight(1f),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                TextButton(
-                    onClick = {
-                        if (group != null) model.groupActive(group.id, true)
-                        else if (direct != null) model.contact(direct.id, true)
-                    },
-                    enabled = !state.busy,
-                ) {
-                    Text("取消停用")
+                if (target.state == "inactive" && (human == null || human.stoppedByMe)) {
+                    TextButton(
+                        onClick = {
+                            if (group != null) model.groupActive(group.id, true)
+                            else if (direct != null) model.contact(direct.id, true)
+                            else if (human != null) model.changeContact(human, ContactChange.Resume)
+                        },
+                        enabled = !state.busy,
+                    ) {
+                        Text("取消停用")
+                    }
                 }
             }
         }
@@ -329,7 +346,7 @@ internal fun ConversationPage(
                     val quotedMessage = reference?.let(displayed::get)
                     MessageRow(
                         owner = state.profile,
-                        actor = actor,
+                        senderAvatar = human?.peer?.avatar ?: actor?.avatar,
                         sender = sender,
                         showSender = group != null,
                         message = message,
@@ -352,16 +369,21 @@ internal fun ConversationPage(
                             else null,
                         profile =
                             when {
+                                human != null -> profile
                                 actor == null -> null
                                 group == null -> profile
                                 else -> ({ memberProfile(actor.id) })
                             },
-                        nudgeActor = actionActor?.let { { nudge(it.id) } },
+                        nudgeActor = when {
+                            human != null && target.state == "active" -> ({ nudge(human.id) })
+                            actionActor != null -> ({ nudge(actionActor.id) })
+                            else -> null
+                        },
                         mentionActor =
                             if (group != null && actionActor != null)
                                 ({ mention(actionActor, group) })
                             else null,
-                        retry = { model.retryMessage(message.id) },
+                        retry = if (target.state == "active") ({ model.retryMessage(message.id) }) else null,
                         attachment =
                             message.links.asset?.let { asset ->
                                 { ChatAttachment(message.id, asset, model, playback) { previewAsset = it } }

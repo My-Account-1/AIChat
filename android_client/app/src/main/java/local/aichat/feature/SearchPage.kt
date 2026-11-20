@@ -34,6 +34,7 @@ import local.aichat.data.ChatData
 import local.aichat.data.ChatMessage
 import local.aichat.data.Friend
 import local.aichat.data.GroupInfo
+import local.aichat.data.HumanContact
 import local.aichat.ui.Avatar
 import local.aichat.ui.GroupAvatar
 import local.aichat.ui.messageTime
@@ -43,10 +44,11 @@ private class SearchIndex(chat: ChatData) {
     val friends = chat.friends.filter { it.state != "revoked" }
     val friendsById = friends.associateBy(Friend::id)
     val privateChats = friends.associateBy(Friend::conversationId)
+    val humanChats = chat.contacts.filter { it.visible }.associateBy(HumanContact::conversationId)
     val groups = chat.groups.filter { it.state != "dissolved" }.associateBy(GroupInfo::id)
     val messagesByConversation = chat.messagesByConversation
 
-    fun title(id: String) = groups[id]?.title ?: privateChats[id]?.displayName
+    fun title(id: String) = groups[id]?.title ?: privateChats[id]?.displayName ?: humanChats[id]?.displayName
 }
 
 @Composable
@@ -56,13 +58,16 @@ internal fun SearchPage(
     conversationId: String?,
     back: () -> Unit,
     openFriend: (String) -> Unit,
-    openChat: (id: String, roleId: String?, anchor: String?) -> Unit,
+    openHuman: (String) -> Unit,
+    openChat: (id: String, anchor: String?) -> Unit,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     val colors = MaterialTheme.colorScheme
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    val index = remember(state.chat.friends, state.chat.groups, state.chat.messagesByConversation) { SearchIndex(state.chat) }
+    val index = remember(state.chat.friends, state.chat.groups, state.chat.contacts, state.chat.messagesByConversation) {
+        SearchIndex(state.chat)
+    }
     val scope = index.title(conversationId.orEmpty())
     val label = when {
         contactsOnly -> "搜索联系人"
@@ -77,6 +82,10 @@ internal fun SearchPage(
     val groups = remember(index, term, conversationId, contactsOnly) {
         if (term.isEmpty() || contactsOnly || conversationId != null) emptyList()
         else index.groups.values.filter { it.title.contains(term, ignoreCase = true) }.sortedBy(GroupInfo::title)
+    }
+    val people = remember(index, term, conversationId) {
+        if (term.isEmpty() || conversationId != null) emptyList()
+        else index.humanChats.values.filter { it.active && it.matchesName(term) }.sortedBy(HumanContact::displayName)
     }
     val matches by produceState<List<ChatMessage>?>(emptyList(), index, term, conversationId, contactsOnly) {
         if (term.isEmpty() || contactsOnly) {
@@ -135,7 +144,18 @@ internal fun SearchPage(
         )
     }
     LazyColumn(Modifier.fillMaxSize().background(colors.surface).imePadding()) {
-        if (friends.isNotEmpty()) item { SearchHeading("联系人") }
+        if (friends.isNotEmpty() || people.isNotEmpty()) item { SearchHeading("联系人") }
+        items(people, key = { "human:" + it.id }) { person ->
+            SearchResult(
+                title = person.displayName,
+                detail = person.peer.username,
+                avatar = { Avatar(size = 40, imageData = person.peer.avatar) },
+                open = {
+                    keyboard?.hide()
+                    if (contactsOnly) openHuman(person.id) else openChat(checkNotNull(person.conversationId), null)
+                },
+            )
+        }
         items(friends, key = { "friend:" + it.id }) { friend ->
             SearchResult(
                 title = friend.displayName,
@@ -143,7 +163,7 @@ internal fun SearchPage(
                 avatar = { Avatar(size = 40, imageData = friend.avatar) },
                 open = {
                     keyboard?.hide()
-                    if (contactsOnly) openFriend(friend.id) else openChat(friend.conversationId, friend.id, null)
+                    if (contactsOnly) openFriend(friend.id) else openChat(friend.conversationId, null)
                 },
             )
         }
@@ -152,14 +172,12 @@ internal fun SearchPage(
             SearchResult(
                 title = group.title,
                 avatar = { GroupAvatar(group.avatars(state.profile, index.friendsById), size = 40) },
-                open = { keyboard?.hide(); openChat(group.id, null, null) },
+                open = { keyboard?.hide(); openChat(group.id, null) },
             )
         }
         if (matches == null) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
         if (matches.orEmpty().isNotEmpty()) item { SearchHeading(scope ?: "聊天记录") }
         items(matches.orEmpty(), key = { "message:" + it.id }) { message ->
-            val group = index.groups[message.conversationId]
-            val friend = index.privateChats[message.conversationId]
             val asset = message.links.asset
             val detail = if (asset?.kind == "file" && asset.name.contains(term, ignoreCase = true)) {
                 asset.name
@@ -167,14 +185,14 @@ internal fun SearchPage(
                 message.text.ifBlank { asset?.name.orEmpty() }
             }
             SearchResult(
-                title = if (conversationId == null) group?.title ?: checkNotNull(friend).displayName
+                title = if (conversationId == null) checkNotNull(index.title(message.conversationId))
                     else message.senderName,
                 detail = detail,
                 time = messageTime(message.createdAt),
-                open = { keyboard?.hide(); openChat(message.conversationId, friend?.id, message.id) },
+                open = { keyboard?.hide(); openChat(message.conversationId, message.id) },
             )
         }
-        if (term.isNotEmpty() && friends.isEmpty() && groups.isEmpty() && matches?.isEmpty() == true) {
+        if (term.isNotEmpty() && friends.isEmpty() && people.isEmpty() && groups.isEmpty() && matches?.isEmpty() == true) {
             item { SearchHeading("没有找到相关结果") }
         }
     }

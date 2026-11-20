@@ -17,6 +17,8 @@ import local.aichat.feature.accounts.*
 import local.aichat.feature.characters.*
 import local.aichat.feature.chat.ConversationPage
 import local.aichat.feature.chat.ConversationTarget
+import local.aichat.feature.contacts.*
+import local.aichat.data.ContactChange
 import local.aichat.feature.groups.CommonGroups
 import local.aichat.feature.groups.GroupSettings
 import local.aichat.feature.groups.SelectGroupMembers
@@ -36,6 +38,10 @@ private sealed interface Page : Serializable {
     data object Defaults : Page
     data object Limits : Page
     data object ChoosePreset : Page
+    data object AddContact : Page
+    data object FindPerson : Page
+    data object ContactRequests : Page
+    data object StoppedContacts : Page
     data object Presets : Page
     data object NewGroup : Page
     data object Moments : Page
@@ -44,6 +50,9 @@ private sealed interface Page : Serializable {
     data class Role(val id: String, val fromGroup: Boolean = false) : Page
     data class FriendSettings(val roleId: String) : Page
     data class PrivateChat(val roleId: String, val anchor: String? = null) : Page
+    data class HumanChat(val peerId: String, val anchor: String? = null) : Page
+    data class HumanProfile(val peerId: String) : Page
+    data class HumanRemark(val peerId: String) : Page
     data class GroupChat(val id: String, val anchor: String? = null) : Page
     data class GroupInfo(val id: String) : Page
     data class GroupMembers(val id: String) : Page
@@ -60,10 +69,14 @@ private sealed interface Page : Serializable {
         fun role(id: String, showRevoked: Boolean = false) =
             state.chat.friends.any { it.id == id && (showRevoked || it.state != "revoked") }
         fun group(id: String) = state.chat.groups.any { it.id == id && it.state != "dissolved" }
+        fun person(id: String) = state.chat.contacts.any { it.id == id && it.visible }
         return when (this) {
             is Role -> role(id, showRevoked = fromGroup)
             is FriendSettings -> role(roleId)
             is PrivateChat -> role(roleId)
+            is HumanChat -> person(peerId)
+            is HumanProfile -> person(peerId)
+            is HumanRemark -> person(peerId)
             is GroupChat -> group(id)
             is GroupInfo -> group(id)
             is GroupMembers -> group(id)
@@ -116,6 +129,11 @@ internal fun AppNavigation(
     fun open(next: Page) {
         if (stack.getOrNull(stack.lastIndex - 1)?.page == next) back() else push(next)
     }
+    fun destination(id: String, anchor: String? = null): Page {
+        state.chat.contacts.firstOrNull { it.conversationId == id }?.let { return Page.HumanChat(it.id, anchor) }
+        state.chat.friends.firstOrNull { it.conversationId == id }?.let { return Page.PrivateChat(it.id, anchor) }
+        return Page.GroupChat(id, anchor)
+    }
 
     LaunchedEffect(state.pendingAlerts, page, navIdentity) {
         val first = state.pendingAlerts.firstOrNull() ?: return@LaunchedEffect
@@ -124,6 +142,7 @@ internal fun AppNavigation(
             when (page) {
                 is Page.GroupChat -> page.id != candidate.conversationId
                 is Page.PrivateChat -> page.roleId != candidate.roleId
+                is Page.HumanChat -> state.chat.contacts.firstOrNull { it.id == page.peerId }?.conversationId != candidate.conversationId
                 else -> true
             }
         }
@@ -134,9 +153,9 @@ internal fun AppNavigation(
         val target = notificationDestination ?: return@LaunchedEffect
         if (!state.initialized || navIdentity != state.identityKey) return@LaunchedEffect
         if (state.signedIn && target.identity == state.identityKey) {
-            val summary = state.chat.conversations.firstOrNull { it.id == target.conversationId }
-            if (summary != null && summary.state !in listOf("revoked", "dissolved")) {
-                val next = summary.roleId?.let { Page.PrivateChat(it) } ?: Page.GroupChat(summary.id)
+            val summary = state.chat.visibleConversations.firstOrNull { it.id == target.conversationId }
+            if (summary != null) {
+                val next = destination(summary.id)
                 if (next != page && next.available(state)) open(next)
             }
         }
@@ -158,7 +177,7 @@ internal fun AppNavigation(
         tab = 0
         stack = arrayListOf(Entry(Page.Home))
     }
-    LaunchedEffect(state.chat.friends, state.chat.groups, state.chat.presets) {
+    LaunchedEffect(state.chat.friends, state.chat.groups, state.chat.presets, state.chat.contacts) {
         if (!state.signedIn || navIdentity != state.identityKey) return@LaunchedEffect
         val prefix = stack.takeWhile { it.page.available(state) }
         stack.drop(prefix.size).forEach { holder.removeState(it.key) }
@@ -181,8 +200,7 @@ internal fun AppNavigation(
                     TabBar(
                         tab = tab,
                         select = { tab = it },
-                        totalUnread = state.chat.conversations
-                            .filter { it.state !in listOf("revoked", "dissolved") }.sumOf { it.unread },
+                        totalUnread = state.chat.visibleConversations.sumOf { it.unread },
                     )
                 }
             },
@@ -205,11 +223,15 @@ internal fun AppNavigation(
                                 tab = tab,
                                 profile = { push(Page.Profile) },
                                 settings = { push(Page.Settings) },
-                                add = { push(Page.ChoosePreset) },
+                                add = { push(Page.AddContact) },
                                 presets = { push(Page.Presets) },
                                 open = { id, chatting ->
                                     push(if (chatting) Page.PrivateChat(id) else Page.Role(id))
                                 },
+                                openHuman = { id, chatting ->
+                                    push(if (chatting) Page.HumanChat(id) else Page.HumanProfile(id))
+                                },
+                                requests = { push(Page.ContactRequests) },
                                 createGroup = { push(Page.NewGroup) },
                                 openGroup = { push(Page.GroupChat(it)) },
                                 moments = { push(Page.Moments) },
@@ -221,9 +243,8 @@ internal fun AppNavigation(
                                 conversationId = page.conversationId,
                                 back = ::back,
                                 openFriend = { push(Page.Role(it)) },
-                                openChat = { id, roleId, anchor ->
-                                    push(if (roleId == null) Page.GroupChat(id, anchor) else Page.PrivateChat(roleId, anchor))
-                                },
+                                openHuman = { push(Page.HumanProfile(it)) },
+                                openChat = { id, anchor -> push(destination(id, anchor)) },
                             )
                             Page.Moments -> MomentsPage(
                                 state = state,
@@ -262,6 +283,7 @@ internal fun AppNavigation(
                                 activity = { push(Page.Limits) },
                                 preview = model::setPreview,
                                 notifications = notificationSettings,
+                                stoppedContacts = { push(Page.StoppedContacts) },
                             )
                             Page.Defaults -> DefaultModelsPage(
                                 state,
@@ -279,6 +301,41 @@ internal fun AppNavigation(
                             )
                             Page.ChoosePreset -> PresetChooser(state, back = ::back) { config ->
                                 edit(CharacterEditKind.NewRole, config ?: state.chat.defaults)
+                            }
+                            Page.AddContact -> AddContactPage(
+                                find = { push(Page.FindPerson) },
+                                addRole = { push(Page.ChoosePreset) },
+                                back = ::back,
+                            )
+                            Page.FindPerson -> FindPersonPage(
+                                state, model, back = ::back, open = { push(Page.HumanProfile(it)) },
+                            )
+                            Page.ContactRequests -> ContactRequestsPage(
+                                state = state,
+                                accept = { contact ->
+                                    model.acceptContact(checkNotNull(contact.requestId)) {
+                                        if (stack.last().key == entry.key) push(Page.HumanProfile(contact.id))
+                                    }
+                                },
+                                find = { push(Page.FindPerson) },
+                                back = ::back,
+                            )
+                            Page.StoppedContacts -> StoppedContactsPage(state, model, back = ::back)
+                            is Page.HumanProfile -> HumanProfilePage(
+                                contact = state.chat.contacts.first { it.id == page.peerId },
+                                state = state,
+                                model = model,
+                                back = ::back,
+                                chat = { open(Page.HumanChat(page.peerId)) },
+                                remark = { push(Page.HumanRemark(page.peerId)) },
+                            )
+                            is Page.HumanRemark -> {
+                                val contact = state.chat.contacts.first { it.id == page.peerId }
+                                HumanRemarkPage(contact, busy = state.busy, back = ::back, save = { value ->
+                                    model.changeContact(contact, ContactChange.Remark, remark = value) {
+                                        if (stack.last().key == entry.key) back()
+                                    }
+                                })
                             }
                             Page.Presets -> PresetManager(
                                 state = state,
@@ -306,6 +363,7 @@ internal fun AppNavigation(
                                             back()
                                             if (page.kind == CharacterEditKind.NewRole) {
                                                 back()
+                                                if (stack.last().page == Page.AddContact) back()
                                                 push(Page.Role(id))
                                             }
                                         }
@@ -405,6 +463,18 @@ internal fun AppNavigation(
                                 },
                                 initialMessageId = page.anchor,
                             )
+                            is Page.HumanChat -> {
+                                val contact = state.chat.contacts.first { it.id == page.peerId }
+                                ConversationPage(
+                                    state = state,
+                                    target = ConversationTarget.Human(contact),
+                                    model = model,
+                                    back = ::back,
+                                    profile = { open(Page.HumanProfile(page.peerId)) },
+                                    search = { push(Page.Search(conversationId = contact.conversationId)) },
+                                    initialMessageId = page.anchor,
+                                )
+                            }
                             Page.Server -> Unit
                         }
                     }

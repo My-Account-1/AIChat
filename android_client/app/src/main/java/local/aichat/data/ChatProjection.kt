@@ -22,6 +22,7 @@ internal class ChatProjection(private val store: LocalStore) {
         fun delta(kind: String) = byKind[kind].orEmpty()
         chat = chat.copy(
             friends = merge(chat.friends, delta("role"), Friend::id, Friend::from),
+            contacts = merge(chat.contacts, delta("contact"), HumanContact::id, HumanContact::from),
             conversations = merge(chat.conversations, delta("conversation"), ChatSummary::id, ChatSummary::from),
             messagesByConversation = mergeMessages(chat.messagesByConversation, delta("message")),
             presets = merge(chat.presets, delta("preset"), CharacterPreset::id) {

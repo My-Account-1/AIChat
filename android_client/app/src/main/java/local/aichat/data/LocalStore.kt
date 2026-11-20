@@ -175,6 +175,16 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         )
     }
 
+    /** 写入回执可能先于较旧的同步页到达，联系人保留服务端较新的投影。 */
+    internal fun saveContact(session: Session, value: JSONObject) {
+        val id = value.getString("id")
+        val current = readableDatabase.rawQuery(
+            "SELECT payload FROM entities WHERE server_id = ? AND account_id = ? AND kind = 'contact' AND id = ?",
+            arrayOf(session.serverId, session.accountId, id),
+        ).use { row -> if (row.moveToFirst()) JSONObject(row.getString(0)).getLong("revision") else 0L }
+        if (value.getLong("revision") > current) saveEntity(session, "contact", id, value)
+    }
+
     /** 隐藏标记占用同一个实体位置，内存投影也能按版本应用删除。 */
     internal data class EntityChange(val revision: Long, val kind: String, val id: String, val value: JSONObject?)
 
@@ -360,13 +370,14 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                             "server_id = ? AND account_id = ?",
                             arrayOf(session.serverId, session.accountId),
                         )
-                    "preset.deleted", "moment.hidden" ->
+                    "preset.deleted", "moment.hidden", "conversation.hidden" ->
                         saveEntity(
                             session = session,
                             kind = event.getString("kind").substringBefore('.'),
                             id = event.getString("entity_id"),
                             value = null,
                         )
+                    "contact.upsert" -> saveContact(session, event.getJSONObject("payload"))
                     "role.upsert",
                     "conversation.upsert",
                     "group.upsert",

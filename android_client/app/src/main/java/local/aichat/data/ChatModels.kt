@@ -49,6 +49,7 @@ data class ChatSummary(
     val lastText: String,
     val lastAt: String,
     val replyError: String?,
+    val type: String = "private",
 ) {
     companion object {
         fun from(value: JSONObject) =
@@ -63,6 +64,7 @@ data class ChatSummary(
                 lastAt = value.getString("last_at"),
                 replyError =
                     if (value.isNull("reply_error")) null else value.getString("reply_error"),
+                type = value.getString("type"),
             )
     }
 }
@@ -111,7 +113,16 @@ data class ChatData(
     val groups: List<GroupInfo> = emptyList(),
     val stickers: List<MediaAsset> = emptyList(),
     val moments: List<MomentPost> = emptyList(),
-)
+    val contacts: List<HumanContact> = emptyList(),
+) {
+    val visibleConversations: List<ChatSummary>
+        get() {
+            val visibleHumanIds = contacts.filter { it.visible }.mapTo(hashSetOf()) { it.conversationId }
+            return conversations.filter {
+                it.state !in listOf("revoked", "dissolved") && (it.type != "human" || it.id in visibleHumanIds)
+            }
+        }
+}
 
 internal fun JSONObject.optionalString(name: String): String? =
     if (isNull(name)) null else getString(name)

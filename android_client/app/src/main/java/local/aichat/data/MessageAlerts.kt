@@ -32,20 +32,24 @@ internal class MessageAlerts(private val preferences: SharedPreferences) {
     }
 
     /** 每个有新消息的会话提供一个候选，导航根据当前打开的会话选择提醒。 */
-    fun candidates(previous: ChatData, chat: ChatData, settings: AlertSettings): List<MessageAlert> =
-        chat.conversations.mapNotNull { summary ->
+    fun candidates(
+        previous: ChatData, chat: ChatData, accountId: String, settings: AlertSettings,
+    ): List<MessageAlert> =
+        chat.visibleConversations.mapNotNull { summary ->
             if (summary.state != "active" || summary.id in settings.muted) return@mapNotNull null
             val current = chat.messagesByConversation[summary.id].orEmpty()
             val before = previous.messagesByConversation[summary.id].orEmpty()
             if (current === before) return@mapNotNull null
-            // 本地发送回执可先于其他会话补收，比较各会话角色消息的位置。
-            val after = before.asReversed().firstOrNull { it.senderKind == "role" }?.seq ?: 0L
+            // 本地发送回执可先于其他会话补收，只比较对方消息的位置。
+            val after = before.asReversed().firstOrNull { it.senderId != accountId }?.seq ?: 0L
             val message = current.asReversed().asSequence()
                 .takeWhile { it.seq > maxOf(after, summary.readSeq) }
-                .firstOrNull { it.senderKind == "role" } ?: return@mapNotNull null
-            val title = if (summary.roleId == null)
-                chat.groups.first { it.id == message.conversationId }.title
-            else chat.friends.first { it.id == summary.roleId }.displayName
+                .firstOrNull { it.senderId != accountId } ?: return@mapNotNull null
+            val title = when (summary.type) {
+                "human" -> chat.contacts.firstOrNull { it.conversationId == summary.id && !it.stopped }?.displayName
+                "group" -> chat.groups.firstOrNull { it.id == summary.id }?.title
+                else -> chat.friends.firstOrNull { it.id == summary.roleId }?.displayName
+            } ?: return@mapNotNull null
             val text = if (!settings.preview) "收到新消息" else message.text.ifBlank {
                 when (message.links.asset?.kind) {
                     "image" -> "[图片]"

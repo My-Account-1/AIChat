@@ -27,6 +27,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import local.aichat.feature.contacts.PersonRow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import local.aichat.app.AppState
@@ -89,6 +90,8 @@ internal fun HomePage(
     add: () -> Unit,
     presets: () -> Unit,
     open: (String, Boolean) -> Unit,
+    openHuman: (String, Boolean) -> Unit,
+    requests: () -> Unit,
     createGroup: () -> Unit,
     openGroup: (String) -> Unit,
     moments: () -> Unit,
@@ -148,20 +151,21 @@ internal fun HomePage(
                 state.chat.outbox.filter { it.status == "failed" }.map { it.conversationId }.toSet()
             val pendingConversations = state.chat.outbox.map { it.conversationId }.toSet()
             val conversations =
-                state.chat.conversations
-                    .filter { it.state !in listOf("revoked", "dissolved") }
+                state.chat.visibleConversations
                     .filter {
                         it.roleId == null || it.lastSeq > 0 || it.state == "inactive" ||
                             it.id in state.chat.drafts || it.id in pendingConversations
                     }
                     .sortedByDescending { it.lastAt }
+            val direct = state.chat.contacts.filter { it.visible }.associateBy { it.conversationId }
             if (conversations.isEmpty()) EmptyFriends(add = add)
             else
                 LazyColumn(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
                     items(conversations, key = { it.id }) { conversation ->
                         val friend = friends[conversation.roleId]
                         val group = groups[conversation.id]
-                        val title = group?.title ?: friend?.displayName ?: return@items
+                        val human = direct[conversation.id]
+                        val title = group?.title ?: friend?.displayName ?: human?.displayName ?: return@items
                         val muted = conversation.id in state.alerts.muted
                         Row(
                             modifier =
@@ -169,6 +173,7 @@ internal fun HomePage(
                                     .clickable {
                                         if (group != null) openGroup(group.id)
                                         else if (friend != null) open(friend.id, true)
+                                        else if (human != null) openHuman(human.id, true)
                                     }
                                     .heightIn(min = 68.dp)
                                     .padding(horizontal = 14.dp, vertical = 10.dp),
@@ -177,7 +182,7 @@ internal fun HomePage(
                             Box(Modifier.size(48.dp)) {
                                 if (group != null)
                                     GroupAvatar(group.avatars(state.profile, friends))
-                                else Avatar(size = 48, imageData = friend?.avatar)
+                                else Avatar(size = 48, imageData = friend?.avatar ?: human?.peer?.avatar)
                                 if (conversation.unread > 0 && muted) {
                                     Box(
                                         Modifier.align(Alignment.TopEnd).offset(x = 2.dp, y = (-2).dp)
@@ -235,6 +240,8 @@ internal fun HomePage(
                                                 pending -> append("[待发送]")
                                                 conversation.state == "inactive" ->
                                                     append("[已停用] ${conversation.lastText}")
+                                                conversation.state == "removed" ->
+                                                    append("[只读] ${conversation.lastText}")
                                                 else -> append(conversation.lastText)
                                             }
                                         },
@@ -263,9 +270,29 @@ internal fun HomePage(
                 }
         }
         1 -> {
-            if (friends.isEmpty()) EmptyFriends(add)
-            else
-                LazyColumn(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
+            val incoming = state.chat.contacts.count { it.incoming }
+            val people = state.chat.contacts.filter { it.active && it.visible }.sortedBy { it.displayName }
+            LazyColumn(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
+                    item {
+                        SettingRow(
+                            title = "新的朋友",
+                            icon = Icons.Outlined.PersonAdd,
+                            value = if (incoming > 0) incoming.toString() else "",
+                            click = requests,
+                        )
+                    }
+                    items(people, key = { "human:" + it.id }) { person ->
+                        PersonRow(
+                            name = person.displayName, avatar = person.peer.avatar,
+                            open = { openHuman(person.id, false) },
+                        ) {
+                            if (person.stopped) Text(
+                                "已停用",
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                     items(friends.values.sortedBy { it.displayName }, key = { it.id }) { friend ->
                         Row(
                             modifier =

@@ -17,14 +17,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import local.aichat.data.ChatMessage
-import local.aichat.data.Friend
 import local.aichat.data.Profile
 import local.aichat.ui.Avatar
 
 @Composable
 internal fun MessageRow(
     owner: Profile?,
-    actor: Friend?,
+    senderAvatar: String?,
     sender: String,
     showSender: Boolean,
     message: ChatMessage,
@@ -35,10 +34,10 @@ internal fun MessageRow(
     profile: (() -> Unit)?,
     nudgeActor: (() -> Unit)?,
     mentionActor: (() -> Unit)?,
-    retry: () -> Unit,
+    retry: (() -> Unit)?,
     attachment: (@Composable () -> Unit)? = null,
 ) {
-    val own = message.senderKind == "user"
+    val own = message.senderId == owner?.id
     val bubbleActions =
         if (actions == null) Modifier
         else Modifier.combinedClickable(onClick = {}, onLongClick = actions)
@@ -54,7 +53,7 @@ internal fun MessageRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontSize = 13.sp,
             )
-            if (message.status == "failed") TextButton(onClick = retry) { Text("重试") }
+            if (message.status == "failed" && retry != null) TextButton(onClick = retry) { Text("重试") }
         }
         return
     }
@@ -75,13 +74,13 @@ internal fun MessageRow(
                         onLongClick = mentionActor,
                     )
             ) {
-                Avatar(size = 40, imageData = actor?.avatar, description = "${sender}头像")
+                Avatar(size = 40, imageData = senderAvatar, description = "${sender}头像")
             }
             Spacer(Modifier.width(11.dp))
         }
         if (own && message.status != "sent") {
             Box(Modifier.width(36.dp).heightIn(min = 44.dp), contentAlignment = Alignment.Center) {
-                if (message.status == "failed")
+                if (message.status == "failed" && retry != null)
                     IconButton(onClick = retry) {
                         Icon(
                             Icons.Outlined.ErrorOutline,
@@ -89,7 +88,8 @@ internal fun MessageRow(
                             tint = MaterialTheme.colorScheme.error,
                         )
                     }
-                else CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
+                else if (message.status == "pending")
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
             }
         }
         Column(
