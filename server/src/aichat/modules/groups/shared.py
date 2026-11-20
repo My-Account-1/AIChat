@@ -10,12 +10,11 @@ from sqlalchemy.orm import Session
 from aichat.modules.accounts import AccountError
 from aichat.modules.chat.access import shared_roster
 from aichat.modules.chat.conversations import ChatStore, now_text
-from aichat.modules.contacts import public_account
 from aichat.modules.groups.relations import last_sequence
 from aichat.modules.sync import emit
 from aichat.storage.contacts import DirectContact
-from aichat.storage.shared_groups import SharedInvitation, SharedMember, SharedRoom
-from aichat.storage.tables import Conversation
+from aichat.storage.shared_groups import SharedAvatar, SharedInvitation, SharedMember, SharedRoom, SharedRosterSnapshot
+from aichat.storage.tables import Conversation, ConversationKind
 
 
 class SharedGroups:
@@ -41,24 +40,51 @@ class SharedGroups:
         if room.owner_id != member.account_id:
             raise AccountError(message = '此操作由群主处理', status = 403)
 
-    def _roster(self, *, session: Session, room: SharedRoom) -> list[dict]:
+    def _roster(self, *, active) -> list[dict]:
         return [
-            public_account(account) | {'group_nickname': member.nickname, 'membership_id': member.membership_id}
-            for member, account in shared_roster(session = session, group_id = room.id)
+            {
+                'id': account.id,
+                'username': account.username,
+                'nickname': account.nickname,
+                'avatar_id': account.avatar_id,
+                'group_nickname': member.nickname,
+                'membership_id': member.membership_id,
+            }
+            for member, account in active
         ]
 
-    def _view(self, *, room: SharedRoom, member: SharedMember, roster: list[dict]) -> dict:
-        if member.archive is not None:
-            return member.archive
+    def _metadata(self, *, room: SharedRoom, member: SharedMember) -> dict:
         return {
-            'id': room.id, 'title': room.title, 'owner_id': room.owner_id, 'members': roster,
+            'id': room.id, 'title': room.title, 'owner_id': room.owner_id,
             'membership_id': member.membership_id, 'joined_seq': member.joined_seq,
             'cutoff': None, 'state': 'active', 'revision': room.revision,
         }
 
     def _current(self, *, session: Session, room: SharedRoom, member: SharedMember) -> dict:
-        roster = self._roster(session = session, room = room) if member.archive is None else []
-        return self._view(room = room, member = member, roster = roster)
+        if member.archive is not None:
+            return self._archive_view(session = session, member = member)
+        active = shared_roster(session = session, group_id = room.id)
+        return self._metadata(room = room, member = member) | {'members': self._roster(active = active)}
+
+    def _archive_view(self, *, session: Session, member: SharedMember) -> dict:
+        snapshot = session.get(entity = SharedRosterSnapshot, ident = member.archive['roster_id'])
+        return {key: value for key, value in member.archive.items() if key != 'roster_id'} | {'members': snapshot.members}
+
+    def _snapshot(self, *, session: Session, active) -> str:
+        identity = str(uuid4())
+        session.add(instance = SharedRosterSnapshot(
+            id = identity, members = self._roster(active = active),
+        ))
+        return identity
+
+    def avatar(self, *, account_id: str, group_id: str, avatar_id: str) -> dict:
+        """当前名单和归档名单分别授权各自引用的头像。"""
+        with self.database.session() as session:
+            room, member = self._access(session = session, group_id = group_id, account_id = account_id)
+            view = self._current(session = session, room = room, member = member)
+            if not any(person['avatar_id'] == avatar_id for person in view['members']):
+                raise AccountError(message = '头像不存在', status = 404)
+            return {'avatar': session.get(entity = SharedAvatar, ident = avatar_id).data}
 
     def _publish(
         self, *, session: Session, room: SharedRoom, closed: Sequence[SharedMember] = (),
@@ -66,15 +92,16 @@ class SharedGroups:
     ) -> list[str]:
         room.revision += 1
         active = shared_roster(session = session, group_id = room.id)
-        roster = [
-            public_account(account) | {'group_nickname': member.nickname, 'membership_id': member.membership_id}
-            for member, account in active
-        ]
+        roster = self._roster(active = active)
         recipients = [member for member, _ in active] + list(closed)
         for member in recipients:
+            value = (
+                self._archive_view(session = session, member = member) if member.archive is not None
+                else self._metadata(room = room, member = member) | {'members': roster}
+            )
             emit(
                 session = session, account_id = member.account_id, kind = 'shared_group.upsert',
-                entity_id = room.id, payload = self._view(room = room, member = member, roster = roster),
+                entity_id = room.id, payload = value,
             )
             if summaries:
                 self.chat.shared_summary(session = session, room = room, member = member)
@@ -114,10 +141,10 @@ class SharedGroups:
             self._join(session = session, room = room, account_id = friend_id, sequence = sequence)
 
     def _freeze(
-        self, *, room: SharedRoom, member: SharedMember, roster: list[dict], sequence: int, reason: str,
+        self, *, room: SharedRoom, member: SharedMember, roster_id: str, sequence: int, reason: str,
     ) -> None:
-        member.archive = self._view(room = room, member = member, roster = roster) | {
-            'cutoff': sequence, 'state': reason, 'revision': room.revision + 1,
+        member.archive = self._metadata(room = room, member = member) | {
+            'cutoff': sequence, 'state': reason, 'revision': room.revision + 1, 'roster_id': roster_id,
         }
         member.cutoff = sequence
 
@@ -131,7 +158,7 @@ class SharedGroups:
                 return self._current(session = session, room = room, member = member), []
             if session.get(entity = Conversation, ident = group_id) is not None:
                 raise AccountError(message = '群聊标识已使用', status = 409)
-            session.add(instance = Conversation(id = group_id, account_id = account_id))
+            session.add(instance = Conversation(id = group_id, account_id = account_id, kind = ConversationKind.SHARED))
             session.flush()
             room = SharedRoom(
                 id = group_id, creator_id = account_id, owner_id = account_id,
@@ -211,8 +238,9 @@ class SharedGroups:
                 room.confirmation_id = room.confirmation_after = None
                 recipients = self._publish(session = session, room = room)
             else:
+                active = shared_roster(session = session, group_id = room.id)
                 self._freeze(
-                    room = room, member = target, roster = self._roster(session = session, room = room),
+                    room = room, member = target, roster_id = self._snapshot(session = session, active = active),
                     sequence = last_sequence(session = session, group_id = group_id),
                     reason = 'left' if action == 'leave' else 'removed',
                 )
@@ -235,12 +263,13 @@ class SharedGroups:
             self._owner(room = room, member = owner)
             if room.confirmation_id != confirmation_id or time.time() < room.confirmation_after:
                 raise AccountError(message = '请完成解散确认', status = 409)
-            roster = self._roster(session = session, room = room)
-            members = [member for member, _ in shared_roster(session = session, group_id = room.id)]
+            active = shared_roster(session = session, group_id = room.id)
+            roster_id = self._snapshot(session = session, active = active)
+            members = [member for member, _ in active]
             sequence = last_sequence(session = session, group_id = room.id)
             room.dissolved_at = now_text()
             for member in members:
-                self._freeze(room = room, member = member, roster = roster, sequence = sequence, reason = 'dissolved')
+                self._freeze(room = room, member = member, roster_id = roster_id, sequence = sequence, reason = 'dissolved')
             recipients = self._publish(session = session, room = room, closed = members, summaries = True)
             return self._current(session = session, room = room, member = owner), recipients
 

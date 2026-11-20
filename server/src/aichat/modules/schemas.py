@@ -82,6 +82,7 @@ class SendMessage(BaseModel):
     reference_id: UUID | None = None
     nudge_target_id: UUID | None = None
     asset_id: UUID | None = None
+    membership_id: UUID | None = None
 
     @field_validator('id')
     @classmethod

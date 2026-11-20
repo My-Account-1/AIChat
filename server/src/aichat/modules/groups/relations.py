@@ -18,6 +18,7 @@ from aichat.storage.tables import (
     OPEN_REPLY_STATES,
     Account,
     Conversation,
+    ConversationKind,
     Message,
     ReplyTask,
     Role,
@@ -210,7 +211,7 @@ class Groups:
                     room = self._room(session = session, account_id = account_id, group_id = group_id),
                 )
             self._available(session = session, account_id = account_id, role_ids = role_ids)
-            session.add(instance = Conversation(id = group_id, account_id = account_id))
+            session.add(instance = Conversation(id = group_id, account_id = account_id, kind = ConversationKind.GROUP))
             session.flush()
             room = GroupRoom(id = group_id, title = title, created_at = datetime.now(tz = UTC).isoformat())
             session.add(instance = room)

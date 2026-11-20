@@ -21,11 +21,9 @@ from aichat.modules.memory.text import (
 )
 from aichat.storage.database import Database
 from aichat.storage.groups import GroupBoundary
-from aichat.storage.contacts import DirectContact
-from aichat.storage.shared_groups import SharedRoom
 from aichat.storage.media import IndexDirty
 from aichat.storage.memory import ChunkSource, IndexProgress, IndexVersion, MemoryText, SearchChunk
-from aichat.storage.tables import Conversation, Message, Role
+from aichat.storage.tables import Conversation, ConversationKind, Message, Role
 
 
 class MemoryIndex:
@@ -112,9 +110,7 @@ class MemoryIndex:
                 .outerjoin(Role, Role.id == Conversation.role_id)
                 .outerjoin(IndexProgress, IndexProgress.conversation_id == Conversation.id)
                 .where(
-                    ~select(DirectContact.id).where(DirectContact.id == Conversation.id).exists(),
-                    ~select(SharedRoom.id).where(SharedRoom.id == Conversation.id).exists(),
-                    or_(Conversation.role_id.is_(None), Role.state != 'revoked'),
+                    or_(Conversation.kind == ConversationKind.GROUP, Role.state != 'revoked'),
                     due,
                 )
                 .order_by(last_seq, Conversation.id)
@@ -256,7 +252,7 @@ class MemoryIndex:
                     .join(Conversation, Conversation.id == SearchChunk.conversation_id)
                     .outerjoin(Role, Role.id == Conversation.role_id)
                     .where(
-                        or_(Conversation.role_id.is_(None), Role.state != 'revoked'),
+                        or_(Conversation.kind == ConversationKind.GROUP, Role.state != 'revoked'),
                         SearchChunk.vector.is_(None),
                         Conversation.account_id.not_in(deferred),
                     )

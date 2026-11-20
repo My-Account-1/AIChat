@@ -43,3 +43,19 @@ class SharedInvitation(Base):
     id: Mapped[str] = mapped_column(primary_key = True)
     account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
     invitees: Mapped[list[str]] = mapped_column(JSON)
+
+
+class SharedAvatar(Base):
+    """群头像正文按内容地址只保存一次。"""
+
+    __tablename__ = 'shared_avatars'
+    id: Mapped[str] = mapped_column(primary_key = True)
+    data: Mapped[str]
+
+
+class SharedRosterSnapshot(Base):
+    """同一次退出或解散的群名单可由多个历史入口引用。"""
+
+    __tablename__ = 'shared_roster_snapshots'
+    id: Mapped[str] = mapped_column(primary_key = True)
+    members: Mapped[list[dict]] = mapped_column(JSON)

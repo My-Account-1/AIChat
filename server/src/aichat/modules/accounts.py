@@ -11,6 +11,7 @@ from uuid import uuid4
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 
+from aichat.storage.shared_groups import SharedAvatar
 from aichat.config import ServerOptions
 from aichat.storage.database import Database
 from aichat.modules.sync import emit
@@ -140,6 +141,15 @@ class Accounts:
             account = session.get(entity = Account, ident = account_id)
             for name, value in changes.items():
                 setattr(account, name, value)
+            if 'avatar' in changes:
+                avatar = account.avatar
+                avatar_id = hashlib.sha256(avatar.encode('ascii')).hexdigest() if avatar else None
+                if avatar and session.scalar(statement = select(SharedAvatar.id).where(
+                    SharedAvatar.id == avatar_id,
+                )) is None:
+                    session.add(instance = SharedAvatar(id = avatar_id, data = avatar))
+                    session.flush()
+                account.avatar_id = avatar_id
             value = profile(account)
             emit(
                 session = session,

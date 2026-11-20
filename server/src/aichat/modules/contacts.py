@@ -11,7 +11,7 @@ from aichat.modules.chat.access import direct_members
 from aichat.modules.chat.conversations import ChatStore, now_text
 from aichat.modules.sync import emit
 from aichat.storage.contacts import ContactRequest, DirectContact, DirectMember
-from aichat.storage.tables import Account, Conversation
+from aichat.storage.tables import Account, Conversation, ConversationKind
 
 
 ContactAction = Literal['stop', 'resume', 'delete', 'remark']
@@ -137,7 +137,9 @@ class HumanContacts:
 
             if contact.added_at is None:
                 contact.added_at = now_text()
-                session.add(instance = Conversation(id = contact.id, account_id = contact.first_id))
+                session.add(instance = Conversation(
+                    id = contact.id, account_id = contact.first_id, kind = ConversationKind.HUMAN,
+                ))
             contact.pending_id = None
             contact.accepted_id = request_id
             contact.active = True

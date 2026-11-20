@@ -1,12 +1,13 @@
 """以消息序号翻页、查找和定位同一授权范围内的历史。"""
 
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from aichat.modules.accounts import AccountError
 from aichat.modules.chat.access import ChatAccess
 from aichat.modules.chat.messages import message_payloads
 from aichat.storage.media import Asset, MessageAsset
+from aichat.storage.shared_groups import SharedMember
 from aichat.storage.tables import Message
 
 
@@ -40,7 +41,7 @@ def page(
     has_older = first is not None and session.scalar(statement = scope.with_only_columns(Message.seq)
         .where(Message.seq < first).limit(1)) is not None
     return {
-        'messages': message_payloads(session = session, rows = rows, include_notes = access.include_notes),
+        'messages': message_payloads(session = session, rows = rows, include_notes = access.has_roles),
         'has_older': has_older,
         'has_newer': bool(rows and rows[-1].seq < latest),
         'latest_seq': latest,
@@ -50,8 +51,26 @@ def page(
 def search(
     *, session: Session, access: ChatAccess, query: str, before: int | None, limit: int,
 ) -> dict:
+    return _matches(
+        session = session, scope = access.records(), query = query,
+        before = before, limit = limit, include_notes = access.has_roles,
+    )
+
+
+def search_shared(*, session: Session, account_id: str, query: str, before: int | None, limit: int) -> dict:
+    """全局搜索由本账号的共享群成员记录限定，包括只读截止位置。"""
+    scope = select(Message).join(SharedMember, SharedMember.group_id == Message.conversation_id).where(
+        SharedMember.account_id == account_id,
+        or_(SharedMember.cutoff.is_(None), Message.seq <= SharedMember.cutoff),
+    )
+    return _matches(
+        session = session, scope = scope, query = query, before = before, limit = limit, include_notes = False,
+    )
+
+
+def _matches(*, session: Session, scope, query: str, before: int | None, limit: int, include_notes: bool) -> dict:
     term = func.lower(query)
-    scope = access.records().outerjoin(MessageAsset, MessageAsset.message_id == Message.id).outerjoin(
+    scope = scope.outerjoin(MessageAsset, MessageAsset.message_id == Message.id).outerjoin(
         Asset, Asset.id == MessageAsset.asset_id,
     ).where(or_(
         func.instr(func.lower(Message.text), term) > 0,
@@ -62,6 +81,6 @@ def search(
     found = list(session.scalars(statement = scope.order_by(Message.seq.desc()).limit(limit + 1)))
     rows = found[:limit]
     return {
-        'messages': message_payloads(session = session, rows = rows, include_notes = access.include_notes),
+        'messages': message_payloads(session = session, rows = rows, include_notes = include_notes),
         'next_before': rows[-1].seq if len(found) > limit else None,
     }

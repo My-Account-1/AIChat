@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aichat.modules.media.assets import attached
+from aichat.storage.media import Asset, MessageAsset
 from aichat.storage.memory import MessageMention, MessageReference
 from aichat.storage.tables import Message
 
@@ -78,7 +79,20 @@ def directed_targets(*, session: Session, links: dict[str, Links]) -> dict[str, 
     return result
 
 
-def message_payload(message: Message, *, links: Links = Links(), asset: dict | None = None) -> dict:
+def reference_previews(*, session: Session, links: dict[str, Links]) -> dict:
+    """只返回组装气泡所需的摘要，旧引用无需下载整页。"""
+    targets = {link.reference for link in links.values() if link.reference}
+    if not targets:
+        return {}
+    rows = session.execute(statement = select(Message, Asset.name).outerjoin(
+        MessageAsset, MessageAsset.message_id == Message.id,
+    ).outerjoin(Asset, Asset.id == MessageAsset.asset_id).where(Message.id.in_(targets)))
+    return {message.id: (message, filename) for message, filename in rows}
+
+
+def message_payload(
+    message: Message, *, links: Links = Links(), asset: dict | None = None, references: dict | None = None,
+) -> dict:
     value = {
         name: getattr(message, name)
         for name in (
@@ -93,8 +107,19 @@ def message_payload(message: Message, *, links: Links = Links(), asset: dict | N
             'created_at',
         )
     }
+    reference = references.get(links.reference) if references and links.reference else None
+    preview = None
+    if reference and reference[0].conversation_id == message.conversation_id and reference[0].seq < message.seq:
+        original, filename = reference
+        label = {'file': f'[文件] {filename}', 'image': '[图片]', 'voice': '[语音]', 'sticker': '[表情]'}
+        preview = {
+            'sender_id': original.sender_id,
+            'sender_name': original.sender_name,
+            'text': (original.text or label.get(original.kind, ''))[:160],
+        }
     return value | {
         'reference_id': links.reference,
+        'reference_preview': preview,
         'mentioned_ids': sorted(links.mentioned),
         'nudge_target_id': links.nudge,
         'asset': asset,
@@ -108,4 +133,8 @@ def message_payloads(*, session: Session, rows: list[Message], include_notes: bo
     assets = attached(
         session = session, message_ids = [row.id for row in rows], include_notes = include_notes,
     )
-    return [message_payload(row, links = links[row.id], asset = assets.get(row.id)) for row in rows]
+    references = reference_previews(session = session, links = links)
+    return [
+        message_payload(row, links = links[row.id], asset = assets.get(row.id), references = references)
+        for row in rows
+    ]

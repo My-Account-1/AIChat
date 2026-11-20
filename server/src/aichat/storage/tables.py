@@ -1,5 +1,7 @@
 """持久实体；请求与模型输出由各自的 Pydantic 数据类校验。"""
 
+from enum import StrEnum
+
 from sqlalchemy import JSON, ForeignKey, Index, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -25,6 +27,7 @@ class Account(Base):
     password_hash: Mapped[str]
     nickname: Mapped[str]
     avatar: Mapped[str | None]
+    avatar_id: Mapped[str | None] = mapped_column(ForeignKey('shared_avatars.id'))
     timezone: Mapped[str]
     created_at: Mapped[str]
     login_failures: Mapped[int] = mapped_column(default = 0)
@@ -103,12 +106,22 @@ class RoleName(Base):
     recorded_at: Mapped[str]
 
 
+class ConversationKind(StrEnum):
+    """会话种类决定参与者授权和角色能力。"""
+
+    PRIVATE = 'private'
+    GROUP = 'group'
+    HUMAN = 'human'
+    SHARED = 'shared'
+
+
 class Conversation(Base):
     """个人会话保存所属账号，真人私聊通过同 ID 的成员授权。"""
 
     __tablename__ = 'conversations'
     id: Mapped[str] = mapped_column(primary_key = True)
     account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
+    kind: Mapped[str]
     role_id: Mapped[str | None] = mapped_column(ForeignKey('roles.id'), unique = True)
     read_seq: Mapped[int] = mapped_column(default = 0)
     reply_error: Mapped[str | None]

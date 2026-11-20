@@ -1,9 +1,9 @@
 """真人共享群的通信入口。"""
 
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Path
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -63,6 +63,14 @@ async def create(body: NewSharedGroup, account_id: CurrentAccount, service: ApiS
 @router.get('/{group_id}')
 def get(group_id: UUID, account_id: CurrentAccount, service: ApiServices):
     return service.shared_groups.get(account_id = account_id, group_id = str(group_id))
+
+
+@router.get('/{group_id}/avatars/{avatar_id}')
+def avatar(
+    group_id: UUID, avatar_id: Annotated[str, Path(pattern = r'^[0-9a-f]{64}$')],
+    account_id: CurrentAccount, service: ApiServices,
+):
+    return service.shared_groups.avatar(account_id = account_id, group_id = str(group_id), avatar_id = avatar_id)
 
 
 @router.post('/{group_id}/invitations')

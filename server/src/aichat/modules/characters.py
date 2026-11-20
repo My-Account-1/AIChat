@@ -15,7 +15,7 @@ from aichat.modules.chat.conversations import ChatStore, now_text
 from aichat.config import Catalog, Settings
 from aichat.storage.database import Database
 from aichat.modules.sync import emit
-from aichat.storage.tables import AccountDefaults, Conversation, Role, RoleName, RolePreset
+from aichat.storage.tables import AccountDefaults, Conversation, ConversationKind, Role, RoleName, RolePreset
 
 
 def require_role(*, session: Session, account_id: str, role_id: str) -> Role:
@@ -156,7 +156,9 @@ class Characters:
                 )
             )
             session.add(
-                instance = Conversation(id = conversation_id, account_id = account_id, role_id = role_id)
+                instance = Conversation(
+                    id = conversation_id, account_id = account_id, kind = ConversationKind.PRIVATE, role_id = role_id,
+                )
             )
             result = role_payload(session = session, role = role)
             emit(

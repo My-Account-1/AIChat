@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from aichat.storage.tables import Base, ServerIdentity
 # 注册各 Module 的 ORM 实体，供统一创建表结构。
 from aichat.storage import activity, contacts, groups, media, memory, moments  # noqa: F401
-from aichat.storage.shared_groups import SharedRoom
+from aichat.storage import shared_groups  # noqa: F401
 
 
 SCHEMA_VERSION = 1
@@ -66,10 +66,13 @@ class Database:
         with self.engine.connect().execution_options(sqlite_write = True) as connection, connection.begin():
             stored_version = connection.exec_driver_sql('PRAGMA user_version').scalar_one()
             if stored_version == SCHEMA_VERSION:
-                if not inspect(connection).has_table(table_name = contacts.DirectContact.__tablename__):
-                    raise RuntimeError('当前候选需要包含真人好友表的数据目录，请设置新的 data_dir。')
-                if not inspect(connection).has_table(table_name = SharedRoom.__tablename__):
-                    raise RuntimeError('当前候选需要包含共享群表的数据目录，请设置新的 data_dir。')
+                schema = inspect(connection)
+                if any(
+                    not schema.has_table(table.name)
+                    or set(table.columns.keys()) != {column['name'] for column in schema.get_columns(table.name)}
+                    for table in Base.metadata.sorted_tables
+                ):
+                    raise RuntimeError('当前候选需要完整的数据结构，请设置新的 data_dir。')
                 return
             has_tables = connection.exec_driver_sql(
                 "SELECT 1 FROM sqlite_schema WHERE type = 'table' LIMIT 1"

@@ -20,6 +20,7 @@ from aichat.modules.chat.messages import (
     message_payload,
     message_payloads,
     read_links,
+    reference_previews,
     save_links,
 )
 from aichat.modules.groups.relations import members, model_roster
@@ -33,6 +34,7 @@ from aichat.storage.tables import (
     OPEN_REPLY_STATES,
     Account,
     Conversation,
+    ConversationKind,
     Message,
     ReplyTask,
     Role,
@@ -64,7 +66,7 @@ class ChatStore:
         session.flush()
         room = (
             session.get(entity = GroupRoom, ident = conversation.id)
-            if member is None and conversation.role_id is None
+            if conversation.kind == ConversationKind.GROUP
             else None
         )
         role = session.get(entity = Role, ident = conversation.role_id) if conversation.role_id else None
@@ -87,7 +89,7 @@ class ChatStore:
             'id': conversation.id,
             'role_id': conversation.role_id,
             'state': state if member else room.state if room else role.state,
-            'type': 'shared' if isinstance(member, SharedMember) else 'human' if member else 'group' if room else 'private',
+            'type': conversation.kind,
             'read_seq': read_seq,
             'unread': unread,
             'last_text': preview,
@@ -219,7 +221,7 @@ class ChatStore:
                 contact = access.contact, members = direct_members(session = session, contact_id = access.contact.id),
             )
         conversation = access.conversation
-        if conversation.role_id is None:
+        if conversation.kind == ConversationKind.GROUP:
             return session.get(entity = GroupRoom, ident = conversation.id).state
         return session.get(entity = Role, ident = conversation.role_id).state
 
@@ -234,6 +236,7 @@ class ChatStore:
         reference_id: str | None = None,
         nudge_target_id: str | None = None,
         asset_id: str | None = None,
+        membership_id: str | None = None,
     ) -> dict:
         """同一消息 ID 重试返回同一条正式记录。"""
         links = Links(mentioned = mentioned_ids, reference = reference_id, nudge = nudge_target_id)
@@ -245,8 +248,6 @@ class ChatStore:
             state = self.interaction_state(session = session, access = access)
             if state in ('revoked', 'dissolved'):
                 raise AccountError(message = '会话已关闭', status = 410)
-            if state == 'archived':
-                raise AccountError(message = '当前群聊为只读历史', status = 409)
             existing = session.scalar(statement = select(Message).where(Message.id == message_id))
             if existing is not None:
                 attachment = session.get(entity = MessageAsset, ident = existing.id)
@@ -254,6 +255,8 @@ class ChatStore:
                     existing.account_id != account_id
                     or existing.conversation_id != conversation_id
                     or existing.sender_kind != 'user'
+                    or (access.shared is not None and access.shared.cutoff is not None
+                        and existing.seq > access.shared.cutoff)
                     or (existing.kind != 'nudge' and existing.text != text)
                     or (existing.kind == 'nudge') != bool(nudge_target_id)
                     or (attachment.asset_id if attachment else None) != asset_id
@@ -263,26 +266,32 @@ class ChatStore:
                 if recorded != links:
                     raise AccountError(message = '消息重试关联不一致', status = 409)
                 return message_payloads(
-                    session = session, rows = [existing], include_notes = access.include_notes,
+                    session = session, rows = [existing], include_notes = access.has_roles,
                 )[0]
+            if state == 'archived':
+                raise AccountError(message = '当前群聊为只读历史', status = 409)
+            if access.shared is not None and access.shared.membership_id != membership_id:
+                raise AccountError(message = '群成员关系已更新，请检查待发送的消息', status = 409)
             if state != 'active':
                 detail = '请重新添加好友后发送消息' if state == 'removed' else '当前会话已停用'
                 raise AccountError(message = detail, status = 409)
 
-            user = session.get(entity = Account, ident = account_id)
             if access.shared is not None:
+                roster = shared_roster(session = session, group_id = conversation_id, with_profiles = False)
                 names = {
                     person.id: member.nickname or person.nickname
-                    for member, person in shared_roster(session = session, group_id = conversation_id)
+                    for member, person in roster
                 }
             elif access.contact is not None:
+                user = session.get(entity = Account, ident = account_id)
                 peer = session.get(entity = Account, ident = access.contact.other(account_id = account_id))
                 names = {account_id: user.nickname, peer.id: peer.nickname}
-            elif conversation.role_id is None:
+            elif conversation.kind == ConversationKind.GROUP:
                 room = session.get(entity = GroupRoom, ident = conversation_id)
                 roster = model_roster(session = session, room = room, account_id = account_id)
                 names = {person['id']: person['name'] for person in roster}
             else:
+                user = session.get(entity = Account, ident = account_id)
                 role = session.get(entity = Role, ident = conversation.role_id)
                 names = {account_id: user.nickname, role.id: role.config['nickname']}
             if mentioned_ids - names.keys() or (nudge_target_id and nudge_target_id not in names):
@@ -310,11 +319,11 @@ class ChatStore:
             )
             value = self.publish_message(
                 session = session, message = message, links = links, asset = asset,
-                include_notes = access.include_notes,
+                include_notes = access.has_roles,
             )
             if access.shared is not None:
                 shared_room = session.get(entity = SharedRoom, ident = conversation_id)
-                for member, _ in shared_roster(session = session, group_id = conversation_id):
+                for member, _ in roster:
                     self.shared_summary(session = session, room = shared_room, member = member)
                 return value
             if access.contact is not None:
@@ -325,10 +334,10 @@ class ChatStore:
                 return value
             cancel_wakes(
                 session = session, conversation_id = conversation_id,
-                group_default = conversation.role_id is None,
+                group_default = conversation.kind == ConversationKind.GROUP,
             )
             conversation.reply_error = None
-            if conversation.role_id is not None:
+            if conversation.kind == ConversationKind.PRIVATE:
                 self.ensure_task(session = session, conversation = conversation)
             self.emit_conversation(session = session, conversation_id = conversation_id)
             return value
@@ -347,7 +356,10 @@ class ChatStore:
             media = attached(
                 session = session, message_ids = [message.id], include_notes = include_notes,
             )[message.id]
-        value = message_payload(message, links = links, asset = media)
+        value = message_payload(
+            message, links = links, asset = media,
+            references = reference_previews(session = session, links = {message.id: links}),
+        )
         for account_id in message_audience(session = session, message = message):
             emit(
                 session = session,
@@ -382,6 +394,12 @@ class ChatStore:
             access = self._readable(session = session, account_id = account_id, conversation_id = conversation_id)
             return chat_history.search(
                 session = session, access = access, query = query, before = before, limit = limit,
+            )
+
+    def search_shared(self, *, account_id: str, query: str, before: int | None, limit: int) -> dict:
+        with self.database.session() as session:
+            return chat_history.search_shared(
+                session = session, account_id = account_id, query = query, before = before, limit = limit,
             )
 
     def mark_read(self, *, account_id: str, conversation_id: str, seq: int) -> dict:
@@ -420,11 +438,11 @@ class ChatStore:
                 session = session, conversation_id = conversation_id, account_id = account_id
             )
             conversation = access.conversation
-            if not access.include_notes:
+            if not access.has_roles:
                 raise AccountError(message = '真人会话没有角色回复任务', status = 404)
             if self.interaction_state(session = session, access = access) != 'active':
                 raise AccountError(message = '当前会话已停用', status = 409)
-            if conversation.role_id is None:
+            if conversation.kind == ConversationKind.GROUP:
                 for member, _ in members(session = session, group_id = conversation_id):
                     ensure_group_task(
                         session = session, group_id = conversation_id, role_id = member.role_id

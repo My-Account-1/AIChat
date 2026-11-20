@@ -3,12 +3,12 @@
 from dataclasses import dataclass
 
 from sqlalchemy import exists, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from aichat.modules.accounts import AccountError
 from aichat.storage.contacts import DirectContact, DirectMember
-from aichat.storage.shared_groups import SharedMember, SharedRoom
-from aichat.storage.tables import Account, Conversation, Message
+from aichat.storage.shared_groups import SharedMember
+from aichat.storage.tables import Account, Conversation, ConversationKind, Message
 
 
 @dataclass(frozen = True)
@@ -21,8 +21,8 @@ class ChatAccess:
     shared: SharedMember | None = None
 
     @property
-    def include_notes(self) -> bool:
-        return self.member is None and self.shared is None
+    def has_roles(self) -> bool:
+        return self.conversation.kind in (ConversationKind.PRIVATE, ConversationKind.GROUP)
 
     def records(self):
         scope = select(Message).where(Message.conversation_id == self.conversation.id)
@@ -46,8 +46,6 @@ def direct_state(*, contact: DirectContact, members: list[DirectMember]) -> str:
 def visible_conversation(*, account_id: str, message_seq = None):
     """聊天和附件按成员资格授权，指定消息时使用同一截止位置。"""
     conversation_id = Conversation.id
-    direct = exists().where(DirectContact.id == conversation_id)
-    shared = exists().where(SharedRoom.id == conversation_id)
     member = exists().where(
         DirectMember.contact_id == conversation_id,
         DirectMember.account_id == account_id,
@@ -58,7 +56,12 @@ def visible_conversation(*, account_id: str, message_seq = None):
     )
     if message_seq is not None:
         group_member = group_member.where(SharedMember.cutoff.is_(None) | (message_seq <= SharedMember.cutoff))
-    return member | group_member | (~direct & ~shared & (Conversation.account_id == account_id))
+    return (
+        ((Conversation.kind == ConversationKind.HUMAN) & member)
+        | ((Conversation.kind == ConversationKind.SHARED) & group_member)
+        | (Conversation.kind.in_((ConversationKind.PRIVATE, ConversationKind.GROUP))
+           & (Conversation.account_id == account_id))
+    )
 
 
 def require_chat(*, session: Session, conversation_id: str, account_id: str) -> ChatAccess:
@@ -70,17 +73,18 @@ def require_chat(*, session: Session, conversation_id: str, account_id: str) -> 
     )
     if conversation is None:
         raise AccountError(message = '会话不存在', status = 404)
-    member = session.get(entity = DirectMember, ident = (conversation_id, account_id))
-    if member is None:
+    if conversation.kind == ConversationKind.HUMAN:
+        return ChatAccess(
+            conversation = conversation,
+            member = session.get(entity = DirectMember, ident = (conversation_id, account_id)),
+            contact = session.get(entity = DirectContact, ident = conversation_id),
+        )
+    if conversation.kind == ConversationKind.SHARED:
         return ChatAccess(
             conversation = conversation,
             shared = session.get(entity = SharedMember, ident = (conversation_id, account_id)),
         )
-    return ChatAccess(
-        conversation = conversation,
-        member = member,
-        contact = session.get(entity = DirectContact, ident = conversation_id),
-    )
+    return ChatAccess(conversation = conversation)
 
 
 def shared_recipients(*, session: Session, group_id: str) -> tuple[str, ...]:
@@ -89,25 +93,30 @@ def shared_recipients(*, session: Session, group_id: str) -> tuple[str, ...]:
     )))
 
 
-def shared_roster(*, session: Session, group_id: str):
-    return session.execute(statement = select(SharedMember, Account).join(
+def shared_roster(*, session: Session, group_id: str, with_profiles: bool = True):
+    statement = select(SharedMember, Account).join(
         Account, Account.id == SharedMember.account_id,
     ).where(
         SharedMember.group_id == group_id, SharedMember.cutoff.is_(None),
-    ).order_by(SharedMember.joined_seq, SharedMember.account_id)).all()
+    ).order_by(SharedMember.joined_seq, SharedMember.account_id)
+    fields = (Account.nickname, Account.username, Account.avatar_id) if with_profiles else (Account.nickname,)
+    return session.execute(statement = statement.options(load_only(*fields))).all()
 
 
 def human_conversations(*, session: Session, ids: set[str]) -> set[str]:
-    return set(session.scalars(statement = select(DirectContact.id).where(
-        DirectContact.id.in_(ids),
-    ).union_all(select(SharedRoom.id).where(SharedRoom.id.in_(ids)))))
+    return set(session.scalars(statement = select(Conversation.id).where(
+        Conversation.id.in_(ids), Conversation.kind.in_((ConversationKind.HUMAN, ConversationKind.SHARED)),
+    )))
 
 
 def message_audience(*, session: Session, message: Message) -> tuple[str, ...]:
     """共享记录只投递给当前入口仍可见的成员。"""
-    if session.get(entity = SharedRoom, ident = message.conversation_id) is not None:
+    kind = session.get(entity = Conversation, ident = message.conversation_id).kind
+    if kind == ConversationKind.SHARED:
         return shared_recipients(session = session, group_id = message.conversation_id)
-    members = direct_members(session = session, contact_id = message.conversation_id)
-    if not members:
+    if kind != ConversationKind.HUMAN:
         return (message.account_id,)
-    return tuple(member.account_id for member in members if not member.hidden)
+    return tuple(
+        member.account_id for member in direct_members(session = session, contact_id = message.conversation_id)
+        if not member.hidden
+    )
