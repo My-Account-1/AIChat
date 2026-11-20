@@ -175,14 +175,17 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         )
     }
 
-    /** 写入回执可能先于较旧的同步页到达，联系人保留服务端较新的投影。 */
-    internal fun saveContact(session: Session, value: JSONObject) {
+    internal fun entity(session: Session, kind: String, id: String): JSONObject? =
+        readableDatabase.rawQuery(
+            "SELECT payload FROM entities WHERE server_id = ? AND account_id = ? AND kind = ? AND id = ?",
+            arrayOf(session.serverId, session.accountId, kind, id),
+        ).use { row -> if (row.moveToFirst()) row.getString(0)?.let(::JSONObject) else null }
+
+    /** 写入回执可能先于较旧的同步页到达，采用服务端较新的投影。 */
+    internal fun saveRevisionedEntity(session: Session, kind: String, value: JSONObject) {
         val id = value.getString("id")
-        val current = readableDatabase.rawQuery(
-            "SELECT payload FROM entities WHERE server_id = ? AND account_id = ? AND kind = 'contact' AND id = ?",
-            arrayOf(session.serverId, session.accountId, id),
-        ).use { row -> if (row.moveToFirst()) JSONObject(row.getString(0)).getLong("revision") else 0L }
-        if (value.getLong("revision") > current) saveEntity(session, "contact", id, value)
+        val current = entity(session, kind, id)?.getLong("revision") ?: 0L
+        if (value.getLong("revision") > current) saveEntity(session, kind, id, value)
     }
 
     /** 隐藏标记占用同一个实体位置，内存投影也能按版本应用删除。 */
@@ -377,7 +380,9 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                             id = event.getString("entity_id"),
                             value = null,
                         )
-                    "contact.upsert" -> saveContact(session, event.getJSONObject("payload"))
+                    "contact.upsert", "shared_group.upsert" -> saveRevisionedEntity(
+                        session, event.getString("kind").substringBefore('.'), event.getJSONObject("payload"),
+                    )
                     "role.upsert",
                     "conversation.upsert",
                     "group.upsert",

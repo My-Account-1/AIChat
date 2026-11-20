@@ -14,7 +14,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.delay
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.data.Friend
@@ -113,13 +112,6 @@ internal fun GroupSettings(
 ) {
     var edit by remember { mutableStateOf<EditGroupValue?>(null) }
     var confirmation by remember { mutableStateOf<JSONObject?>(null) }
-    var remaining by remember { mutableIntStateOf(0) }
-    LaunchedEffect(confirmation) {
-        while (confirmation != null && remaining > 0) {
-            delay(1000)
-            remaining--
-        }
-    }
     val friends = state.chat.friends.associateBy { it.id }
     val active = remember(group.members) { group.members.filter { it.active } }
     var memberSearch by rememberSaveable(group.id) { mutableStateOf("") }
@@ -177,10 +169,7 @@ internal fun GroupSettings(
                 modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).height(56.dp),
                 enabled = !state.busy,
                 onClick = {
-                    model.requestDissolution(group.id) {
-                        remaining = kotlin.math.ceil(it.getDouble("wait_seconds")).toInt()
-                        confirmation = it
-                    }
+                    model.requestDissolution(group.id) { confirmation = it }
                 },
             ) {
                 Text("解散群聊", color = MaterialTheme.colorScheme.error)
@@ -250,25 +239,14 @@ internal fun GroupSettings(
         )
     }
     confirmation?.let { token ->
-        AlertDialog(
-            onDismissRequest = { confirmation = null },
-            title = { Text("解散群聊？") },
-            text = { Text("解散后会从消息列表移除该群。") },
-            confirmButton = {
-                TextButton(
-                    enabled = remaining == 0 && !state.busy,
-                    onClick = {
-                        confirmation = null
-                        model.dissolveGroup(group.id, token.getString("confirmation_id"))
-                    },
-                ) {
-                    Text(
-                        if (remaining == 0) "确认解散" else "确认解散（$remaining）",
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-            },
-            dismissButton = { TextButton(onClick = { confirmation = null }) { Text("取消") } },
+        val id = token.getString("confirmation_id")
+        TimedGroupDissolution(
+            token = id,
+            seconds = token.getDouble("wait_seconds"),
+            text = "解散后会从消息列表移除该群。",
+            busy = state.busy,
+            dismiss = { confirmation = null },
+            confirm = { model.dissolveGroup(group.id, id) },
         )
     }
 }

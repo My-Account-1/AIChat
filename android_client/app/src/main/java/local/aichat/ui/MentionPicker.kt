@@ -15,38 +15,40 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import local.aichat.data.Friend
+
+internal data class MentionOption(val id: String, val name: String, val avatar: String?, val aliases: List<String>)
 
 @Composable
 internal fun MentionPicker(
     title: String,
-    friends: List<Friend>,
-    name: (Friend) -> String,
+    options: List<MentionOption>,
     dismiss: () -> Unit,
-    select: (Friend) -> Unit,
+    select: (MentionOption) -> Unit,
 ) {
     var search by remember { mutableStateOf("") }
     val term = search.trim()
-    val matches = friends.filter { it.matchesName(term, name(it)) }
+    val matches = options.filter {
+        it.name.contains(term, ignoreCase = true) || it.aliases.any { alias -> alias.contains(term, ignoreCase = true) }
+    }
     AlertDialog(
         onDismissRequest = dismiss,
         title = { Text(title) },
         text = {
             Column {
-                if (friends.size >= 8) Field(search, { search = it }, "搜索成员", enabled = true)
+                if (options.size >= 8) Field(search, { search = it }, "搜索成员", enabled = true)
                 if (matches.isEmpty()) {
                     Text(if (term.isEmpty()) "没有可提及的好友" else "没有匹配的成员")
                 }
                 LazyColumn(Modifier.heightIn(max = 260.dp)) {
-                    items(matches, key = Friend::id) { friend ->
+                    items(matches, key = MentionOption::id) { person ->
                         Row(
                             Modifier.fillMaxWidth().heightIn(min = 52.dp)
-                                .clickable { select(friend) }.padding(horizontal = 8.dp),
+                                .clickable { select(person) }.padding(horizontal = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Avatar(size = 34, imageData = friend.avatar)
+                            Avatar(size = 34, imageData = person.avatar)
                             Spacer(Modifier.width(12.dp))
-                            Text(name(friend))
+                            Text(person.name)
                         }
                     }
                 }

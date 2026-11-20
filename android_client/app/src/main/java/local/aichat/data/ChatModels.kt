@@ -114,6 +114,7 @@ data class ChatData(
     val stickers: List<MediaAsset> = emptyList(),
     val moments: List<MomentPost> = emptyList(),
     val contacts: List<HumanContact> = emptyList(),
+    val sharedGroups: List<SharedGroup> = emptyList(),
 ) {
     val visibleConversations: List<ChatSummary>
         get() {

@@ -48,6 +48,7 @@ internal class MessageAlerts(private val preferences: SharedPreferences) {
             val title = when (summary.type) {
                 "human" -> chat.contacts.firstOrNull { it.conversationId == summary.id && !it.stopped }?.displayName
                 "group" -> chat.groups.firstOrNull { it.id == summary.id }?.title
+                "shared" -> chat.sharedGroups.firstOrNull { it.id == summary.id && it.active }?.title
                 else -> chat.friends.firstOrNull { it.id == summary.roleId }?.displayName
             } ?: return@mapNotNull null
             val text = if (!settings.preview) "收到新消息" else message.text.ifBlank {

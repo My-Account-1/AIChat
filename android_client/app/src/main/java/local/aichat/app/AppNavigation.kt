@@ -17,11 +17,10 @@ import local.aichat.feature.accounts.*
 import local.aichat.feature.characters.*
 import local.aichat.feature.chat.ConversationPage
 import local.aichat.feature.chat.ConversationTarget
+import local.aichat.feature.chat.SharedConversationPage
 import local.aichat.feature.contacts.*
 import local.aichat.data.ContactChange
-import local.aichat.feature.groups.CommonGroups
-import local.aichat.feature.groups.GroupSettings
-import local.aichat.feature.groups.SelectGroupMembers
+import local.aichat.feature.groups.*
 import local.aichat.feature.memory.MemoryScreen
 import local.aichat.feature.moments.MomentsPage
 import local.aichat.feature.moments.PublishMomentPage
@@ -44,6 +43,8 @@ private sealed interface Page : Serializable {
     data object StoppedContacts : Page
     data object Presets : Page
     data object NewGroup : Page
+    data object GroupKind : Page
+    data object NewSharedGroup : Page
     data object Moments : Page
     data object PublishMoment : Page
     data class Search(val contactsOnly: Boolean = false, val conversationId: String? = null) : Page
@@ -56,6 +57,12 @@ private sealed interface Page : Serializable {
     data class GroupChat(val id: String, val anchor: String? = null) : Page
     data class GroupInfo(val id: String) : Page
     data class GroupMembers(val id: String) : Page
+    data class SharedChat(val id: String, val anchor: String? = null) : Page
+    data class SharedInfo(val id: String) : Page
+    data class SharedRoster(val id: String) : Page
+    data class SharedInvite(val id: String) : Page
+    data class SharedEdit(val id: String, val field: String) : Page
+    data class SharedSearch(val id: String) : Page
     data class SharedGroups(val roleId: String) : Page
     data class Memory(val roleId: String, val source: String? = null, val anchor: String? = null) : Page
     data class Editor(
@@ -70,6 +77,8 @@ private sealed interface Page : Serializable {
             state.chat.friends.any { it.id == id && (showRevoked || it.state != "revoked") }
         fun group(id: String) = state.chat.groups.any { it.id == id && it.state != "dissolved" }
         fun person(id: String) = state.chat.contacts.any { it.id == id && it.visible }
+        fun shared(id: String, activeOnly: Boolean = false) =
+            state.chat.sharedGroups.any { it.id == id && (!activeOnly || it.active) }
         return when (this) {
             is Role -> role(id, showRevoked = fromGroup)
             is FriendSettings -> role(roleId)
@@ -80,6 +89,12 @@ private sealed interface Page : Serializable {
             is GroupChat -> group(id)
             is GroupInfo -> group(id)
             is GroupMembers -> group(id)
+            is SharedChat -> shared(id)
+            is SharedInfo -> shared(id)
+            is SharedRoster -> shared(id)
+            is SharedSearch -> shared(id)
+            is SharedInvite -> shared(id, activeOnly = true)
+            is SharedEdit -> shared(id, activeOnly = true)
             is SharedGroups -> role(roleId)
             is Memory -> role(roleId)
             is Editor -> when (kind) {
@@ -130,6 +145,7 @@ internal fun AppNavigation(
         if (stack.getOrNull(stack.lastIndex - 1)?.page == next) back() else push(next)
     }
     fun destination(id: String, anchor: String? = null): Page {
+        if (state.chat.sharedGroups.any { it.id == id }) return Page.SharedChat(id, anchor)
         state.chat.contacts.firstOrNull { it.conversationId == id }?.let { return Page.HumanChat(it.id, anchor) }
         state.chat.friends.firstOrNull { it.conversationId == id }?.let { return Page.PrivateChat(it.id, anchor) }
         return Page.GroupChat(id, anchor)
@@ -141,6 +157,7 @@ internal fun AppNavigation(
         val notice = state.pendingAlerts.firstOrNull { candidate ->
             when (page) {
                 is Page.GroupChat -> page.id != candidate.conversationId
+                is Page.SharedChat -> page.id != candidate.conversationId
                 is Page.PrivateChat -> page.roleId != candidate.roleId
                 is Page.HumanChat -> state.chat.contacts.firstOrNull { it.id == page.peerId }?.conversationId != candidate.conversationId
                 else -> true
@@ -177,7 +194,7 @@ internal fun AppNavigation(
         tab = 0
         stack = arrayListOf(Entry(Page.Home))
     }
-    LaunchedEffect(state.chat.friends, state.chat.groups, state.chat.presets, state.chat.contacts) {
+    LaunchedEffect(state.chat.friends, state.chat.groups, state.chat.presets, state.chat.contacts, state.chat.sharedGroups) {
         if (!state.signedIn || navIdentity != state.identityKey) return@LaunchedEffect
         val prefix = stack.takeWhile { it.page.available(state) }
         stack.drop(prefix.size).forEach { holder.removeState(it.key) }
@@ -232,8 +249,8 @@ internal fun AppNavigation(
                                     push(if (chatting) Page.HumanChat(id) else Page.HumanProfile(id))
                                 },
                                 requests = { push(Page.ContactRequests) },
-                                createGroup = { push(Page.NewGroup) },
-                                openGroup = { push(Page.GroupChat(it)) },
+                                createGroup = { push(Page.GroupKind) },
+                                openGroup = { push(destination(it)) },
                                 moments = { push(Page.Moments) },
                                 search = { push(Page.Search(contactsOnly = tab == 1)) },
                             )
@@ -402,14 +419,72 @@ internal fun AppNavigation(
                                 back = ::back,
                                 open = { push(Page.GroupChat(it)) },
                             )
+                            Page.GroupKind -> GroupKindPage(
+                                back = ::back,
+                                personal = { push(Page.NewGroup) },
+                                shared = { push(Page.NewSharedGroup) },
+                            )
                             Page.NewGroup -> SelectGroupMembers(state, group = null, back = ::back) { title, roles ->
                                 model.createGroup(requestId = entry.key, title = title, roles = roles) { id ->
                                     if (stack.last().key == entry.key) {
+                                        back()
                                         back()
                                         push(Page.GroupChat(id))
                                     }
                                 }
                             }
+                            Page.NewSharedGroup -> SelectSharedFriends(state, group = null, back = ::back) { title, friends ->
+                                model.createSharedGroup(entry.key, title, friends) {
+                                    if (stack.last().key == entry.key) {
+                                        back()
+                                        back()
+                                        push(Page.SharedChat(entry.key))
+                                    }
+                                }
+                            }
+                            is Page.SharedChat -> SharedConversationPage(
+                                state = state,
+                                group = state.chat.sharedGroups.first { it.id == page.id },
+                                model = model,
+                                anchor = page.anchor,
+                                back = ::back,
+                                info = { push(Page.SharedInfo(page.id)) },
+                                search = { push(Page.SharedSearch(page.id)) },
+                                locate = { push(Page.SharedChat(page.id, it)) },
+                                memberProfile = { push(Page.HumanProfile(it)) },
+                                latest = { replace(page.copy(anchor = null)) },
+                            )
+                            is Page.SharedInfo -> SharedGroupSettings(
+                                state = state,
+                                group = state.chat.sharedGroups.first { it.id == page.id },
+                                model = model,
+                                back = ::back,
+                                members = { push(Page.SharedRoster(page.id)) },
+                                invite = { push(Page.SharedInvite(page.id)) },
+                                search = { push(Page.SharedSearch(page.id)) },
+                                edit = { push(Page.SharedEdit(page.id, it)) },
+                            )
+                            is Page.SharedRoster -> SharedRosterPage(
+                                state, state.chat.sharedGroups.first { it.id == page.id }, model, back = ::back,
+                            )
+                            is Page.SharedInvite -> {
+                                val group = state.chat.sharedGroups.first { it.id == page.id }
+                                SelectSharedFriends(state, group, back = ::back) { _, friends ->
+                                    model.inviteShared(group, entry.key, friends) { if (stack.last().key == entry.key) back() }
+                                }
+                            }
+                            is Page.SharedEdit -> {
+                                val group = state.chat.sharedGroups.first { it.id == page.id }
+                                val initial = if (page.field == "title") group.title else
+                                    group.members.firstOrNull { it.id == state.profile?.id }?.nickname.orEmpty()
+                                SharedGroupEdit(page.field, initial, state.busy, back = ::back) { value ->
+                                    model.editShared(group, page.field, value) { if (stack.last().key == entry.key) back() }
+                                }
+                            }
+                            is Page.SharedSearch -> SharedHistorySearch(
+                                state.chat.sharedGroups.first { it.id == page.id }, model, back = ::back,
+                                open = { push(Page.SharedChat(page.id, it)) },
+                            )
                             is Page.GroupMembers -> {
                                 val group = state.chat.groups.first { it.id == page.id }
                                 SelectGroupMembers(state, group = group, back = ::back) { _, roles ->

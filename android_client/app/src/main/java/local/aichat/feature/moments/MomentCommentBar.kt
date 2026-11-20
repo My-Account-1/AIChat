@@ -32,6 +32,7 @@ import local.aichat.data.ApiException
 import local.aichat.data.ChatDraft
 import local.aichat.data.Friend
 import local.aichat.ui.MentionPicker
+import local.aichat.ui.MentionOption
 import org.json.JSONObject
 
 private const val CommentLimit = 4000
@@ -146,13 +147,14 @@ internal fun MomentCommentBar(
     if (pick && allowed != null) {
         MentionPicker(
             title = "提及好友",
-            friends = friends.filter { it.id in allowed },
-            name = Friend::displayName,
+            options = friends.filter { it.id in allowed }.map {
+                MentionOption(it.id, it.displayName, it.avatar, listOf(it.nickname))
+            },
             dismiss = { pick = false },
             select = { friend ->
                 val updated = draft.mention(
                     roleId = friend.id,
-                    name = friend.displayName,
+                    name = friend.name,
                     start = editor.selection.min,
                     end = editor.selection.max,
                     maxLength = CommentLimit,

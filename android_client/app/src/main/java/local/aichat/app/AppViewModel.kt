@@ -46,6 +46,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val remote = RemoteApi()
     private val accounts = AccountRepository(local = LocalStore(application), remote = remote)
     private val chats = ChatRepository(accounts = accounts)
+    private val sharedGroups = SharedGroupRepository(accounts = accounts)
     private val memory = MemoryRepository(accounts = accounts)
     private val media = MediaRepository(accounts, File(application.cacheDir, "attachments"), remote)
     private val moments = MomentsRepository(
@@ -620,6 +621,36 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         )
+
+    fun createSharedGroup(id: String, title: String, friends: Set<String>, saved: () -> Unit) =
+        action(block = { sharedGroups.create(id, title, friends) }, completed = saved)
+
+    fun inviteShared(group: SharedGroup, id: String, friends: Set<String>, saved: () -> Unit) =
+        action(block = { sharedGroups.invite(group.id, id, friends) }, completed = saved)
+
+    fun editShared(group: SharedGroup, field: String, value: String, saved: () -> Unit) =
+        action(block = { sharedGroups.edit(group, field, value) }, completed = saved)
+
+    fun manageShared(group: SharedGroup, member: SharedGroupMember, operation: SharedMemberAction) =
+        action(block = { sharedGroups.manage(group.id, member, operation) })
+
+    fun requestSharedDissolution(id: String, show: (JSONObject) -> Unit) {
+        var response = JSONObject()
+        action(block = { response = sharedGroups.confirmation(id) }, completed = { show(response) })
+    }
+
+    fun dissolveShared(id: String, confirmation: String) =
+        action(block = { sharedGroups.dissolve(id, confirmation) })
+
+    suspend fun cachedSharedHead(group: SharedGroup): MessageWindow? =
+        withContext(Dispatchers.IO) { sharedGroups.cachedHead(group) }
+
+    suspend fun sharedHistory(
+        group: SharedGroup, before: Long? = null, after: Long? = null, anchor: String? = null,
+    ): MessageWindow = withContext(Dispatchers.IO) { sharedGroups.history(group, before, after, anchor) }
+
+    suspend fun searchShared(id: String, query: String, before: Long?): SharedSearch =
+        withContext(Dispatchers.IO) { sharedGroups.search(id, query, before) }
 
     suspend fun memoryPage(
         roleId: String,

@@ -64,7 +64,7 @@ class ChatRepository(private val accounts: AccountRepository) {
 
     private fun contactCommand(path: String, method: String, body: JSONObject) {
         val session = checkNotNull(accounts.session)
-        local.saveContact(session, accounts.command(path, method, body))
+        local.saveRevisionedEntity(session, "contact", accounts.command(path, method, body))
         accounts.pullAfterWrite()
     }
 

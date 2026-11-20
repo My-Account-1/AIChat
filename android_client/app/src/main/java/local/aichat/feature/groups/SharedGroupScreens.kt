@@ -1,0 +1,238 @@
+package local.aichat.feature.groups
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import kotlin.math.ceil
+import kotlinx.coroutines.delay
+import local.aichat.app.AppState
+import local.aichat.app.AppViewModel
+import local.aichat.data.SharedGroup
+import local.aichat.data.SharedGroupMember
+import local.aichat.data.SharedMemberAction
+import local.aichat.feature.contacts.PersonRow
+import local.aichat.ui.*
+import org.json.JSONObject
+
+@Composable
+internal fun GroupKindPage(back: () -> Unit, personal: () -> Unit, shared: () -> Unit) {
+    Header(title = "发起群聊", back = back)
+    Spacer(Modifier.height(10.dp))
+    SettingRow(title = "个人群", click = personal)
+    SettingRow(title = "共享群", click = shared)
+}
+
+/** 创建时可暂不选好友，后续邀请沿用同一个选择页面。 */
+@Composable
+internal fun SelectSharedFriends(
+    state: AppState, group: SharedGroup?, back: () -> Unit, save: (String, Set<String>) -> Unit,
+) {
+    var title by rememberSaveable { mutableStateOf("") }
+    var selected by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    val members = group?.members.orEmpty().mapTo(hashSetOf()) { it.id }
+    val friends = state.chat.contacts.filter { it.active && it.visible && it.id !in members }
+        .sortedBy { it.displayName }
+    val valid = selected.filterTo(linkedSetOf()) { id -> friends.any { it.id == id } }
+    Header(
+        title = if (group == null) "创建共享群" else "邀请好友",
+        back = back,
+        actions = {
+            TextButton(
+                enabled = !state.busy && if (group == null) title.isNotBlank() else valid.isNotEmpty(),
+                onClick = { save(title.trim(), valid) },
+            ) { Text(if (group == null) "创建" else "邀请") }
+        },
+    )
+    LazyColumn(Modifier.fillMaxSize().imePadding()) {
+        if (group == null) item {
+            Box(Modifier.padding(16.dp)) {
+                Field(value = title, change = { title = it.take(64) }, label = "群聊名称", enabled = !state.busy)
+            }
+        }
+        if (friends.isEmpty()) item {
+            Text("暂无可邀请的好友", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        items(friends, key = { it.id }) { friend ->
+            val checked = friend.id in selected
+            val toggle = {
+                selected = ArrayList(if (checked) selected - friend.id else (selected + friend.id).take(100))
+            }
+            PersonRow(name = friend.displayName, avatar = friend.peer.avatar, open = toggle) {
+                Checkbox(checked = checked, enabled = !state.busy, onCheckedChange = { toggle() })
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SharedGroupSettings(
+    state: AppState, group: SharedGroup, model: AppViewModel, back: () -> Unit,
+    members: () -> Unit, invite: () -> Unit, search: () -> Unit, edit: (String) -> Unit,
+) {
+    val me = group.members.firstOrNull { it.id == state.profile?.id }
+    val owner = me?.id == group.ownerId
+    var leaving by rememberSaveable { mutableStateOf(false) }
+    var confirmation by remember(group.membershipId, owner, group.active) { mutableStateOf<JSONObject?>(null) }
+    Header(title = "群聊信息", back = back)
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        Spacer(Modifier.height(10.dp))
+        SettingRow(title = "群成员", value = group.members.size.toString(), click = members)
+        if (group.active) SettingRow(title = "邀请好友", click = invite)
+        Spacer(Modifier.height(10.dp))
+        SettingRow(title = "群聊名称", value = group.title, click = if (owner && group.active) ({ edit("title") }) else null)
+        if (group.active) {
+            SettingRow(title = "我在本群的昵称", value = me?.nickname.orEmpty(), click = { edit("nickname") })
+            SwitchRow(
+                label = "消息免打扰",
+                checked = group.id in state.alerts.muted,
+                enabled = true,
+                modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 18.dp),
+                change = { model.setMuted(group.id, it) },
+            )
+        }
+        SettingRow(title = "查找聊天记录", click = search)
+        if (group.active && me != null) {
+            Spacer(Modifier.height(10.dp))
+            TextButton(
+                modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).height(54.dp),
+                enabled = !state.busy,
+                onClick = {
+                    if (owner) model.requestSharedDissolution(group.id) { confirmation = it }
+                    else leaving = true
+                },
+            ) { Text(if (owner) "解散群聊" else "退出群聊", color = MaterialTheme.colorScheme.error) }
+        }
+    }
+    if (leaving && group.active && me != null) {
+        AlertDialog(
+            onDismissRequest = { leaving = false },
+            title = { Text("退出群聊") },
+            text = { Text("退出后可查看此前的聊天记录。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    leaving = false
+                    model.manageShared(group, me, SharedMemberAction.Leave)
+                }) { Text("退出", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { leaving = false }) { Text("取消") } },
+        )
+    }
+    confirmation?.let { value ->
+        val token = value.getString("confirmation_id")
+        TimedGroupDissolution(
+            token = token,
+            seconds = value.getDouble("wait_seconds"),
+            text = "解散后，成员仍可查看解散前的聊天记录。",
+            busy = state.busy,
+            dismiss = { confirmation = null },
+            confirm = { model.dissolveShared(group.id, token) },
+        )
+    }
+}
+
+@Composable
+internal fun TimedGroupDissolution(
+    token: String, seconds: Double, text: String, busy: Boolean, dismiss: () -> Unit, confirm: () -> Unit,
+) {
+    var remaining by remember(token) { mutableIntStateOf(ceil(seconds).toInt()) }
+    LaunchedEffect(token) {
+        while (remaining > 0) {
+            delay(1000)
+            remaining--
+        }
+    }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text("解散群聊") },
+        text = { Text(text) },
+        confirmButton = {
+            TextButton(enabled = remaining == 0 && !busy, onClick = {
+                dismiss()
+                confirm()
+            }) { Text(if (remaining > 0) "确认解散（${remaining} 秒）" else "确认解散") }
+        },
+        dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
+    )
+}
+
+@Composable
+internal fun SharedRosterPage(
+    state: AppState, group: SharedGroup, model: AppViewModel, back: () -> Unit,
+) {
+    var selected by rememberSaveable { mutableStateOf<String?>(null) }
+    var action by remember { mutableStateOf<SharedMemberAction?>(null) }
+    val owner = group.active && group.ownerId == state.profile?.id
+    Header(title = "群成员（${group.members.size}）", back = back)
+    val contacts = state.chat.contacts.associateBy { it.id }
+    LazyColumn {
+        items(group.members, key = { it.id }) { member ->
+            val name = contacts[member.id]?.remark.orEmpty().ifBlank { member.displayName }
+            PersonRow(
+                name = name, avatar = member.person.avatar,
+                detail = "群主".takeIf { member.id == group.ownerId },
+                open = if (owner && member.id != group.ownerId) ({ selected = member.membershipId }) else null,
+            )
+        }
+    }
+    val member = group.members.firstOrNull { it.membershipId == selected }
+    if (owner && member != null) {
+        val dismiss = {
+            selected = null
+            action = null
+        }
+        val operation = action
+        if (operation == null) {
+            AlertDialog(
+                onDismissRequest = dismiss,
+                title = { Text(member.displayName) },
+                text = {
+                    Column {
+                        SettingRow(title = "转让群主", click = { action = SharedMemberAction.Transfer })
+                        SettingRow(title = "移出群聊", click = { action = SharedMemberAction.Remove })
+                    }
+                },
+                confirmButton = { TextButton(onClick = dismiss) { Text("取消") } },
+            )
+        } else {
+            val caption = if (operation == SharedMemberAction.Transfer) "转让群主" else "移出群聊"
+            AlertDialog(
+                onDismissRequest = dismiss,
+                title = { Text(caption) },
+                text = {
+                    Text(if (operation == SharedMemberAction.Transfer) "将群主转让给${member.displayName}？"
+                    else "将${member.displayName}移出群聊？")
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        dismiss()
+                        model.manageShared(group, member, operation)
+                    }, enabled = !state.busy) { Text("确认") }
+                },
+                dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
+            )
+        }
+    }
+}
+
+@Composable
+internal fun SharedGroupEdit(
+    field: String, initial: String, busy: Boolean, back: () -> Unit, save: (String) -> Unit,
+) {
+    val name = field == "title"
+    val label = if (name) "群聊名称" else "我在本群的昵称"
+    var value by rememberSaveable { mutableStateOf(initial) }
+    Header(title = label, back = back)
+    Column(Modifier.padding(20.dp).imePadding()) {
+        Field(value = value, change = { value = it.take(64) }, label = label, enabled = !busy)
+        Spacer(Modifier.height(16.dp))
+        PrimaryButton(text = "保存", busy = busy, enabled = !name || value.isNotBlank(), click = { save(value.trim()) })
+    }
+}

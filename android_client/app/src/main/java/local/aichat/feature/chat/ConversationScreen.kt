@@ -35,6 +35,7 @@ import local.aichat.data.GroupInfo
 import local.aichat.data.MediaAsset
 import local.aichat.data.MediaInput
 import local.aichat.data.HumanContact
+import local.aichat.data.SharedGroup
 import local.aichat.data.ContactChange
 import local.aichat.data.MessageLinks
 import local.aichat.platform.voiceInput
@@ -82,6 +83,12 @@ internal sealed interface ConversationTarget {
         override val title get() = contact.displayName
         override val state get() = contact.state
     }
+
+    data class Shared(val group: SharedGroup) : ConversationTarget {
+        override val id get() = group.id
+        override val title get() = group.title
+        override val state get() = if (group.active) "active" else "archived"
+    }
 }
 
 private const val MessageLimit = 8000
@@ -97,21 +104,37 @@ internal fun ConversationPage(
     search: (() -> Unit)? = null,
     initialMessageId: String? = null,
     memberProfile: (String) -> Unit = {},
+    paging: ChatPaging? = null,
 ) {
     val conversationId = target.id
     val group = (target as? ConversationTarget.Group)?.group
     val direct = (target as? ConversationTarget.Direct)?.friend
     val human = (target as? ConversationTarget.Human)?.contact
+    val shared = (target as? ConversationTarget.Shared)?.group
     val friends = remember(state.chat.friends) { state.chat.friends.associateBy { it.id } }
     val participants =
         remember(group, friends) {
             group?.members.orEmpty().filter { it.active }.mapNotNull { friends[it.roleId] }
         }
-    val participantIds = remember(participants) { participants.map { it.id }.toSet() }
+    val people = remember(shared) { shared?.members.orEmpty().associateBy { it.id } }
+    val contacts = remember(state.chat.contacts) { state.chat.contacts.associateBy { it.id } }
+    val accountId = state.profile?.id
+    val mentionOptions = remember(group, participants, people, contacts, accountId) {
+        if (group != null) participants.map {
+            MentionOption(it.id, group.groupName(it), it.avatar, listOf(it.nickname, it.remark))
+        } else people.values.filter { it.id != accountId }.map {
+            MentionOption(it.id, it.displayName, it.person.avatar, listOf(it.person.nickname, contacts[it.id]?.remark.orEmpty()))
+        }
+    }
+    val participantIds = remember(mentionOptions) { mentionOptions.mapTo(hashSetOf()) { it.id } }
     fun name(id: String, fallback: String): String {
         val account = state.profile
         if (account != null && id == account.id)
-            return group?.userNickname.orEmpty().ifBlank { account.nickname }
+            return people[id]?.displayName ?: group?.userNickname.orEmpty().ifBlank { account.nickname }
+        if (shared != null) {
+            val display = people[id]?.displayName ?: fallback
+            return contacts[id]?.remark.orEmpty().ifBlank { display }
+        }
         if (human != null && id == human.id) return human.displayName
         val friend = friends[id] ?: return fallback
         return group?.displayName(friend) ?: friend.displayName
@@ -141,13 +164,13 @@ internal fun ConversationPage(
         model.draft(conversationId, value)
     }
 
-    fun mention(member: Friend, room: GroupInfo) {
+    fun mention(person: MentionOption) {
         voiceMode = false
         mediaPanel = null
         val updated =
             draft.mention(
-                roleId = member.id,
-                name = room.groupName(member),
+                roleId = person.id,
+                name = person.name,
                 start = editor.selection.min,
                 end = editor.selection.max,
                 maxLength = MessageLimit,
@@ -170,10 +193,11 @@ internal fun ConversationPage(
             focusComposer = false
         }
     }
-    val messages = state.chat.messagesByConversation[conversationId].orEmpty()
+    val messages = paging?.messages ?: state.chat.messagesByConversation[conversationId].orEmpty()
     val outbox =
-        remember(state.chat.outbox, conversationId) {
-            state.chat.outbox.filter { it.conversationId == conversationId }
+        remember(state.chat.outbox, conversationId, shared?.active, paging?.newer) {
+            if (shared?.active == false || paging?.newer == true) emptyList()
+            else state.chat.outbox.filter { it.conversationId == conversationId }
         }
     val displayed = remember(messages, outbox) { (messages + outbox).asReversed() }
     val messageIndex =
@@ -190,6 +214,15 @@ internal fun ConversationPage(
     val bottomVisible by remember {
         derivedStateOf { !list.canScrollBackward && list.layoutInfo.visibleItemsInfo.isNotEmpty() }
     }
+    val nearOlder by remember(displayed.size) {
+        derivedStateOf {
+            displayed.isNotEmpty() && list.layoutInfo.visibleItemsInfo.any { it.index >= displayed.lastIndex - 2 }
+        }
+    }
+    LaunchedEffect(nearOlder, messages.firstOrNull()?.seq, paging?.older, paging?.loading, paging?.error) {
+        if (paging != null && nearOlder && paging.older && !paging.loading && paging.error == null)
+            paging.loadOlder()
+    }
     val summary = state.chat.conversations.firstOrNull { it.id == conversationId }
     val latest = messages.lastOrNull()?.seq ?: 0L
     fun send(asset: MediaAsset? = null) {
@@ -202,6 +235,9 @@ internal fun ConversationPage(
                 asset = asset,
             )
         followSentMessage = true
+        if (paging?.newer == true) {
+            paging.latest()
+        }
         model.send(conversationId, value.text, links, consumeDraft = consumeDraft)
         if (consumeDraft) {
             draft = ChatDraft()
@@ -248,8 +284,8 @@ internal fun ConversationPage(
         }
         latestId = next
     }
-    LaunchedEffect(latest, bottomVisible, pendingAnchor, summary?.readSeq, state.connected) {
-        if (state.connected && bottomVisible && !pendingAnchor && latest > (summary?.readSeq ?: 0))
+    LaunchedEffect(latest, bottomVisible, pendingAnchor, summary?.readSeq, state.connected, paging?.newer) {
+        if (state.connected && paging?.newer != true && bottomVisible && !pendingAnchor && latest > (summary?.readSeq ?: 0))
             model.markRead(conversationId, latest)
     }
     Header(
@@ -262,6 +298,7 @@ internal fun ConversationPage(
             if (group != null) {
                 Text("(${participants.size + 1})", style = MaterialTheme.typography.titleMedium)
             }
+            if (shared != null && shared.active) Text("(${people.size})", style = MaterialTheme.typography.titleMedium)
             if (conversationId in state.alerts.muted) {
                 Icon(
                     Icons.Outlined.NotificationsOff,
@@ -280,14 +317,14 @@ internal fun ConversationPage(
             IconButton(onClick = profile) {
                 Icon(
                     Icons.Outlined.MoreHoriz,
-                    contentDescription = if (group == null) "好友资料" else "群聊信息",
+                    contentDescription = if (group == null && shared == null) "好友资料" else "群聊信息",
                 )
             }
         },
     )
     HorizontalDivider(thickness = 0.5.dp)
     Column(Modifier.fillMaxSize().imePadding()) {
-        if (target.state in listOf("inactive", "removed")) {
+        if (target.state in listOf("inactive", "removed", "archived")) {
             Row(
                 Modifier.fillMaxWidth().heightIn(min = 44.dp)
                     .background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
@@ -296,6 +333,9 @@ internal fun ConversationPage(
                 Text(
                     when {
                         target.state == "removed" -> "你们已不是好友"
+                        shared?.state == "dissolved" -> "群聊已解散"
+                        shared?.state == "removed" -> "你已被移出群聊"
+                        shared?.state == "left" -> "你已退出群聊"
                         group != null -> "群聊已停用"
                         else -> "已停用联系"
                     },
@@ -315,6 +355,15 @@ internal fun ConversationPage(
                     }
                 }
             }
+        }
+        if (paging?.loading == true) LinearProgressIndicator(Modifier.fillMaxWidth())
+        paging?.error?.let { SettingRow(it, value = "重试", click = paging.retry) }
+        if (paging?.newer == true) Row(
+            Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface),
+            horizontalArrangement = Arrangement.End,
+        ) {
+            TextButton(enabled = !paging.loading, onClick = paging.loadNewer) { Text("更新消息") }
+            TextButton(enabled = !paging.loading, onClick = paging.latest) { Text("回到最新") }
         }
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -343,26 +392,29 @@ internal fun ConversationPage(
                         target.state == "active" && (group == null || it.id in participantIds)
                     }
                     val sender = name(message.senderId, message.senderName)
+                    val person = people[message.senderId]
+                    val mentionTarget = mentionOptions.firstOrNull { it.id == message.senderId }
                     val reference = messageIndex[message.links.reference]
                     val quotedMessage = reference?.let(displayed::get)
                     MessageRow(
                         owner = state.profile,
-                        senderAvatar = human?.peer?.avatar ?: actor?.avatar,
+                        senderAvatar = human?.peer?.avatar ?: person?.person?.avatar ?: actor?.avatar,
                         sender = sender,
-                        showSender = group != null,
+                        showSender = group != null || shared != null,
                         message = message,
                         nudgeName =
                             message.links.nudge?.let { name(it, message.text.removePrefix("拍了拍")) },
                         reference =
                             quotedMessage?.let {
                                 "${name(it.senderId, it.senderName)}：${it.text.ifBlank { it.links.asset?.preview.orEmpty() }}"
-                            },
+                            } ?: "引用消息".takeIf { paging != null && message.links.reference != null },
                         onReference =
-                            reference?.let { position ->
-                                {
-                                    scope.launch { list.scrollToItem(position) }
-                                    Unit
-                                }
+                            when {
+                                reference != null -> ({
+                                    scope.launch { list.scrollToItem(reference) }
+                                })
+                                paging != null && message.links.reference != null -> ({ paging.locate(message.links.reference) })
+                                else -> null
                             },
                         actions =
                             if (message.status == "sent" && target.state == "active")
@@ -371,19 +423,19 @@ internal fun ConversationPage(
                         profile =
                             when {
                                 human != null -> profile
+                                shared != null && contacts[message.senderId]?.visible == true -> ({ memberProfile(message.senderId) })
                                 actor == null -> null
                                 group == null -> profile
                                 else -> ({ memberProfile(actor.id) })
                             },
                         nudgeActor = when {
                             human != null && target.state == "active" -> ({ nudge(human.id) })
+                            shared?.active == true && mentionTarget != null -> ({ nudge(mentionTarget.id) })
                             actionActor != null -> ({ nudge(actionActor.id) })
                             else -> null
                         },
-                        mentionActor =
-                            if (group != null && actionActor != null)
-                                ({ mention(actionActor, group) })
-                            else null,
+                        mentionActor = if (target.state == "active" && mentionTarget != null)
+                            ({ mention(mentionTarget) }) else null,
                         retry = if (target.state == "active") ({ model.retryMessage(message.id) }) else null,
                         attachment =
                             message.links.asset?.let { asset ->
@@ -391,6 +443,9 @@ internal fun ConversationPage(
                             },
                     )
                 }
+            }
+            if (paging?.older == true) item {
+                TextButton(onClick = paging.loadOlder, enabled = !paging.loading) { Text("加载更早消息") }
             }
         }
         summary?.replyError?.let { error ->
@@ -415,13 +470,16 @@ internal fun ConversationPage(
         if (target.state == "active") {
             draft.reference?.let { id ->
                 val source = messageIndex[id]?.let(displayed::get)
-                if (source != null) {
+                if (source != null || paging != null) {
+                    val preview = source?.let {
+                        "${name(it.senderId, it.senderName)}：${it.text.ifBlank { it.links.asset?.preview.orEmpty() }}"
+                    } ?: "引用消息"
                     Row(
                         Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer).padding(start = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            "${name(source.senderId, source.senderName)}：${source.text.ifBlank { source.links.asset?.preview.orEmpty() }}",
+                            preview,
                             Modifier.weight(1f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -466,7 +524,7 @@ internal fun ConversationPage(
                         if (value.text != draft.text) {
                             val at = value.selection.start - 1
                             if (
-                                participants.isNotEmpty() &&
+                                mentionOptions.isNotEmpty() &&
                                     value.selection.collapsed &&
                                     draft.startsMention(value.text, at)
                             )
@@ -490,14 +548,13 @@ internal fun ConversationPage(
         }
     }
     previewAsset?.let { asset -> ImagePreview(asset, model) { previewAsset = null } }
-    if (mentionPicker && group != null) {
+    if (mentionPicker && target.state == "active") {
         MentionPicker(
             title = "提及成员",
-            friends = participants,
-            name = group::groupName,
+            options = mentionOptions,
             dismiss = { mentionPicker = false },
             select = {
-                mention(it, group)
+                mention(it)
                 mentionPicker = false
             },
         )

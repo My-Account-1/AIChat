@@ -64,11 +64,11 @@ internal fun MessageRow(
     ) {
         if (!own) {
             Box(
-                if (profile == null) Modifier
+                if (profile == null && nudgeActor == null && mentionActor == null) Modifier
                 else
                     Modifier.combinedClickable(
-                        onClickLabel = "查看${sender}资料",
-                        onClick = profile,
+                        onClickLabel = "查看${sender}资料".takeIf { profile != null },
+                        onClick = profile ?: {},
                         onDoubleClick = nudgeActor,
                         onLongClickLabel = "提及$sender",
                         onLongClick = mentionActor,

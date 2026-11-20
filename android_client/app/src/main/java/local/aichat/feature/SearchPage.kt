@@ -46,9 +46,11 @@ private class SearchIndex(chat: ChatData) {
     val privateChats = friends.associateBy(Friend::conversationId)
     val humanChats = chat.contacts.filter { it.visible }.associateBy(HumanContact::conversationId)
     val groups = chat.groups.filter { it.state != "dissolved" }.associateBy(GroupInfo::id)
+    val sharedGroups = chat.sharedGroups.associateBy { it.id }
     val messagesByConversation = chat.messagesByConversation
 
-    fun title(id: String) = groups[id]?.title ?: privateChats[id]?.displayName ?: humanChats[id]?.displayName
+    fun title(id: String) = groups[id]?.title ?: sharedGroups[id]?.title ?: privateChats[id]?.displayName ?: humanChats[id]?.displayName
+    fun allowed(message: ChatMessage) = sharedGroups[message.conversationId]?.allows(message.seq) != false
 }
 
 @Composable
@@ -65,7 +67,7 @@ internal fun SearchPage(
     val colors = MaterialTheme.colorScheme
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    val index = remember(state.chat.friends, state.chat.groups, state.chat.contacts, state.chat.messagesByConversation) {
+    val index = remember(state.chat.friends, state.chat.groups, state.chat.sharedGroups, state.chat.contacts, state.chat.messagesByConversation) {
         SearchIndex(state.chat)
     }
     val scope = index.title(conversationId.orEmpty())
@@ -83,6 +85,10 @@ internal fun SearchPage(
         if (term.isEmpty() || contactsOnly || conversationId != null) emptyList()
         else index.groups.values.filter { it.title.contains(term, ignoreCase = true) }.sortedBy(GroupInfo::title)
     }
+    val sharedGroups = remember(index, term, conversationId, contactsOnly) {
+        if (term.isEmpty() || contactsOnly || conversationId != null) emptyList()
+        else index.sharedGroups.values.filter { it.title.contains(term, ignoreCase = true) }.sortedBy { it.title }
+    }
     val people = remember(index, term, conversationId) {
         if (term.isEmpty() || conversationId != null) emptyList()
         else index.humanChats.values.filter { it.active && it.matchesName(term) }.sortedBy(HumanContact::displayName)
@@ -97,6 +103,7 @@ internal fun SearchPage(
             value = withContext(Dispatchers.Default) {
                 sources.asSequence().flatten().filter { message ->
                     index.title(message.conversationId) != null &&
+                        index.allowed(message) &&
                         (message.text.contains(term, ignoreCase = true) ||
                             message.links.asset?.name?.contains(term, ignoreCase = true) == true)
                 }.sortedByDescending(ChatMessage::seq).toList()
@@ -167,7 +174,14 @@ internal fun SearchPage(
                 },
             )
         }
-        if (groups.isNotEmpty()) item { SearchHeading("群聊") }
+        if (groups.isNotEmpty() || sharedGroups.isNotEmpty()) item { SearchHeading("群聊") }
+        items(sharedGroups, key = { "shared:" + it.id }) { group ->
+            SearchResult(
+                title = group.title,
+                avatar = { GroupAvatar(group.avatars(), size = 40) },
+                open = { keyboard?.hide(); openChat(group.id, null) },
+            )
+        }
         items(groups, key = { "group:" + it.id }) { group ->
             SearchResult(
                 title = group.title,
@@ -177,7 +191,7 @@ internal fun SearchPage(
         }
         if (matches == null) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
         if (matches.orEmpty().isNotEmpty()) item { SearchHeading(scope ?: "聊天记录") }
-        items(matches.orEmpty(), key = { "message:" + it.id }) { message ->
+        items(matches.orEmpty().filter(index::allowed), key = { "message:" + it.id }) { message ->
             val asset = message.links.asset
             val detail = if (asset?.kind == "file" && asset.name.contains(term, ignoreCase = true)) {
                 asset.name
@@ -192,7 +206,9 @@ internal fun SearchPage(
                 open = { keyboard?.hide(); openChat(message.conversationId, message.id) },
             )
         }
-        if (term.isNotEmpty() && friends.isEmpty() && people.isEmpty() && groups.isEmpty() && matches?.isEmpty() == true) {
+        if (term.isNotEmpty() && friends.isEmpty() && people.isEmpty() && groups.isEmpty() &&
+            sharedGroups.isEmpty() && matches?.isEmpty() == true
+        ) {
             item { SearchHeading("没有找到相关结果") }
         }
     }

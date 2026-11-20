@@ -143,14 +143,15 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
 
     fun changes() = remote.changes(session!!)
 
-    fun command(path: String, method: String, body: JSONObject? = null): JSONObject {
-        val current = session!!
-        return remote.request(
-            address = current.address,
+    fun command(path: String, method: String, body: JSONObject? = null): JSONObject =
+        command(session = checkNotNull(session), path = path, method = method, body = body)
+
+    internal fun command(session: Session, path: String, method: String, body: JSONObject? = null): JSONObject =
+        remote.request(
+            address = session.address,
             path = path,
-            token = current.token,
+            token = session.token,
             method = method,
             body = body,
         )
-    }
 }

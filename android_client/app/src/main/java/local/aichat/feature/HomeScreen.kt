@@ -147,6 +147,7 @@ internal fun HomePage(
     when (tab) {
         0 -> {
             val groups = state.chat.groups.associateBy { it.id }
+            val sharedGroups = state.chat.sharedGroups.associateBy { it.id }
             val failedConversations =
                 state.chat.outbox.filter { it.status == "failed" }.map { it.conversationId }.toSet()
             val pendingConversations = state.chat.outbox.map { it.conversationId }.toSet()
@@ -164,14 +165,15 @@ internal fun HomePage(
                     items(conversations, key = { it.id }) { conversation ->
                         val friend = friends[conversation.roleId]
                         val group = groups[conversation.id]
+                        val shared = sharedGroups[conversation.id]
                         val human = direct[conversation.id]
-                        val title = group?.title ?: friend?.displayName ?: human?.displayName ?: return@items
+                        val title = group?.title ?: shared?.title ?: friend?.displayName ?: human?.displayName ?: return@items
                         val muted = conversation.id in state.alerts.muted
                         Row(
                             modifier =
                                 Modifier.fillMaxWidth()
                                     .clickable {
-                                        if (group != null) openGroup(group.id)
+                                        if (group != null || shared != null) openGroup(conversation.id)
                                         else if (friend != null) open(friend.id, true)
                                         else if (human != null) openHuman(human.id, true)
                                     }
@@ -182,6 +184,8 @@ internal fun HomePage(
                             Box(Modifier.size(48.dp)) {
                                 if (group != null)
                                     GroupAvatar(group.avatars(state.profile, friends))
+                                else if (shared != null)
+                                    GroupAvatar(shared.avatars())
                                 else Avatar(size = 48, imageData = friend?.avatar ?: human?.peer?.avatar)
                                 if (conversation.unread > 0 && muted) {
                                     Box(
@@ -240,7 +244,7 @@ internal fun HomePage(
                                                 pending -> append("[待发送]")
                                                 conversation.state == "inactive" ->
                                                     append("[已停用] ${conversation.lastText}")
-                                                conversation.state == "removed" ->
+                                                conversation.state in listOf("removed", "archived") ->
                                                     append("[只读] ${conversation.lastText}")
                                                 else -> append(conversation.lastText)
                                             }
