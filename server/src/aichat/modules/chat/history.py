@@ -4,11 +4,11 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from aichat.modules.accounts import AccountError
-from aichat.modules.chat.access import ChatAccess
+from aichat.modules.chat.access import ChatAccess, visible_conversation
 from aichat.modules.chat.messages import message_payloads
 from aichat.storage.media import Asset, MessageAsset
-from aichat.storage.shared_groups import SharedMember
-from aichat.storage.tables import Message
+from aichat.storage.groups import GroupRoom
+from aichat.storage.tables import Conversation, ConversationKind, Message, Role
 
 
 def page(
@@ -57,11 +57,17 @@ def search(
     )
 
 
-def search_shared(*, session: Session, account_id: str, query: str, before: int | None, limit: int) -> dict:
-    """全局搜索由本账号的共享群成员记录限定，包括只读截止位置。"""
-    scope = select(Message).join(SharedMember, SharedMember.group_id == Message.conversation_id).where(
-        SharedMember.account_id == account_id,
-        or_(SharedMember.cutoff.is_(None), Message.seq <= SharedMember.cutoff),
+def search_visible(*, session: Session, account_id: str, query: str, before: int | None, limit: int) -> dict:
+    """全局搜索沿用当前可见会话与各自的历史截止位置。"""
+    scope = (
+        select(Message).join(Conversation, Conversation.id == Message.conversation_id)
+        .outerjoin(GroupRoom, GroupRoom.id == Conversation.id)
+        .outerjoin(Role, Role.id == Conversation.role_id)
+        .where(
+            visible_conversation(account_id = account_id, message_seq = Message.seq),
+            or_(Conversation.kind != ConversationKind.GROUP, GroupRoom.state != 'dissolved'),
+            or_(Conversation.kind != ConversationKind.PRIVATE, Role.state != 'revoked'),
+        )
     )
     return _matches(
         session = session, scope = scope, query = query, before = before, limit = limit, include_notes = False,

@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from sqlalchemy import select, union_all
+from sqlalchemy import select, union_all, update
 from sqlalchemy.orm import Session
 
 from aichat.config import ActivityOptions, SceneLimits
@@ -33,6 +33,9 @@ class ActivityBilling:
         value = limits.model_dump(mode = 'json')
         with self.database.session(write = True) as session:
             session.merge(instance = ActivityLimits(account_id = account_id, limits = value))
+            session.execute(statement = update(ReplyTask).where(
+                ReplyTask.account_id == account_id, ReplyTask.status == 'queued',
+            ).values(claim_after = 0))
             emit(
                 session = session,
                 account_id = account_id,

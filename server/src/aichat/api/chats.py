@@ -43,14 +43,14 @@ async def send(
     return value
 
 
-@router.get('/shared-search')
-def shared_search(
+@router.get('/search')
+def search_visible(
     account_id: CurrentAccount, service: ApiServices,
     query: Annotated[str, StringConstraints(strip_whitespace = True, min_length = 1, max_length = 200)],
     before: Annotated[int | None, Query(ge = 1)] = None,
     limit: Annotated[int, Query(ge = 1, le = 100)] = 40,
 ):
-    return service.chat.search_shared(account_id = account_id, query = query, before = before, limit = limit)
+    return service.chat.search_visible(account_id = account_id, query = query, before = before, limit = limit)
 
 
 @router.get('/{conversation_id}/messages')

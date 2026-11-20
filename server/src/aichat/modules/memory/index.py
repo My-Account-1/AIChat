@@ -6,6 +6,7 @@ import time
 from datetime import datetime
 
 from sqlalchemy import case, delete, func, or_, select, text
+from sqlalchemy.orm import Session
 
 from aichat.adapters.dashscope import DashScope
 from aichat.config import MemoryOptions
@@ -40,7 +41,7 @@ class MemoryIndex:
         semantic = self.options.semantic
         signature = json.dumps(
             obj = [
-                'conversation-v3',
+                'conversation-v4',
                 self.options.chunk_tokens,
                 self.options.overlap_messages,
                 self.options.gap_seconds,
@@ -101,8 +102,9 @@ class MemoryIndex:
                     Message.conversation_id == Conversation.id,
                     Message.seq > last_seq,
                     Message.received_at <= time.time() - elapsed,
+                    self._eligible(Message.seq),
                 )
-                .correlate(Conversation, IndexProgress)
+                .correlate(Conversation, IndexProgress, Role)
                 .exists()
             )
             return session.execute(
@@ -110,7 +112,6 @@ class MemoryIndex:
                 .outerjoin(Role, Role.id == Conversation.role_id)
                 .outerjoin(IndexProgress, IndexProgress.conversation_id == Conversation.id)
                 .where(
-                    self._eligible(),
                     due,
                 )
                 .order_by(last_seq, Conversation.id)
@@ -135,11 +136,15 @@ class MemoryIndex:
             batch = list(
                 session.scalars(
                     statement = select(Message)
-                    .where(Message.conversation_id == conversation_id, Message.seq > after)
+                    .join(Conversation, Conversation.id == Message.conversation_id)
+                    .outerjoin(Role, Role.id == Conversation.role_id)
+                    .where(Message.conversation_id == conversation_id, Message.seq > after, self._eligible(Message.seq))
                     .order_by(Message.seq)
                     .limit(self.options.index_batch_size)
                 )
             )
+            if not batch:
+                return False
             last = session.scalar(
                 statement = select(SearchChunk)
                 .where(SearchChunk.conversation_id == conversation_id)
@@ -201,6 +206,11 @@ class MemoryIndex:
         bodies = ['\n'.join(part.text for part in chunk) for chunk in chunks]
         keywords = [' '.join(terms(body)) for body in bodies]
         with self.database.session(write = True) as session:
+            if session.scalar(statement = select(Message.id)
+                .join(Conversation, Conversation.id == Message.conversation_id)
+                .outerjoin(Role, Role.id == Conversation.role_id)
+                .where(Message.id == batch[-1].id, self._eligible(Message.seq))) is None:
+                return False
             if replace_tail:
                 session.execute(
                     statement = text('DELETE FROM memory_fts WHERE rowid = :id'),
@@ -253,7 +263,7 @@ class MemoryIndex:
                     .join(Conversation, Conversation.id == SearchChunk.conversation_id)
                     .outerjoin(Role, Role.id == Conversation.role_id)
                     .where(
-                        self._eligible(),
+                        self._eligible(SearchChunk.last_seq),
                         SearchChunk.vector.is_(None),
                         payer.not_in(deferred),
                     )
@@ -261,12 +271,23 @@ class MemoryIndex:
                     .limit(limit)
             ))
 
-    def _eligible(self):
-        shared = select(GroupMember.role_id).where(GroupMember.group_id == Conversation.id).exists()
+    def _eligible(self, sequence):
+        shared = select(GroupMember.role_id).where(
+            GroupMember.group_id == Conversation.id,
+            or_(GroupMember.active.is_(True), sequence <= GroupMember.history_until),
+        ).correlate(Conversation, Message, SearchChunk).exists()
         return or_(
             Conversation.kind == ConversationKind.GROUP, Role.state != 'revoked',
             (Conversation.kind == ConversationKind.SHARED) & shared,
         )
+
+    def _batch_current(self, *, session: Session, batch: list[tuple[int, str]]) -> bool:
+        keys = [chunk_id for chunk_id, _ in batch]
+        current = dict(session.execute(statement = select(SearchChunk.id, SearchChunk.body)
+            .join(Conversation, Conversation.id == SearchChunk.conversation_id)
+            .outerjoin(Role, Role.id == Conversation.role_id)
+            .where(SearchChunk.id.in_(keys), self._eligible(SearchChunk.last_seq))).tuples().all())
+        return current == dict(batch)
 
     def _write_vectors(self, *, entries: list[tuple[int, str]], vectors: list[bytes]) -> None:
         with self.database.session(write = True) as session:
@@ -288,6 +309,7 @@ class MemoryIndex:
         batch = [(entry[0], entry[1]) for entry in entries if entry[2] == account_id]
         vectors = await self.encoding.encode(
             semantic = self.semantic, account_id = account_id, texts = [body for _, body in batch],
+            current = lambda session: self._batch_current(session = session, batch = batch),
         )
         if vectors is not None:
             await asyncio.to_thread(self._write_vectors, entries = batch, vectors = vectors)

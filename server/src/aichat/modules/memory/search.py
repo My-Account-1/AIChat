@@ -8,6 +8,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 from sqlalchemy import bindparam, column, func, literal_column, select, table
 from sqlalchemy.orm import Session
 
+from aichat.adapters.credentials import CredentialFailure
 from aichat.adapters.dashscope import DashScope, RetrievalUnavailable
 from aichat.modules.moments.memory import SOURCE, MomentMemory
 from aichat.config import MemoryOptions
@@ -466,13 +467,14 @@ class Memory:
             return {'hits': [], 'semantic_status': status}
         query_terms = set(await asyncio.to_thread(terms, query))
         vector = None
+        query_error = None
         if self.semantic is not None and status not in ('keyword_only', 'pending'):
             try:
                 (vector,) = await self.semantic.embed(
                     texts = [query], kind = 'query', account_id = scope.account_id, task_id = task_id,
                 )
-            except RetrievalUnavailable:
-                pass
+            except (CredentialFailure, RetrievalUnavailable) as error:
+                query_error = str(error)
         candidate_parts, lexical = await asyncio.to_thread(
             self._candidates,
             scope = scope,
@@ -500,8 +502,8 @@ class Memory:
                     for index in sorted(scores, key = lambda key: (-scores[key], key))
                     if scores[index] >= self.options.rerank_min_score or index in lexical
                 ]
-            except RetrievalUnavailable:
-                pass
+            except (CredentialFailure, RetrievalUnavailable) as error:
+                query_error = str(error)
         hits = await asyncio.to_thread(
             self._hits,
             scope = scope,
@@ -510,7 +512,7 @@ class Memory:
             excluded = excluded or set(),
             limit = request.limit,
         )
-        return {'hits': hits, 'semantic_status': status}
+        return {'hits': hits, 'semantic_status': status, 'query_error': query_error}
 
     def available(self, *, scope: MemoryScope, excluded: set[str] | None = None) -> bool:
         """只有可检索的片段才需要发起外部查询。"""

@@ -126,7 +126,7 @@ class Conversation(Base):
     kind: Mapped[str]
     role_id: Mapped[str | None] = mapped_column(ForeignKey('roles.id'), unique = True)
     read_seq: Mapped[int] = mapped_column(default = 0)
-    reply_error: Mapped[str | None]
+    failed_task_id: Mapped[str | None]
 
 
 class Message(Base):
@@ -181,6 +181,7 @@ class ReplyTask(Base):
     scene: Mapped[str | None]
     activity_kind: Mapped[str | None]
     activity_after: Mapped[float] = mapped_column(default = 0)
+    claim_after: Mapped[float | None] = mapped_column(default = 0)
     quiet_gate: Mapped[dict | None] = mapped_column(JSON(none_as_null = True))
     error: Mapped[str | None]
 

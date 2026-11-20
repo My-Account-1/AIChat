@@ -5,7 +5,6 @@ import base64
 import json
 import logging
 import math
-import re
 import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
@@ -34,7 +33,6 @@ from aichat.storage.tables import Conversation, ConversationKind, Message
 
 logger = logging.getLogger(__name__)
 PROVIDER_ERRORS = (httpx.HTTPError, MediaFailure, CredentialFailure, ValueError)
-PICTURE_NOTE = re.compile(r'^图片\s+([0-9a-f-]{36})\s*[：:]\s*(.{1,320})$', flags = re.M)
 
 
 def frames(*, path: Path, maximum: int) -> list[dict]:
@@ -180,6 +178,7 @@ class MediaProcessor:
 
     def note(self, *, asset_id: str, source: str, status: str, text: str = '') -> None:
         with self.database.session(write = True) as session:
+            check_reply_scope(session = session)
             existing = session.get(entity = MediaNote, ident = (asset_id, source))
             if existing is not None and (existing.status, existing.text) == (status, text):
                 return
@@ -332,7 +331,6 @@ class MediaProcessor:
     ):
         role = context['snapshot']['role']
         blocks = {}
-        pictures = set()
         transcripts = previous.copy() if previous else {}
         image_count = file_count = 0
         inputs = set(context['input_ids'])
@@ -353,14 +351,20 @@ class MediaProcessor:
                     ):
                         image_count += 1
                         try:
-                            extra = [text_block(f'[图片 {asset["id"]}]')] + await asyncio.to_thread(
+                            image = await asyncio.to_thread(
                                 frames,
                                 path = self.assets.path(asset_id = asset['id']),
                                 maximum = 1,
                             )
-                            pictures.add(asset['id'])
+                            extra = [text_block('[图片]'), *image]
                         except (OSError, ValueError):
                             extra = [text_block('[图片：读取失败]')]
+                        else:
+                            if preparing and message['id'] in readable:
+                                await self.describe_picture(
+                                    task_id = task_id, account_id = account_id,
+                                    asset_id = asset['id'], model = model, image = image,
+                                )
                 elif kind == 'file':
                     extra = [text_block(f'[文件：{asset["name"]}，未解析]')]
                     if (
@@ -401,17 +405,30 @@ class MediaProcessor:
                     )
                     extra = [text_block(f'[表情：{detail}]' if detail else '[表情]')]
                 blocks[message['id']] = extra
-            yield blocks, pictures, transcripts
+            yield blocks, transcripts
 
-    def picture_notes(self, *, pictures: set[str], text: str, model: ModelService) -> None:
-        for asset_id, description in PICTURE_NOTE.findall(text):
-            if asset_id in pictures:
-                self.note(
-                    asset_id = asset_id,
-                    source = 'vision:' + model.id,
-                    status = 'ready',
-                    text = description.strip(),
+    async def describe_picture(
+        self, *, task_id: str, account_id: str, asset_id: str, model: ModelService, image: list[dict],
+    ) -> None:
+        """共享派生描述只依据图片，角色的上下文留在回合内。"""
+        source = 'image-only:' + model.id
+        async with self.locks[hash((asset_id, source)) % len(self.locks)]:
+            with self.database.session() as session:
+                if session.get(entity = MediaNote, ident = (asset_id, source)) is not None:
+                    return
+            try:
+                result = await self.completions.complete(
+                    task_id = task_id, account_id = account_id, model = model, stage = 'image_note',
+                    messages = [{
+                        'role': 'user',
+                        'content': [text_block('简短描述画面可见的内容，直接输出描述。'), *image],
+                    }],
                 )
+            except (ModelFailure, CredentialFailure):
+                return
+            description = (result.get('content') or '').strip()[:320]
+            if description:
+                self.note(asset_id = asset_id, source = source, status = 'ready', text = description)
 
     def candidates(self, *, account_id: str, query: str) -> list[dict]:
         stickers = [

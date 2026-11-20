@@ -73,6 +73,7 @@ class ReplyWorker:
                 await asyncio.sleep(delay = self.settings.chat.poll_seconds)
         finally:
             tasks = [task for _, task in self.running.values()]
+            self.running.clear()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions = True)
@@ -204,7 +205,9 @@ class ReplyWorker:
                     )
                     await self.merge(task_id = task_id, after = context['observed_until'])
                     continue
-                self.store.complete(task_id = task_id, decision = reply.next_action.model_dump())
+                self.store.complete(
+                    task_id = task_id, generation = generation, decision = reply.next_action.model_dump(),
+                )
                 return
         except CredentialFailure as error:
             self.store.fail(task_id = task_id, error = error.reason, public_error = str(error))

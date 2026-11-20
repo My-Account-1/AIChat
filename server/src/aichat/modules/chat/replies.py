@@ -129,11 +129,11 @@ class ReplyEngine:
         async with self.media.history(
             task_id = task_id, account_id = account_id, context = context, model = model,
             preparing = True, previous = previous.transcripts if previous else None,
-        ) as (media, pictures, transcripts):
+        ) as (media, transcripts):
             try:
                 prepared = await self._prepare(
                     task_id = task_id, account_id = account_id, context = context, previous = previous,
-                    model = model, media = media, pictures = pictures,
+                    model = model, media = media,
                 )
             except ModelFailure:
                 if not any(block['type'] == 'file' for blocks in media.values() for block in blocks):
@@ -144,14 +144,13 @@ class ReplyEngine:
                 }
                 prepared = await self._prepare(
                     task_id = task_id, account_id = account_id, context = context, previous = previous,
-                    model = model, media = without_files, pictures = pictures,
+                    model = model, media = without_files,
                 )
-            self.media.picture_notes(pictures = pictures, text = prepared.text, model = model)
         return Preparation(text = prepared.text, messages = prepared.messages, recall = prepared.recall, transcripts = transcripts)
 
     async def _prepare(
         self, *, task_id: str, account_id: str, context: dict, previous: Preparation | None,
-        model: ModelService, media: dict, pictures: set[str],
+        model: ModelService, media: dict,
     ) -> Preparation:
         role = context['snapshot']['role']
         budget = role.get('memory_budget')
@@ -212,8 +211,6 @@ class ReplyEngine:
         timezone = ZoneInfo(key = context['snapshot']['user']['timezone'])
         now = datetime.now(tz = timezone).isoformat()
         system = PREPARE_PROMPT + '\n' + character_context(context = context) + '\n当前时间：' + now
-        if pictures:
-            system += '\n对实际看到的图片，在准备材料末尾按「图片 ID：简短画面描述」各写一行，ID 使用输入给出的 UUID。'
         if recall.records:
             system += '\n有来源的聊天记录：' + recall.evidence()
         if previous is None or media or any(isinstance(message.get('content'), list) for message in previous.messages):
@@ -350,7 +347,7 @@ class ReplyEngine:
         async with self.media.history(
             task_id = task_id, account_id = account_id, context = context, model = model,
             preparing = False, previous = preparation.transcripts,
-        ) as (media, _, _):
+        ) as (media, _):
             return await self._reply(
                 task_id = task_id, account_id = account_id, context = context, preparation = preparation,
                 model = model, media = media,

@@ -13,6 +13,11 @@ from aichat.modules.accounts import AccountError
 router = APIRouter(prefix = '/v1')
 
 
+@router.get('/snapshot')
+def snapshot(account_id: CurrentAccount, service: ApiServices):
+    return service.sync.snapshot(account_id = account_id)
+
+
 @router.get('/sync')
 def read_events(
     account_id: CurrentAccount, service: ApiServices, after: Annotated[int, Query(ge = 0)] = 0

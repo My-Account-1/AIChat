@@ -8,7 +8,7 @@ from datetime import datetime, time as day_time, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from aichat.config import ActivityOptions
@@ -211,7 +211,7 @@ class ActivitySchedule:
             .where(
                 GroupRoom.state == 'active', GroupRoom.allow_autonomy.is_(True),
                 ~positions.where(Appointment.role_id.is_(None)).exists(),
-                ~work.exists(),
+                ~work.where(or_(ReplyTask.status != 'queued', ReplyTask.claim_after <= now)).exists(),
                 select(GroupMember.role_id).where(
                     GroupMember.group_id == GroupRoom.id, GroupMember.active.is_(True),
                     GroupMember.allow_autonomy.is_(True),
@@ -264,7 +264,10 @@ class ActivitySchedule:
         if now - last_seen <= self.participation_seconds or wake.decision.get('after', seq) != seq:
             self._reset_group(wake = wake, now = max(now, last_seen + self.participation_seconds))
             return None
-        if session.scalar(statement = self._active(conversation_id = room.id).limit(1)):
+        active = self._active(conversation_id = room.id)
+        if session.scalar(statement = active.where(
+            or_(ReplyTask.status != 'queued', ReplyTask.claim_after <= now),
+        ).limit(1)):
             return None
         candidates = wake.decision.get('candidates')
         if candidates is None:
@@ -279,7 +282,8 @@ class ActivitySchedule:
             candidates = random.sample(population = roles, k = min(len(roles), self.options.group_candidates))
         while candidates:
             member = session.get(entity = GroupMember, ident = (room.id, candidates[0]))
-            if member.active and member.allow_autonomy:
+            pending = session.scalar(statement = active.where(ReplyTask.role_id == member.role_id).limit(1))
+            if member.active and member.allow_autonomy and not pending:
                 wake.decision = wake.decision | {'after': seq, 'candidates': candidates}
                 return candidates[0]
             candidates = candidates[1:]
@@ -332,6 +336,7 @@ class ActivitySchedule:
             direct = user is not None and user.handled_by is None
         if task.manual_retry or direct or (inputs and user is not None and now - user.received_at <= self.participation_seconds):
             task.manual_retry = False
+            task.claim_after = 0
             if wake and wake.status == 'scheduled':
                 wake.status = 'cancelled'
             task.wake_id = None
@@ -351,6 +356,8 @@ class ActivitySchedule:
                     task.status = 'paused'
                     if wake and wake.role_id is None and wake.status == 'scheduled':
                         self._advance_probe(wake = wake, now = now, spoke = False)
+                else:
+                    task.claim_after = None
                 return False
         kind = wake.decision['kind'] if wake else ''
         if wake and room and kind == 'group_default':
@@ -373,6 +380,11 @@ class ActivitySchedule:
                 return False
         due = max(task.activity_after, (wake.due_at or 0) if wake else 0, wake.deferred_until if wake else 0)
         if due > now:
+            if kind == 'group_default':
+                self._advance_probe(wake = wake, now = now, spoke = False, deferred = due)
+                task.status = 'paused'
+            else:
+                task.claim_after = due
             return False
         continued = (
             task.config_snapshot is not None
@@ -388,11 +400,14 @@ class ActivitySchedule:
             if kind == 'group_default':
                 self._advance_probe(wake = wake, now = now, spoke = False, deferred = eligible_at)
                 task.status = 'paused'
+            else:
+                task.claim_after = eligible_at if math.isfinite(eligible_at) else None
             return False
         if inputs and wake and kind == 'group_default':
             wake.status = 'cancelled'
             task.wake_id = None
         task.autonomous = True if task.autonomous is None else task.autonomous
+        task.claim_after = 0
         return True
 
     def input_context(self, *, session: Session, task: ReplyTask) -> dict | None:

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy import bindparam, column, delete, func, literal_column, or_, select, table, text
 
+from aichat.adapters.credentials import CredentialFailure
 from aichat.adapters.dashscope import DashScope, RetrievalUnavailable
 from aichat.config import MemoryOptions
 from aichat.modules.accounts import AccountError
@@ -169,11 +170,12 @@ class MomentMemory:
         if not await asyncio.to_thread(self.available, scope = scope, excluded = excluded):
             return {'hits': []}
         vector = None
+        query_error = None
         if self.semantic is not None:
             try:
                 (vector,) = await self.semantic.embed(texts = [query], kind = 'query', account_id = scope.account_id, task_id = task_id)
-            except RetrievalUnavailable:
-                pass
+            except (CredentialFailure, RetrievalUnavailable) as error:
+                query_error = str(error)
         rows, lexical = await asyncio.to_thread(
             self._candidates, scope = scope, request = request, query = query, vector = vector, excluded = excluded,
         )
@@ -184,8 +186,8 @@ class MomentMemory:
                 )
                 rows = [rows[i] for i in sorted(scores, key = lambda i: (-scores[i], i))
                         if scores[i] >= self.options.rerank_min_score or rows[i]['id'] in lexical]
-            except RetrievalUnavailable:
-                pass
+            except (CredentialFailure, RetrievalUnavailable) as error:
+                query_error = str(error)
         hits = []
         for row in rows[:request.limit]:
             nearby = await asyncio.to_thread(
@@ -196,7 +198,7 @@ class MomentMemory:
                 if item['match']:
                     item['excerpt'] = item['text']
             hits.append(nearby)
-        return {'hits': hits}
+        return {'hits': hits, 'query_error': query_error}
 
     @property
     def _space(self) -> str:

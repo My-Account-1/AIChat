@@ -2,9 +2,12 @@
 
 import logging
 import time
+from collections.abc import Callable
+
+from sqlalchemy.orm import Session
 
 from aichat.adapters.credentials import CredentialFailure
-from aichat.adapters.dashscope import DashScope, RetrievalUnavailable
+from aichat.adapters.dashscope import DashScope, IndexBatchChanged, RetrievalUnavailable
 
 logger = logging.getLogger(__name__)
 SHARED_INDEX = 'shared_index'
@@ -22,12 +25,18 @@ class IndexEncoding:
         self.retry_at = {account: until for account, until in self.retry_at.items() if until > now}
         return tuple(self.retry_at)
 
-    async def encode(self, *, semantic: DashScope, account_id: str, texts: list[str]) -> list[bytes] | None:
+    async def encode(
+        self, *, semantic: DashScope, account_id: str, texts: list[str],
+        current: Callable[[Session], bool] | None = None,
+    ) -> list[bytes] | None:
         shared = account_id == SHARED_INDEX
         try:
             vectors = await semantic.embed(
                 texts = texts, kind = 'document', account_id = None if shared else account_id, task_id = None,
+                current = current,
             )
+        except IndexBatchChanged:
+            return None
         except (CredentialFailure, RetrievalUnavailable) as error:
             if shared:
                 semantic.shared_index_failed = True

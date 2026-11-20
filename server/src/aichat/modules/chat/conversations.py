@@ -23,8 +23,7 @@ from aichat.modules.chat.messages import (
     reference_previews,
     save_links,
 )
-from aichat.modules.groups.relations import members, model_roster
-from aichat.modules.groups.routing import ensure_group_task
+from aichat.modules.groups.relations import model_roster
 from aichat.modules.media.assets import attached, resolve_asset
 from aichat.storage.groups import GroupMember, GroupRoom
 from aichat.storage.media import Asset, MessageAsset
@@ -82,11 +81,23 @@ class ChatStore:
                 Message.seq > read_seq,
             )
         )
-        return self._summary_value(
+        value = self._summary_value(
             conversation = conversation, last = last, read_seq = read_seq, unread = unread,
             state = state if member else room.state if room else role.state,
             since = room.created_at if room else role.added_at if role else created_at,
         )
+        if room is not None:
+            value['reply_failures'] = self._failure_projection(
+                failures = self._group_failures(session = session, group_id = room.id),
+                account_id = conversation.account_id,
+            )
+        elif role is not None and conversation.failed_task_id is not None:
+            task = session.get(entity = ReplyTask, ident = conversation.failed_task_id)
+            value['reply_failures'] = self._failure_projection(
+                failures = [(role.id, role.account_id, role.config['nickname'], task.error)],
+                account_id = conversation.account_id,
+            )
+        return value
 
     def _summary_value(
         self, *, conversation: Conversation, last: Message | None, read_seq: int,
@@ -107,7 +118,6 @@ class ChatStore:
             'last_sender_name': last.sender_name if last else None,
             'last_seq': last.seq if last else 0,
             'last_at': last.created_at if last else since,
-            'reply_error': conversation.reply_error,
         }
 
     def emit_conversation(self, *, session: Session, conversation_id: str) -> dict | None:
@@ -172,14 +182,24 @@ class ChatStore:
         if cutoff is not None:
             messages = messages.where(Message.seq <= cutoff)
         last = session.scalar(statement = messages.order_by(Message.seq.desc()).limit(1))
-        failures = [] if cutoff is not None else list(session.execute(statement = select(
+        return last, [] if cutoff is not None else self._group_failures(session = session, group_id = group_id)
+
+    def _group_failures(self, *, session: Session, group_id: str) -> list:
+        return list(session.execute(statement = select(
             GroupMember.role_id, Role.account_id, Role.config['nickname'].as_string(), ReplyTask.error,
         ).select_from(ReplyTask).join(
             GroupMember, GroupMember.failed_task_id == ReplyTask.id,
         ).join(Role, Role.id == GroupMember.role_id).where(
             GroupMember.group_id == group_id, GroupMember.active.is_(True),
         )).tuples())
-        return last, failures
+
+    @staticmethod
+    def _failure_projection(*, failures: list, account_id: str) -> list[dict]:
+        return [
+            {'role_id': role_id, 'name': name,
+             'error': error if creator == account_id else '角色暂时无法回复', 'retry': creator == account_id}
+            for role_id, creator, name, error in failures
+        ]
 
     def shared_summary(
         self, *, session: Session, room: SharedRoom, member: SharedMember, publish: bool = True,
@@ -198,14 +218,7 @@ class ChatStore:
             since = room.group.created_at,
         )
         if member.cutoff is None:
-            value['reply_failures'] = [
-                {
-                    'role_id': role_id, 'name': name,
-                    'error': error if creator == member.account_id else '角色暂时无法回复',
-                    'retry': creator == member.account_id,
-                }
-                for role_id, creator, name, error in failures
-            ]
+            value['reply_failures'] = self._failure_projection(failures = failures, account_id = member.account_id)
         if publish:
             emit(
                 session = session, account_id = member.account_id, kind = 'conversation.upsert',
@@ -384,8 +397,8 @@ class ChatStore:
                 session = session, conversation_id = conversation_id,
                 group_default = conversation.kind == ConversationKind.GROUP,
             )
-            conversation.reply_error = None
             if conversation.kind == ConversationKind.PRIVATE:
+                conversation.failed_task_id = None
                 self.ensure_task(session = session, conversation = conversation)
             self.emit_conversation(session = session, conversation_id = conversation_id)
             return value
@@ -450,9 +463,9 @@ class ChatStore:
                 session = session, access = access, query = query, before = before, limit = limit,
             )
 
-    def search_shared(self, *, account_id: str, query: str, before: int | None, limit: int) -> dict:
+    def search_visible(self, *, account_id: str, query: str, before: int | None, limit: int) -> dict:
         with self.database.session() as session:
-            return chat_history.search_shared(
+            return chat_history.search_visible(
                 session = session, account_id = account_id, query = query, before = before, limit = limit,
             )
 
@@ -497,41 +510,39 @@ class ChatStore:
                 session = session, conversation_id = conversation_id, account_id = account_id
             )
             conversation = access.conversation
-            if access.shared is not None:
-                if access.shared.cutoff is not None:
-                    raise AccountError(message = '当前群聊为只读历史', status = 409)
-                role = session.get(entity = Role, ident = role_id) if role_id else None
-                member = session.get(entity = GroupMember, ident = (conversation_id, role_id))
-                if role is None or role.account_id != account_id or member is None or not member.active:
-                    raise AccountError(message = '只有角色创建者可以重试', status = 403)
-                if member.failed_task_id is None:
-                    return
-                failed = session.get(entity = ReplyTask, ident = member.failed_task_id)
-                opened = session.scalar(statement = select(ReplyTask.id).where(
-                    ReplyTask.conversation_id == conversation_id, ReplyTask.role_id == role_id,
-                    ReplyTask.status.in_(OPEN_REPLY_STATES),
-                ))
-                if opened is not None:
-                    raise AccountError(message = '该角色正在处理新消息', status = 409)
-                failed.status = 'queued'
-                failed.error = None
-                failed.config_snapshot = None
-                failed.wake_id = None
-                failed.protect_first = True
-                failed.manual_retry = True
-                member.failed_task_id = None
-                self.emit_conversation(session = session, conversation_id = conversation_id)
-                return
             if conversation.kind == ConversationKind.HUMAN:
                 raise AccountError(message = '真人会话没有角色回复任务', status = 404)
+            if access.shared is not None and access.shared.cutoff is not None:
+                raise AccountError(message = '当前群聊为只读历史', status = 409)
             if self.interaction_state(session = session, access = access) != 'active':
                 raise AccountError(message = '当前会话已停用', status = 409)
-            if conversation.kind == ConversationKind.GROUP:
-                for member, _ in members(session = session, group_id = conversation_id):
-                    ensure_group_task(
-                        session = session, group_id = conversation_id, role_id = member.role_id
-                    )
+            identity = role_id or conversation.role_id
+            role = session.get(entity = Role, ident = identity) if identity else None
+            if role is None or role.account_id != account_id:
+                raise AccountError(message = '只有角色创建者可以重试', status = 403)
+            if conversation.kind == ConversationKind.PRIVATE:
+                if identity != conversation.role_id:
+                    raise AccountError(message = '当前会话没有该角色', status = 404)
+                source = conversation
             else:
-                self.ensure_task(session = session, conversation = conversation)
-            conversation.reply_error = None
+                source = session.get(entity = GroupMember, ident = (conversation_id, identity))
+                if source is None or not source.active:
+                    raise AccountError(message = '当前会话没有该角色', status = 404)
+            if source.failed_task_id is None:
+                return
+            opened = session.scalar(statement = select(ReplyTask.id).where(
+                ReplyTask.conversation_id == conversation_id, ReplyTask.role_id == identity,
+                ReplyTask.status.in_(OPEN_REPLY_STATES),
+            ))
+            if opened is not None:
+                raise AccountError(message = '该角色正在处理新消息', status = 409)
+            failed = session.get(entity = ReplyTask, ident = source.failed_task_id)
+            failed.status = 'queued'
+            failed.error = None
+            failed.config_snapshot = None
+            failed.wake_id = None
+            failed.claim_after = 0
+            failed.protect_first = True
+            failed.manual_retry = True
+            source.failed_task_id = None
             self.emit_conversation(session = session, conversation_id = conversation_id)

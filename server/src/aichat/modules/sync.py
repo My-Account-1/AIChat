@@ -54,24 +54,27 @@ class SyncLog:
             )
             selected = rows[: self.page_size]
             return {
-                'events': [
-                    {
-                        key: getattr(row, key)
-                        for key in (
-                            'seq',
-                            'id',
-                            'account_id',
-                            'kind',
-                            'entity_id',
-                            'payload',
-                            'created_at',
-                        )
-                    }
-                    for row in selected
-                ],
+                'events': self._payloads(selected),
                 'cursor': selected[-1].seq if selected else after,
                 'has_more': len(rows) > self.page_size,
             }
+
+    def snapshot(self, *, account_id: str) -> dict:
+        """当前资料和增量游标共享一个读取事务，历史正文单独分页。"""
+        with self.database.session() as session:
+            account = SyncEvent.account_id == account_id
+            cursor = session.scalar(statement = select(func.coalesce(func.max(SyncEvent.seq), 0)).where(account))
+            family = func.substr(SyncEvent.kind, 1, func.instr(SyncEvent.kind, '.') - 1)
+            latest = select(func.max(SyncEvent.seq)).where(
+                account, SyncEvent.kind != 'message.upsert',
+            ).group_by(family, SyncEvent.entity_id)
+            rows = session.scalars(statement = select(SyncEvent).where(SyncEvent.seq.in_(latest)).order_by(SyncEvent.seq))
+            return {'events': self._payloads(rows), 'cursor': cursor, 'has_more': False}
+
+    @staticmethod
+    def _payloads(rows) -> list[dict]:
+        fields = ('seq', 'id', 'account_id', 'kind', 'entity_id', 'payload', 'created_at')
+        return [{key: getattr(row, key) for key in fields} for row in rows]
 
 
 class LiveSignals:

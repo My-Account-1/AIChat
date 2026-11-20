@@ -1,5 +1,6 @@
 """DashScope 文本编码和候选重排协议。"""
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from math import isfinite
@@ -7,6 +8,7 @@ from uuid import uuid4
 
 import httpx
 from sqlite_vec import serialize_float32
+from sqlalchemy.orm import Session
 
 from aichat.adapters.credentials import CredentialFailure, Credentials, check_response
 from aichat.adapters.request_scope import check_reply_scope
@@ -17,6 +19,10 @@ from aichat.storage.database import Database
 
 class RetrievalUnavailable(Exception):
     """外部语义服务当前不可用，调用方可继续使用本地检索。"""
+
+
+class IndexBatchChanged(Exception):
+    """提交前重新选择已改变的索引片段。"""
 
 
 class DashScope:
@@ -34,7 +40,7 @@ class DashScope:
 
     async def _request(
         self, *, route: str, body: dict, account_id: str | None, task_id: str | None,
-        operation: str, unit_price: Decimal,
+        operation: str, unit_price: Decimal, current: Callable[[Session], bool] | None = None,
     ) -> dict:
         key = (
             self.credentials.shared_index() if account_id is None
@@ -43,6 +49,8 @@ class DashScope:
         call_id = str(uuid4())
         with self.database.session(write = True) as session:
             check_reply_scope(session = session)
+            if current is not None and not current(session):
+                raise IndexBatchChanged()
             session.add(instance = RetrievalCall(
                 id = call_id, account_id = account_id, task_id = task_id,
                 operation = operation, model_id = body['model'],
@@ -79,6 +87,7 @@ class DashScope:
 
     async def embed(
         self, *, texts: list[str], kind: str, account_id: str | None, task_id: str | None,
+        current: Callable[[Session], bool] | None = None,
     ) -> list[bytes]:
         """分别使用 document 与 query 编码，按输入位置归还向量。"""
         output = await self._request(
@@ -86,6 +95,7 @@ class DashScope:
             account_id = account_id, task_id = task_id,
             operation = 'shared_index' if account_id is None else 'embedding_' + kind,
             unit_price = self.config.embedding_per_million,
+            current = current,
             body = {
                 'model': self.config.embedding_model,
                 'input': {'texts': texts},

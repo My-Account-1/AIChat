@@ -6,6 +6,7 @@ import secrets
 import time
 from collections.abc import Callable
 from datetime import datetime, timezone
+from threading import BoundedSemaphore
 from uuid import uuid4
 
 from sqlalchemy import delete, select
@@ -58,6 +59,7 @@ class Accounts:
     def __init__(self, *, database: Database, options: ServerOptions) -> None:
         self.database = database
         self.options = options
+        self.password_workers = BoundedSemaphore(value = 2)
 
     def create(self, *, username: str, password: str, nickname: str) -> str:
         """创建独立账号并发布首个资料事件。"""
@@ -85,20 +87,27 @@ class Accounts:
 
     def login(self, *, username: str, password: str, device_id: str) -> dict:
         """每台设备持有独立会话，同设备重新登录替换旧会话。"""
+        with self.database.session() as session:
+            candidate = session.scalar(statement = select(Account).where(Account.username == username))
+        if candidate is not None and candidate.locked_until > time.time():
+            raise AccountError(message = '请稍后再试', status = 429)
+        if not self.password_workers.acquire(blocking = False):
+            raise AccountError(message = '登录服务繁忙，请稍后再试', status = 429)
+        try:
+            stored = candidate.password_hash if candidate else None
+            calculated = password_hash(
+                password = password, salt = bytes.fromhex(stored.split(':')[0]) if stored else None,
+            )
+        finally:
+            self.password_workers.release()
+        if candidate is None:
+            raise AccountError(message = '账号或密码错误', status = 401)
         failure = None
         with self.database.session(write = True) as session:
-            account = session.scalar(statement = select(Account).where(Account.username == username))
-            if account is None:
-                password_hash(password = password)
-                failure = AccountError(message = '账号或密码错误', status = 401)
-            elif account.locked_until > time.time():
+            account = session.get(entity = Account, ident = candidate.id)
+            if account.locked_until > time.time():
                 failure = AccountError(message = '请稍后再试', status = 429)
-            elif not hmac.compare_digest(
-                password_hash(
-                    password = password, salt = bytes.fromhex(account.password_hash.split(':')[0])
-                ),
-                account.password_hash,
-            ):
+            elif not hmac.compare_digest(calculated, account.password_hash):
                 account.login_failures += 1
                 if account.login_failures >= self.options.login_attempts:
                     account.locked_until = time.time() + self.options.login_cooldown_seconds

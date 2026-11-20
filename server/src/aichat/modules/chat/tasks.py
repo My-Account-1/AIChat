@@ -103,6 +103,11 @@ class ReplyStore:
             Message.handled_by.is_(None),
             Conversation.role_id.is_not(None),
         ).correlate(ReplyTask).exists()
+        group_input = select(GroupInput.message_id).join(Message, Message.id == GroupInput.message_id).where(
+            GroupInput.group_id == ReplyTask.conversation_id,
+            GroupInput.role_id == ReplyTask.role_id,
+            GroupInput.handled_by.is_(None), Message.sender_kind == 'user',
+        ).correlate(ReplyTask).exists()
         moment_input = select(MomentEvent.comment_id).where(
             ReplyTask.scene == 'moments',
             MomentEvent.role_id == ReplyTask.role_id,
@@ -118,7 +123,10 @@ class ReplyStore:
             return list(
                 session.scalars(
                     statement = select(ReplyTask)
-                    .where(ReplyTask.status == 'queued')
+                    .where(ReplyTask.status == 'queued', or_(
+                        ReplyTask.claim_after <= time.time(), ReplyTask.manual_retry.is_(True),
+                        private_input, group_input, moment_input,
+                    ))
                     .order_by(
                         case(
                             (or_(private_input, priority == 0, moment_input), 0),
@@ -150,12 +158,20 @@ class ReplyStore:
     def check_request(self, *, session: Session, task_id: str) -> None:
         """供应商请求沿用发布前的资格和记忆版本。"""
         task = session.get(entity = ReplyTask, ident = task_id)
-        if task.status not in OPEN_REPLY_STATES or not self._eligible(session = session, task = task):
+        self._require_round(session = session, task = task, generation = task.generation)
+
+    def _require_round(self, *, session: Session, task: ReplyTask, generation: int) -> ReplyRound:
+        """在提交事务中确定回合仍使用当前的成员资格和记忆范围。"""
+        if (
+            task.generation != generation or task.status not in OPEN_REPLY_STATES
+            or not self._eligible(session = session, task = task)
+        ):
             raise ReplyScopeChanged()
         role = session.get(entity = Role, ident = task.role_id)
-        current = session.get(entity = ReplyRound, ident = (task_id, task.generation))
+        current = session.get(entity = ReplyRound, ident = (task.id, generation))
         if current.context['memory_revision'] != role.memory_revision:
             raise ReplyScopeChanged()
+        return current
 
     def is_group(self, *, conversation_id: str) -> bool:
         with self.database.session() as session:
@@ -338,7 +354,8 @@ class ReplyStore:
 
     def save_preparation(self, *, task_id: str, generation: int, preparation: str) -> None:
         with self.database.session(write = True) as session:
-            session.get(entity = ReplyRound, ident = (task_id, generation)).preparation = preparation
+            task = session.get(entity = ReplyTask, ident = task_id)
+            self._require_round(session = session, task = task, generation = generation).preparation = preparation
 
     def freeze_reply(self, *, task_id: str, generation: int, context: dict) -> bool:
         with self.database.session(write = True) as session:
@@ -360,8 +377,8 @@ class ReplyStore:
 
     def save_reply(self, *, task_id: str, generation: int, reply: dict) -> None:
         with self.database.session(write = True) as session:
-            session.get(entity = ReplyRound, ident = (task_id, generation)).reply = reply
             task = session.get(entity = ReplyTask, ident = task_id)
+            self._require_round(session = session, task = task, generation = generation).reply = reply
             if task.status == 'replying':
                 task.status = 'publishing'
 
@@ -375,9 +392,7 @@ class ReplyStore:
             role = session.get(entity = Role, ident = task.role_id)
             if task.status != 'publishing' or not self._eligible(session = session, task = task):
                 return 'paused'
-            round_record = session.get(entity = ReplyRound, ident = (task_id, generation))
-            if round_record.context['memory_revision'] != role.memory_revision:
-                return 'reorganize'
+            round_record = self._require_round(session = session, task = task, generation = generation)
             message_id = str(uuid5(namespace = UUID(task_id), name = f'{generation}:{index}'))
             if session.scalar(statement = select(Message.id).where(Message.id == message_id)):
                 return 'published'
@@ -491,18 +506,16 @@ class ReplyStore:
             self.chat.emit_conversation(session = session, conversation_id = task.conversation_id)
             return 'published'
 
-    def complete(self, *, task_id: str, decision: dict) -> None:
+    def complete(self, *, task_id: str, generation: int, decision: dict) -> None:
         with self.database.session(write = True) as session:
             task = session.get(entity = ReplyTask, ident = task_id)
-            if task.status not in OPEN_REPLY_STATES:
-                return
+            round_record = self._require_round(session = session, task = task, generation = generation)
             task.status = 'done'
             spoke = session.scalar(
                 statement = select(Message.id).where(Message.task_id == task.id).limit(1),
             ) is not None
             room = session.get(entity = GroupRoom, ident = task.conversation_id)
             if room:
-                round_record = session.get(entity = ReplyRound, ident = (task_id, task.generation))
                 session.execute(
                     statement = update(GroupInput)
                     .where(
@@ -523,6 +536,10 @@ class ReplyStore:
                 member.waiting = decision['kind'] == 'wait'
                 remaining = inbox(group_id = room.id, role_id = task.role_id)
             else:
+                conversation = session.get(entity = Conversation, ident = task.conversation_id)
+                if conversation.failed_task_id is not None:
+                    conversation.failed_task_id = None
+                    self.chat.emit_conversation(session = session, conversation_id = conversation.id)
                 session.execute(
                     statement = update(Message)
                     .where(
@@ -555,15 +572,14 @@ class ReplyStore:
             task.status = 'failed'
             member = session.get(entity = GroupMember, ident = (task.conversation_id, task.role_id))
             room = session.get(entity = GroupRoom, ident = task.conversation_id)
-            shared = room is not None and room.shared
-            task.error = public_error if shared else error
+            task.error = public_error
             spoke = session.scalar(
                 statement = select(Message.id).where(Message.task_id == task.id).limit(1),
             ) is not None
             self.activity.finish(session = session, task = task, decision = None, spoke = spoke, pending = False)
-            if shared:
+            if room is not None:
                 member.failed_task_id = task.id
             else:
                 conversation = session.get(entity = Conversation, ident = task.conversation_id)
-                conversation.reply_error = public_error
+                conversation.failed_task_id = task.id
             self.chat.emit_conversation(session = session, conversation_id = task.conversation_id)

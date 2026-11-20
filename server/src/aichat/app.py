@@ -18,6 +18,7 @@ from aichat.config import Settings
 from aichat.modules.accounts import AccountError, Accounts
 from aichat.modules.activity.billing import ActivityBilling
 from aichat.modules.activity.schedule import ActivitySchedule
+from aichat.modules.background import Background
 from aichat.modules.characters import Characters
 from aichat.modules.chat.conversations import ChatStore
 from aichat.modules.contacts import HumanContacts
@@ -102,12 +103,15 @@ def create_app(
         gateway = completions, memory = memories, media = processing, signals = signals,
     )
     worker = ReplyWorker(store = store, engine = engine, settings = actual, signals = signals, moments = moment_activity)
+    background = Background()
 
     @asynccontextmanager
     async def lifespan(app):
-        tasks = [asyncio.create_task(coro = method()) for method in (
-            processing.serve, worker.serve, index.serve, memories.moments.serve, assets.serve,
-        )]
+        tasks = [asyncio.create_task(coro = background.supervise(name = name, serve = method))
+                 for name, method in (
+                     ('media', processing.serve), ('replies', worker.serve), ('index', index.serve),
+                     ('moment_index', memories.moments.serve), ('assets', assets.serve),
+                 )]
         try:
             yield
         finally:
@@ -123,6 +127,14 @@ def create_app(
         chat = chat, confirmation_seconds = actual.chat.revocation_wait_seconds, max_roles = actual.groups.max_members,
     )
     app = FastAPI(title = 'AIChat', version = version('aichat-server'), lifespan = lifespan)
+
+    @app.get('/ready')
+    async def readiness():
+        return JSONResponse(
+            status_code = 503 if background.unavailable else 200,
+            content = {'unavailable': sorted(background.unavailable)},
+        )
+
     app.state.services = Services(
         settings = actual,
         accounts = account_module,
