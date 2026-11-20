@@ -70,7 +70,7 @@ class ChatRepository(private val accounts: AccountRepository) {
     )
 
     private fun contactCommand(path: String, method: String, body: JSONObject) {
-        val session = checkNotNull(accounts.session)
+        val session = accounts.current()
         local.saveRevisionedEntity(session, "contact", accounts.command(session, path, method, body))
         accounts.pullAfterWrite(session)
     }
@@ -102,7 +102,7 @@ class ChatRepository(private val accounts: AccountRepository) {
                     )
                 } catch (error: IOException) {
                     if (error is SessionChanged || error is ConnectException || error is UnknownHostException ||
-                        error is ApiException && error.status == 401
+                        error is ApiException && (error.status == 401 || error.status in 502..504)
                     ) throw error
                     if (error is ApiException && error.status !in 500..599 && error.status !in listOf(408, 425, 429)) {
                         backoff.remove(conversation)

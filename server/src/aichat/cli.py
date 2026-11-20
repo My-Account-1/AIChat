@@ -68,12 +68,24 @@ def main() -> None:
     else:
         from aichat.app import create_app
 
-        uvicorn.run(
-            app = create_app(settings = settings),
-            host = settings.server.host,
-            port = settings.server.port,
-            workers = 1,
+        restart_requested = False
+
+        def request_restart() -> None:
+            nonlocal restart_requested
+            restart_requested = True
+            server.should_exit = True
+
+        server = uvicorn.Server(
+            config = uvicorn.Config(
+                app = create_app(settings = settings, restart = request_restart),
+                host = settings.server.host,
+                port = settings.server.port,
+                workers = 1,
+            ),
         )
+        server.run()
+        if restart_requested or not server.started:
+            raise SystemExit(1)
 
 
 if __name__ == '__main__':

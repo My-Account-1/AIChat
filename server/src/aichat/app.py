@@ -1,6 +1,7 @@
 """应用生命周期与依赖组装入口。"""
 
 import asyncio
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from importlib.metadata import version
 
@@ -45,6 +46,7 @@ def create_app(
     completion_client: httpx.AsyncClient | None = None,
     retrieval_client: httpx.AsyncClient | None = None,
     media_client: httpx.AsyncClient | None = None,
+    restart: Callable[[], None] | None = None,
 ) -> FastAPI:
     """单 worker 共享调度与实时信号，持久性由数据库承担。"""
     actual = settings or Settings.load()
@@ -103,15 +105,21 @@ def create_app(
         gateway = completions, memory = memories, media = processing, signals = signals,
     )
     worker = ReplyWorker(store = store, engine = engine, settings = actual, signals = signals, moments = moment_activity)
-    background = Background()
+    background = Background(restart = restart)
 
     @asynccontextmanager
     async def lifespan(app):
-        tasks = [asyncio.create_task(coro = background.supervise(name = name, serve = method))
-                 for name, method in (
-                     ('media', processing.serve), ('replies', worker.serve), ('index', index.serve),
-                     ('moment_index', memories.moments.serve), ('assets', assets.serve),
-                 )]
+        loops = (
+            ('media', processing.serve, True),
+            ('replies', worker.serve, True),
+            ('index', index.serve, True),
+            ('moment_index', memories.moments.serve, True),
+            ('assets', assets.serve, False),
+        )
+        tasks = [
+            asyncio.create_task(coro = background.supervise(name = name, serve = serve, core = core))
+            for name, serve, core in loops
+        ]
         try:
             yield
         finally:
