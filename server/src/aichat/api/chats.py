@@ -3,7 +3,7 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 from starlette.concurrency import run_in_threadpool
 
 from aichat.api.dependencies import ApiServices, CurrentAccount
@@ -48,13 +48,26 @@ def history(
     account_id: CurrentAccount,
     service: ApiServices,
     before: Annotated[int | None, Query(ge = 1)] = None,
+    after: Annotated[int | None, Query(ge = 0)] = None,
+    anchor_id: str | None = None,
     limit: Annotated[int, Query(ge = 1, le = 200)] = 100,
 ):
-    return {
-        'messages': service.chat.history(
-            account_id = account_id, conversation_id = conversation_id, before = before, limit = limit
-        )
-    }
+    return service.chat.history(
+        account_id = account_id, conversation_id = conversation_id, before = before,
+        after = after, anchor_id = anchor_id, limit = limit,
+    )
+
+
+@router.get('/{conversation_id}/messages/search')
+def search(
+    conversation_id: str, account_id: CurrentAccount, service: ApiServices,
+    query: Annotated[str, StringConstraints(strip_whitespace = True, min_length = 1, max_length = 200)],
+    before: Annotated[int | None, Query(ge = 1)] = None,
+    limit: Annotated[int, Query(ge = 1, le = 100)] = 40,
+):
+    return service.chat.search(
+        account_id = account_id, conversation_id = conversation_id, query = query, before = before, limit = limit,
+    )
 
 
 @router.put('/{conversation_id}/read')

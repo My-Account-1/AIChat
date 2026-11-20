@@ -9,7 +9,10 @@ from sqlalchemy.orm import Session
 
 from aichat.modules.accounts import AccountError
 from aichat.modules.activity.schedule import cancel_wakes
-from aichat.modules.chat.access import ChatAccess, direct_members, direct_state, message_audience, require_chat
+from aichat.modules.chat import history as chat_history
+from aichat.modules.chat.access import (
+    ChatAccess, direct_members, direct_state, message_audience, require_chat, shared_recipients, shared_roster,
+)
 from aichat.storage.contacts import DirectContact, DirectMember
 from aichat.storage.database import Database
 from aichat.modules.chat.messages import (
@@ -24,6 +27,7 @@ from aichat.modules.groups.routing import ensure_group_task
 from aichat.modules.media.assets import attached, resolve_asset
 from aichat.storage.groups import GroupRoom
 from aichat.storage.media import Asset, MessageAsset
+from aichat.storage.shared_groups import SharedMember, SharedRoom
 from aichat.modules.sync import emit
 from aichat.storage.tables import (
     OPEN_REPLY_STATES,
@@ -54,7 +58,8 @@ class ChatStore:
 
     def _summary(
         self, *, session: Session, conversation: Conversation,
-        member: DirectMember | None = None, state: str | None = None,
+        member: DirectMember | SharedMember | None = None, state: str | None = None,
+        created_at: str = '',
     ) -> dict:
         session.flush()
         room = (
@@ -64,17 +69,13 @@ class ChatStore:
         )
         role = session.get(entity = Role, ident = conversation.role_id) if conversation.role_id else None
         read_seq = member.read_seq if member else conversation.read_seq
-        last = session.scalar(
-            statement = select(Message)
-            .where(Message.conversation_id == conversation.id)
-            .order_by(Message.seq.desc())
-            .limit(1)
-        )
+        scope = ChatAccess(
+            conversation = conversation, shared = member if isinstance(member, SharedMember) else None,
+        ).records()
+        last = session.scalar(statement = scope.order_by(Message.seq.desc()).limit(1))
         unread = session.scalar(
-            statement = select(func.count())
-            .select_from(Message)
+            statement = scope.with_only_columns(func.count())
             .where(
-                Message.conversation_id == conversation.id,
                 Message.sender_id != member.account_id if member else Message.sender_kind == 'role',
                 Message.seq > read_seq,
             )
@@ -86,12 +87,12 @@ class ChatStore:
             'id': conversation.id,
             'role_id': conversation.role_id,
             'state': state if member else room.state if room else role.state,
-            'type': 'human' if member else 'group' if room else 'private',
+            'type': 'shared' if isinstance(member, SharedMember) else 'human' if member else 'group' if room else 'private',
             'read_seq': read_seq,
             'unread': unread,
             'last_text': preview,
             'last_seq': last.seq if last else 0,
-            'last_at': last.created_at if last else room.created_at if room else role.added_at if role else '',
+            'last_at': last.created_at if last else room.created_at if room else role.added_at if role else created_at,
             'reply_error': conversation.reply_error,
         }
 
@@ -132,8 +133,9 @@ class ChatStore:
         self, *, session: Session, contact: DirectContact, member: DirectMember,
         conversation: Conversation, state: str, publish: bool,
     ) -> dict:
-        value = self._summary(session = session, conversation = conversation, member = member, state = state)
-        value['last_at'] = value['last_at'] or contact.added_at
+        value = self._summary(
+            session = session, conversation = conversation, member = member, state = state, created_at = contact.added_at,
+        )
         if publish:
             emit(
                 session = session, account_id = member.account_id, kind = 'conversation.upsert',
@@ -141,9 +143,29 @@ class ChatStore:
             )
         return value
 
+    def shared_summary(
+        self, *, session: Session, room: SharedRoom, member: SharedMember, publish: bool = True,
+    ) -> dict:
+        """群会话投影按个人的未读和可读截至位置生成。"""
+        value = self._summary(
+            session = session,
+            conversation = session.get(entity = Conversation, ident = room.id),
+            member = member,
+            state = 'active' if member.cutoff is None else 'archived',
+            created_at = room.created_at,
+        )
+        if publish:
+            emit(
+                session = session, account_id = member.account_id, kind = 'conversation.upsert',
+                entity_id = room.id, payload = value,
+            )
+        return value
+
     def recipients(self, *, account_id: str, conversation_id: str) -> tuple[str, ...]:
         """提交后唤醒接收端，实际补收仍由账号事件权限决定。"""
         with self.database.session() as session:
+            if session.get(entity = SharedRoom, ident = conversation_id) is not None:
+                return shared_recipients(session = session, group_id = conversation_id)
             contact = session.get(entity = DirectContact, ident = conversation_id)
             return (account_id, contact.other(account_id = account_id)) if contact else (account_id,)
 
@@ -190,6 +212,8 @@ class ChatStore:
         self.emit_conversation(session = session, conversation_id = role.conversation_id)
 
     def interaction_state(self, *, session: Session, access: ChatAccess) -> str:
+        if access.shared is not None:
+            return 'active' if access.shared.cutoff is None else 'archived'
         if access.contact is not None:
             return direct_state(
                 contact = access.contact, members = direct_members(session = session, contact_id = access.contact.id),
@@ -221,6 +245,8 @@ class ChatStore:
             state = self.interaction_state(session = session, access = access)
             if state in ('revoked', 'dissolved'):
                 raise AccountError(message = '会话已关闭', status = 410)
+            if state == 'archived':
+                raise AccountError(message = '当前群聊为只读历史', status = 409)
             existing = session.scalar(statement = select(Message).where(Message.id == message_id))
             if existing is not None:
                 attachment = session.get(entity = MessageAsset, ident = existing.id)
@@ -237,14 +263,19 @@ class ChatStore:
                 if recorded != links:
                     raise AccountError(message = '消息重试关联不一致', status = 409)
                 return message_payloads(
-                    session = session, rows = [existing], include_notes = access.contact is None,
+                    session = session, rows = [existing], include_notes = access.include_notes,
                 )[0]
             if state != 'active':
                 detail = '请重新添加好友后发送消息' if state == 'removed' else '当前会话已停用'
                 raise AccountError(message = detail, status = 409)
 
             user = session.get(entity = Account, ident = account_id)
-            if access.contact is not None:
+            if access.shared is not None:
+                names = {
+                    person.id: member.nickname or person.nickname
+                    for member, person in shared_roster(session = session, group_id = conversation_id)
+                }
+            elif access.contact is not None:
                 peer = session.get(entity = Account, ident = access.contact.other(account_id = account_id))
                 names = {account_id: user.nickname, peer.id: peer.nickname}
             elif conversation.role_id is None:
@@ -258,12 +289,8 @@ class ChatStore:
                 raise AccountError(message = '目标身份不在此会话')
             if (
                 reference_id
-                and session.scalar(
-                    statement = select(Message.id).where(
-                        Message.id == reference_id,
-                        Message.conversation_id == conversation_id,
-                    )
-                )
+                and session.scalar(statement = access.records().with_only_columns(Message.id)
+                    .where(Message.id == reference_id))
                 is None
             ):
                 raise AccountError(message = '引用的消息不在此会话')
@@ -283,8 +310,13 @@ class ChatStore:
             )
             value = self.publish_message(
                 session = session, message = message, links = links, asset = asset,
-                include_notes = access.contact is None,
+                include_notes = access.include_notes,
             )
+            if access.shared is not None:
+                shared_room = session.get(entity = SharedRoom, ident = conversation_id)
+                for member, _ in shared_roster(session = session, group_id = conversation_id):
+                    self.shared_summary(session = session, room = shared_room, member = member)
+                return value
             if access.contact is not None:
                 self.emit_direct(
                     session = session, contact = access.contact,
@@ -326,31 +358,30 @@ class ChatStore:
             )
         return value
 
+    def _readable(self, *, session: Session, account_id: str, conversation_id: str) -> ChatAccess:
+        access = require_chat(session = session, conversation_id = conversation_id, account_id = account_id)
+        if self.interaction_state(session = session, access = access) in ('revoked', 'dissolved'):
+            raise AccountError(message = '会话已关闭', status = 410)
+        return access
+
     def history(
-        self, *, account_id: str, conversation_id: str, before: int | None = None, limit: int = 100
-    ) -> list[dict]:
+        self, *, account_id: str, conversation_id: str, before: int | None = None,
+        after: int | None = None, anchor_id: str | None = None, limit: int = 100,
+    ) -> dict:
+        if sum(value is not None for value in (before, after, anchor_id)) > 1:
+            raise AccountError(message = '请选择一个历史定位方式', status = 422)
         with self.database.session() as session:
-            access = require_chat(
-                session = session, conversation_id = conversation_id, account_id = account_id
+            access = self._readable(session = session, account_id = account_id, conversation_id = conversation_id)
+            return chat_history.page(
+                session = session, access = access, limit = limit,
+                before = before, after = after, anchor_id = anchor_id,
             )
-            if self.interaction_state(session = session, access = access) in (
-                'revoked',
-                'dissolved',
-            ):
-                raise AccountError(message = '会话已关闭', status = 410)
-            rows = list(
-                session.scalars(
-                    statement = select(Message)
-                    .where(
-                        Message.conversation_id == conversation_id,
-                        Message.seq < (before or 9223372036854775807),
-                    )
-                    .order_by(Message.seq.desc())
-                    .limit(limit)
-                )
-            )
-            return message_payloads(
-                session = session, rows = list(reversed(rows)), include_notes = access.contact is None,
+
+    def search(self, *, account_id: str, conversation_id: str, query: str, before: int | None, limit: int) -> dict:
+        with self.database.session() as session:
+            access = self._readable(session = session, account_id = account_id, conversation_id = conversation_id)
+            return chat_history.search(
+                session = session, access = access, query = query, before = before, limit = limit,
             )
 
     def mark_read(self, *, account_id: str, conversation_id: str, seq: int) -> dict:
@@ -359,12 +390,16 @@ class ChatStore:
                 session = session, conversation_id = conversation_id, account_id = account_id
             )
             conversation = access.conversation
-            latest = session.scalar(
-                statement = select(func.coalesce(func.max(Message.seq), 0)).where(
-                    Message.conversation_id == conversation_id
-                )
-            )
+            latest = session.scalar(statement = access.records().with_only_columns(func.max(Message.seq))) or 0
             target = min(seq, latest)
+            if access.shared is not None:
+                publish = target > access.shared.read_seq
+                if publish:
+                    access.shared.read_seq = target
+                return self.shared_summary(
+                    session = session, member = access.shared, publish = publish,
+                    room = session.get(entity = SharedRoom, ident = conversation_id),
+                )
             if access.member is not None:
                 publish = target > access.member.read_seq
                 if publish:
@@ -385,7 +420,7 @@ class ChatStore:
                 session = session, conversation_id = conversation_id, account_id = account_id
             )
             conversation = access.conversation
-            if access.contact is not None:
+            if not access.include_notes:
                 raise AccountError(message = '真人会话没有角色回复任务', status = 404)
             if self.interaction_state(session = session, access = access) != 'active':
                 raise AccountError(message = '当前会话已停用', status = 409)

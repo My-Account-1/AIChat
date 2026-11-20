@@ -12,7 +12,7 @@ from aichat.adapters.chat_completions import CompletionGateway
 from aichat.adapters.credentials import CredentialFailure, Credentials
 from aichat.adapters.dashscope import DashScope
 from aichat.adapters.media import MediaGateway
-from aichat.api import accounts, characters, chats, contacts, groups, media, memory, moments, realtime
+from aichat.api import accounts, characters, chats, contacts, groups, media, memory, moments, realtime, shared_groups
 from aichat.api.dependencies import Services
 from aichat.config import Settings
 from aichat.modules.accounts import AccountError, Accounts
@@ -26,6 +26,7 @@ from aichat.modules.chat.replies import ReplyEngine
 from aichat.modules.chat.tasks import ReplyStore
 from aichat.modules.groups.relations import Groups
 from aichat.modules.groups.routing import GroupRouter
+from aichat.modules.groups.shared import SharedGroups
 from aichat.modules.media.assets import Assets
 from aichat.modules.media.processing import MediaProcessor
 from aichat.modules.memory.index import MemoryIndex
@@ -126,6 +127,7 @@ def create_app(
         characters = Characters(database = database, settings = actual, credentials = credentials, chat = chat),
         chat = chat,
         groups = Groups(chat = chat, settings = actual),
+        shared_groups = SharedGroups(chat = chat, confirmation_seconds = actual.chat.revocation_wait_seconds),
         contacts = HumanContacts(chat = chat),
         assets = assets,
         memory = memories,
@@ -152,6 +154,7 @@ def create_app(
         chats.router,
         contacts.router,
         groups.router,
+        shared_groups.router,
         media.router,
         memory.router,
         moments.router,

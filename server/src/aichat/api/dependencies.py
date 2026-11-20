@@ -13,6 +13,7 @@ from aichat.modules.characters import Characters
 from aichat.modules.chat.conversations import ChatStore
 from aichat.modules.contacts import HumanContacts
 from aichat.modules.groups.relations import Groups
+from aichat.modules.groups.shared import SharedGroups
 from aichat.modules.media.assets import Assets
 from aichat.modules.memory.search import Memory
 from aichat.modules.moments.store import Moments
@@ -30,6 +31,7 @@ class Services:
     chat: ChatStore
     contacts: HumanContacts
     groups: Groups
+    shared_groups: SharedGroups
     assets: Assets
     memory: Memory
     moments: Moments

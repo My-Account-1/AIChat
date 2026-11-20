@@ -23,13 +23,12 @@ from aichat.adapters.credentials import BoundKey, CredentialFailure, Credentials
 from aichat.adapters.media import MediaFailure, MediaGateway
 from aichat.config import PLAIN_FORMATS, ModelService, Settings
 from aichat.modules.accounts import AccountError
-from aichat.modules.chat.access import message_audience
+from aichat.modules.chat.access import human_conversations, message_audience
 from aichat.modules.chat.messages import message_payloads
 from aichat.modules.media.assets import Assets, sticker_event
 from aichat.modules.memory.text import HAN, terms
 from aichat.modules.sync import LiveSignals, emit
 from aichat.storage.media import Asset, IndexDirty, MediaCall, MediaNote, MessageAsset
-from aichat.storage.contacts import DirectContact
 from aichat.storage.tables import Message
 
 logger = logging.getLogger(__name__)
@@ -140,9 +139,7 @@ class MediaProcessor:
                 .where(MessageAsset.asset_id == asset_id)
             )
         )
-        shared = set(session.scalars(statement = select(DirectContact.id).where(
-            DirectContact.id.in_({row.conversation_id for row in rows}),
-        )))
+        shared = human_conversations(session = session, ids = {row.conversation_id for row in rows})
         personal = [row for row in rows if row.conversation_id not in shared]
         stickers = [row for row in rows if row.conversation_id in shared and row.kind == 'sticker']
         if index:

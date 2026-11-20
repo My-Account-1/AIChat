@@ -1,0 +1,45 @@
+"""真人共享群及成员的历史截止位置。"""
+
+from sqlalchemy import JSON, ForeignKey
+from sqlalchemy.orm import Mapped, mapped_column
+
+from aichat.storage.tables import Base
+
+
+class SharedRoom(Base):
+    """共享群的身份和模式在转让或只剩一人时仍保留。"""
+
+    __tablename__ = 'shared_rooms'
+    id: Mapped[str] = mapped_column(ForeignKey('conversations.id'), primary_key = True)
+    creator_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
+    owner_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
+    title: Mapped[str]
+    created_at: Mapped[str]
+    revision: Mapped[int] = mapped_column(default = 0)
+    dissolved_at: Mapped[str | None]
+    confirmation_id: Mapped[str | None]
+    confirmation_after: Mapped[float | None]
+
+
+class SharedMember(Base):
+    """退出时冻结截止位置和界面资料，重入开启新的成员代次。"""
+
+    __tablename__ = 'shared_members'
+    group_id: Mapped[str] = mapped_column(ForeignKey('shared_rooms.id'), primary_key = True)
+    account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'), primary_key = True, index = True)
+    membership_id: Mapped[str]
+    joined_seq: Mapped[int]
+    cutoff: Mapped[int | None]
+    read_seq: Mapped[int]
+    nickname: Mapped[str] = mapped_column(default = '')
+    archive: Mapped[dict | None] = mapped_column(JSON, nullable = True)
+
+
+class SharedInvitation(Base):
+    """记录一批邀请的稳定提交 ID。"""
+
+    __tablename__ = 'shared_invitations'
+    group_id: Mapped[str] = mapped_column(ForeignKey('shared_rooms.id'), primary_key = True)
+    id: Mapped[str] = mapped_column(primary_key = True)
+    account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
+    invitees: Mapped[list[str]] = mapped_column(JSON)

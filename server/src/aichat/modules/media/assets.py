@@ -249,7 +249,7 @@ class Assets:
                     .join(Conversation, Conversation.id == Message.conversation_id)
                     .where(
                         MessageAsset.asset_id == asset_id,
-                        visible_conversation(account_id = account_id, conversation_id = Conversation.id),
+                        visible_conversation(account_id = account_id, message_seq = Message.seq),
                     ).limit(1))
                 if shared is not None:
                     return asset
