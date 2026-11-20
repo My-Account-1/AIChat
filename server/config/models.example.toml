@@ -1,5 +1,13 @@
 env_file = '../.env'
 
+# Key 值保存在环境变量中。专用配置的右侧填写专用变量名。
+# [credentials]
+# shared_index_key_env = 'DASHSCOPE_SHARED_INDEX_KEY'
+# public_sticker_account_id = '00000000-0000-0000-0000-000000000001'
+# [credentials.accounts.'00000000-0000-0000-0000-000000000001']
+# DEEPSEEK_API_KEY = 'DEEPSEEK_ACCOUNT_KEY'
+# DASHSCOPE_API_KEY = 'DASHSCOPE_ACCOUNT_KEY'
+
 [server]
 host = '0.0.0.0'
 port = 18084

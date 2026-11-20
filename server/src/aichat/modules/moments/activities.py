@@ -14,6 +14,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from aichat.adapters.chat_completions import CompletionGateway, ModelFailure
+from aichat.adapters.credentials import CredentialFailure
 from aichat.config import ModelService, Settings
 from aichat.modules.accounts import AccountError
 from aichat.modules.activity.schedule import ActivitySchedule
@@ -484,6 +485,8 @@ class MomentActivity:
                     self._finish(task_id = task.id, context = context, decision = decision)
                     return
             raise ModelFailure('模型未提供完整的朋友圈决定')
+        except CredentialFailure as error:
+            self._finish(task_id = task.id, context = context, decision = None, error = str(error))
         except ModelFailure as error:
             if not self._retry_direct_event(task_id = task.id, error = str(error)):
                 self._finish(task_id = task.id, context = context, decision = None, error = str(error))

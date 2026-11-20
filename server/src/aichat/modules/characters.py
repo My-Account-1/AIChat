@@ -6,12 +6,13 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from aichat.adapters.credentials import Credentials
 from aichat.modules.accounts import AccountError
 from aichat.modules.moments.store import Moments
 from aichat.modules.groups.relations import remove_revoked, shared_groups
 from aichat.modules.schemas import RoleConfig, RoleWrite
 from aichat.modules.chat.conversations import ChatStore, now_text
-from aichat.config import Settings
+from aichat.config import Catalog, Settings
 from aichat.storage.database import Database
 from aichat.modules.sync import emit
 from aichat.storage.tables import AccountDefaults, Conversation, Role, RoleName, RolePreset
@@ -48,14 +49,21 @@ def role_payload(*, session: Session, role: Role) -> dict:
 class Characters:
     """创建时复制配置，生命周期变化通过聊天 Interface 原子生效。"""
 
-    def __init__(self, *, database: Database, settings: Settings, chat: ChatStore) -> None:
+    def __init__(
+        self, *, database: Database, settings: Settings, credentials: Credentials, chat: ChatStore,
+    ) -> None:
         self.database = database
         self.settings = settings
+        self.credentials = credentials
         self.chat = chat
         self.moments = Moments(database = database)
 
-    def validate_config(self, *, config: RoleConfig) -> None:
-        models = {model.id: model for model in self.settings.models}
+    def catalog(self, *, account_id: str) -> Catalog:
+        return self.credentials.catalog(account_id = account_id)
+
+    def validate_config(self, *, account_id: str, config: RoleConfig) -> None:
+        catalog = self.catalog(account_id = account_id)
+        models = {model.id: model for model in catalog.models}
         if config.prepare_model not in models or config.reply_model not in models:
             raise AccountError(message = '请选择服务器提供的模型')
         available = models[config.prepare_model].capabilities
@@ -65,10 +73,10 @@ class Characters:
             raise AccountError(message = '准备模型未提供网址阅读')
         if config.file_reading and 'files' not in available:
             raise AccountError(message = '准备模型未提供文件解析')
-        if config.stt_service and config.stt_service not in {service.id for service in self.settings.media.speech_to_text}:
+        if config.stt_service and config.stt_service not in {service.id for service in catalog.speech_to_text}:
             raise AccountError(message = '请选择可用的语音识别服务')
         if config.tts_service:
-            service = next((item for item in self.settings.media.text_to_speech if item.id == config.tts_service), None)
+            service = next((item for item in catalog.text_to_speech if item.id == config.tts_service), None)
             if service is None or config.tts_voice not in service.voices:
                 raise AccountError(message = '请选择可用的语音合成服务和声音')
         elif config.tts_voice:
@@ -77,11 +85,13 @@ class Characters:
     def defaults(self, *, account_id: str) -> dict:
         with self.database.session() as session:
             value = session.get(entity = AccountDefaults, ident = account_id)
-            first = self.settings.models[0].id if self.settings.models else ''
+            models = self.catalog(account_id = account_id).models
+            first = models[0].id if models else ''
             return value.config if value else {'prepare_model': first, 'reply_model': first}
 
     def save_defaults(self, *, account_id: str, prepare_model: str, reply_model: str) -> dict:
         self.validate_config(
+            account_id = account_id,
             config = RoleConfig(
                 nickname = '默认',
                 persona = '默认',
@@ -128,7 +138,7 @@ class Characters:
                 if existing.account_id != account_id:
                     raise AccountError(message = '角色标识已使用', status = 409)
                 return role_payload(session = session, role = existing)
-            self.validate_config(config = value.config)
+            self.validate_config(account_id = account_id, config = value.config)
             conversation_id = str(uuid4())
             role = Role(
                 id = role_id,
@@ -160,7 +170,7 @@ class Characters:
             return result
 
     def update(self, *, account_id: str, role_id: str, value: RoleWrite) -> dict:
-        self.validate_config(config = value.config)
+        self.validate_config(account_id = account_id, config = value.config)
         with self.database.session(write = True) as session:
             role = require_role(session = session, account_id = account_id, role_id = role_id)
             if role.state == 'revoked':
@@ -255,7 +265,7 @@ class Characters:
                     if existing.account_id != account_id:
                         raise AccountError(message = '预设标识已使用', status = 409)
                     return {'id': existing.id, 'config': existing.config}
-            self.validate_config(config = config)
+            self.validate_config(account_id = account_id, config = config)
             if preset_id is None:
                 preset = RolePreset(
                     id = create_id or str(uuid4()),

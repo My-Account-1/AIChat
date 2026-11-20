@@ -4,10 +4,11 @@ import os
 import tomllib
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
+from uuid import UUID
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 PARSED_FORMATS = frozenset('.pdf .doc .docx .ppt .pptx .png .jpg .jpeg .webp .gif .bmp .tif .tiff'.split())
 PLAIN_FORMATS = frozenset(
@@ -45,6 +46,17 @@ class Catalog(BaseModel):
     media_limits: dict = {}
 
 
+EnvName = Annotated[str, StringConstraints(pattern = r'^[A-Za-z_][A-Za-z0-9_]*$')]
+
+
+class CredentialOptions(BaseModel):
+    """按账号绑定服务默认变量名和专用变量名。"""
+
+    accounts: dict[UUID, dict[EnvName, EnvName]] = {}
+    shared_index_key_env: EnvName | None = None
+    public_sticker_account_id: UUID | None = None
+
+
 class ModelPrice(BaseModel):
     """按配置价表估算，计费时保存版本与单价。"""
 
@@ -64,7 +76,7 @@ class ModelService(BaseModel):
     name: str
     model: str
     base_url: str
-    api_key_env: str
+    api_key_env: EnvName
     protocol: Literal['deepseek', 'openai'] = 'deepseek'
     thinking: bool = False
     temperature: float = Field(default = 0.8, ge = 0, le = 2)
@@ -80,7 +92,7 @@ class SpeechService(BaseModel):
     name: str
     protocol: Literal['deepseek', 'openai']
     base_url: str
-    api_key_env: str | None = None
+    api_key_env: EnvName | None = None
     model: str = ''
     voices: list[str] = []
     currency: Literal['CNY'] = 'CNY'
@@ -178,7 +190,7 @@ class SemanticSearch(BaseModel):
     """阿里模型服务的独立连接与向量空间。"""
 
     base_url: str = 'https://dashscope.aliyuncs.com/api/v1/services'
-    api_key_env: str = 'DASHSCOPE_API_KEY'
+    api_key_env: EnvName = 'DASHSCOPE_API_KEY'
     embedding_model: str = 'qwen3.7-text-embedding'
     dimension: int = Field(default = 2560, ge = 1)
     rerank_model: str = 'qwen3.7-text-rerank'
@@ -212,42 +224,19 @@ class Settings(BaseModel):
     """从配置文件加载，数据目录相对于该配置文件解析。"""
 
     server: ServerOptions = ServerOptions()
-    catalog: Catalog = Catalog()
     models: list[ModelService] = []
     chat: ChatOptions = ChatOptions()
     groups: GroupOptions = GroupOptions()
     activity: ActivityOptions = ActivityOptions()
     memory: MemoryOptions = MemoryOptions()
     media: MediaOptions = MediaOptions()
+    credentials: CredentialOptions = CredentialOptions()
     env_file: Path | None = None
-
-    @model_validator(mode = 'after')
-    def publish_models(self):
-        self.catalog.models = [
-            ServiceEntry(id = model.id, name = model.name, capabilities = model.capabilities)
-            for model in self.models
-        ]
-        self.catalog.speech_to_text = [
-            ServiceEntry(id = service.id, name = service.name)
-            for service in self.media.speech_to_text
-        ]
-        self.catalog.text_to_speech = [
-            ServiceEntry(id = service.id, name = service.name, voices = service.voices)
-            for service in self.media.text_to_speech
-        ]
-        self.catalog.media_limits = {
-            'image_bytes': self.media.image_bytes,
-            'file_bytes': self.media.file_bytes,
-            'voice_bytes': self.media.voice_bytes,
-            'voice_seconds': self.media.voice_seconds,
-            'file_formats': sorted(PARSED_FORMATS | PLAIN_FORMATS),
-        }
-        return self
 
     def sticker_model(self) -> ModelService | None:
         return next(
             (model for model in self.models if model.id == self.media.annotation_model
-             and 'vision' in model.capabilities and os.environ.get(model.api_key_env)),
+             and 'vision' in model.capabilities),
             None,
         )
 

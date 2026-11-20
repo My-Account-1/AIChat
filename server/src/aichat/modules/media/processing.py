@@ -19,6 +19,7 @@ from PIL import Image, ImageOps
 from sqlalchemy import select, update
 
 from aichat.adapters.chat_completions import CompletionGateway, ModelFailure
+from aichat.adapters.credentials import BoundKey, CredentialFailure, Credentials
 from aichat.adapters.media import MediaFailure, MediaGateway
 from aichat.config import PLAIN_FORMATS, ModelService, Settings
 from aichat.modules.accounts import AccountError
@@ -30,7 +31,7 @@ from aichat.storage.media import Asset, IndexDirty, MediaCall, MediaNote, Messag
 from aichat.storage.tables import Message
 
 logger = logging.getLogger(__name__)
-PROVIDER_ERRORS = (httpx.HTTPError, MediaFailure, ValueError)
+PROVIDER_ERRORS = (httpx.HTTPError, MediaFailure, CredentialFailure, ValueError)
 PICTURE_NOTE = re.compile(r'^图片\s+([0-9a-f-]{36})\s*[：:]\s*(.{1,320})$', flags = re.M)
 
 
@@ -68,6 +69,7 @@ class MediaProcessor:
         assets: Assets,
         settings: Settings,
         gateway: MediaGateway,
+        credentials: Credentials,
         completions: CompletionGateway,
         signals: LiveSignals,
     ):
@@ -75,7 +77,10 @@ class MediaProcessor:
         self.database = assets.database
         self.options = settings.media
         self.annotation_model = settings.sticker_model()
+        sponsor = settings.credentials.public_sticker_account_id
+        self.public_sticker_account = str(sponsor) if sponsor is not None else None
         self.gateway = gateway
+        self.credentials = credentials
         self.completions = completions
         self.signals = signals
         self.stt = {service.id: service for service in self.options.speech_to_text}
@@ -92,6 +97,7 @@ class MediaProcessor:
         operation: str,
         supplier: str,
         price: dict,
+        key: BoundKey,
     ):
         call_id = str(uuid4())
         with self.database.session(write = True) as session:
@@ -103,7 +109,7 @@ class MediaProcessor:
                     asset_id = asset_id,
                     operation = operation,
                     service_id = supplier,
-                    price = price,
+                    price = price | {'credential': key.attribution()},
                     status = 'calling',
                     created_at = datetime.now(tz = UTC).isoformat(),
                 )
@@ -115,7 +121,7 @@ class MediaProcessor:
             with self.database.session(write = True) as session:
                 call = session.get(entity = MediaCall, ident = call_id)
                 call.status = 'uncertain' if isinstance(error, httpx.TransportError) else 'failed'
-                call.error = type(error).__name__
+                call.error = error.reason if isinstance(error, CredentialFailure) else type(error).__name__
             raise
         else:
             with self.database.session(write = True) as session:
@@ -196,6 +202,7 @@ class MediaProcessor:
             service = self.stt.get(service_id)
             if service is None:
                 return '[语音：识别服务不可用]'
+            key = self.credentials.bind(account_id = account_id, group = service.api_key_env)
             self.note(asset_id = asset['id'], source = source, status = 'processing')
             try:
                 async with self.usage(
@@ -204,6 +211,7 @@ class MediaProcessor:
                     asset_id = asset['id'],
                     operation = 'stt',
                     supplier = service.id,
+                    key = key,
                     price = {
                         'version': service.price_version,
                         'currency': service.currency,
@@ -211,7 +219,7 @@ class MediaProcessor:
                     },
                 ) as call:
                     value = await self.gateway.transcribe(
-                        service = service, path = self.assets.path(asset_id = asset['id'])
+                        service = service, path = self.assets.path(asset_id = asset['id']), key = key,
                     )
                     duration = value.get('duration_ms', asset['duration_ms'])
                     call['usage'] = {'duration_ms': duration, 'request_id': value.get('request_id')}
@@ -221,13 +229,15 @@ class MediaProcessor:
                 transcript = value['text'].strip()
                 self.note(asset_id = asset['id'], source = source, status = 'ready', text = transcript)
                 return '[语音转写] ' + transcript if transcript else '[语音：未识别到文字]'
-            except PROVIDER_ERRORS:
+            except PROVIDER_ERRORS as error:
                 self.note(asset_id = asset['id'], source = source, status = 'failed')
+                if isinstance(error, CredentialFailure):
+                    raise
                 return '[语音：识别失败]'
 
-    async def release(self, *, model: ModelService, file_id: str) -> None:
+    async def release(self, *, model: ModelService, file_id: str, key: BoundKey) -> None:
         try:
-            await self.gateway.release_document(model = model, file_id = file_id)
+            await self.gateway.release_document(model = model, file_id = file_id, key = key)
         except PROVIDER_ERRORS:
             logger.warning('供应商文件回收未完成 %s', file_id)
 
@@ -247,6 +257,7 @@ class MediaProcessor:
         )
         price = self.options.document_price_per_page
         source = 'files:' + model.id
+        key = self.credentials.bind(account_id = account_id, group = model.api_key_env)
         self.note(asset_id = asset['id'], source = source, status = 'processing')
         try:
             async with self.usage(
@@ -255,6 +266,7 @@ class MediaProcessor:
                 asset_id = asset['id'],
                 operation = 'file',
                 supplier = model.id,
+                key = key,
                 price = {
                     'currency': model.price.currency,
                     'version': model.price.version,
@@ -267,8 +279,9 @@ class MediaProcessor:
                     name = asset['name'],
                     mime = asset['mime'],
                     purpose = purpose,
+                    key = key,
                 )
-                stack.push_async_callback(self.release, model = model, file_id = data['id'])
+                stack.push_async_callback(self.release, model = model, file_id = data['id'], key = key)
                 pages = data.get('page_count')
                 call['usage'] = {
                     'bytes': asset['size'],
@@ -285,8 +298,10 @@ class MediaProcessor:
                 )
             self.note(asset_id = asset['id'], source = source, status = 'ready')
             return [{'type': 'file', 'file_id': data['id']}]
-        except PROVIDER_ERRORS:
+        except PROVIDER_ERRORS as error:
             self.note(asset_id = asset['id'], source = source, status = 'failed')
+            if isinstance(error, CredentialFailure):
+                raise
             return [text_block(f'[文件：{asset["name"]}，解析失败]')]
 
     @asynccontextmanager
@@ -408,6 +423,7 @@ class MediaProcessor:
         voice = role.get('tts_voice')
         if service is None or voice not in service.voices:
             return None
+        key = self.credentials.bind(account_id = account_id, group = service.api_key_env)
         try:
             async with self.usage(
                 account_id = account_id,
@@ -415,6 +431,7 @@ class MediaProcessor:
                 asset_id = None,
                 operation = 'tts',
                 supplier = service.id,
+                key = key,
                 price = {
                     'version': service.price_version,
                     'currency': service.currency,
@@ -422,7 +439,8 @@ class MediaProcessor:
                 },
             ) as call:
                 audio = await self.gateway.synthesize(
-                    service = service, voice = voice, text = text, limit = self.options.voice_bytes
+                    service = service, voice = voice, text = text, limit = self.options.voice_bytes,
+                    key = key,
                 )
                 characters = len(text) + (
                     len(HAN.findall(text)) if service.protocol == 'deepseek' else 0
@@ -437,6 +455,8 @@ class MediaProcessor:
                 kind = 'voice',
                 name = '语音.wav',
             )
+        except CredentialFailure:
+            raise
         except (*PROVIDER_ERRORS, AccountError):
             return None
 
@@ -462,16 +482,13 @@ class MediaProcessor:
         model = self.annotation_model
         if model is None:
             return
+        candidates = select(Asset).where(Asset.kind == 'sticker', Asset.status.in_(('pending', 'unavailable')))
+        if self.public_sticker_account is None:
+            candidates = candidates.where(Asset.owner_id.is_not(None))
         while True:
             with self.database.session() as session:
                 asset = session.scalar(
-                    statement = select(Asset)
-                    .where(
-                        Asset.kind == 'sticker',
-                        Asset.status.in_(('pending', 'unavailable')),
-                    )
-                    .order_by(Asset.created_at)
-                    .limit(1)
+                    statement = candidates.order_by(Asset.created_at).limit(1)
                 )
             if asset is None:
                 await asyncio.sleep(delay = 1)
@@ -487,7 +504,7 @@ class MediaProcessor:
             )
             response = await self.completions.complete(
                 task_id = None,
-                account_id = asset.owner_id,
+                account_id = asset.owner_id or self.public_sticker_account,
                 asset_id = asset.id,
                 model = model,
                 stage = 'sticker_label',
@@ -515,7 +532,7 @@ class MediaProcessor:
                 )
             )[:12]
             status = 'ready' if description or tags else 'failed'
-        except (ModelFailure, OSError, ValueError, KeyError, TypeError, AttributeError):
+        except (ModelFailure, CredentialFailure, OSError, ValueError, KeyError, TypeError, AttributeError):
             description, tags, status = '', [], 'failed'
         with self.database.session(write = True) as session:
             stored = session.get(entity = Asset, ident = asset.id)

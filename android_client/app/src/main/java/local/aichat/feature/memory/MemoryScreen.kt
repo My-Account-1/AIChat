@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import java.io.IOException
 import kotlinx.coroutines.launch
 import local.aichat.app.AppViewModel
+import local.aichat.data.ApiException
 import local.aichat.data.Friend
 import local.aichat.data.MemoryRecord
 import local.aichat.data.MemorySource
@@ -61,14 +62,16 @@ internal fun MemoryScreen(
         mutableStateOf<Long?>(null)
     }
     var loading by remember(friend.id, conversationId, query, start, end, refresh) { mutableStateOf(true) }
-    var failed by remember(friend.id, conversationId, query, start, end, refresh) { mutableStateOf(false) }
+    var loadError by remember(friend.id, conversationId, query, start, end, refresh) {
+        mutableStateOf<String?>(null)
+    }
     val scope = key(friend.id, conversationId, query, start, end, refresh) { rememberCoroutineScope() }
     val scroll = key(friend.id, conversationId, query, start, end, refresh) { rememberLazyListState() }
     val focus = LocalFocusManager.current
 
     suspend fun load(before: Long?) {
         loading = true
-        failed = false
+        loadError = null
         try {
             val page =
                 model.memoryPage(
@@ -81,8 +84,8 @@ internal fun MemoryScreen(
                 )
             records = if (before == null) page.records else records + page.records
             nextBefore = page.nextBefore
-        } catch (_: IOException) {
-            failed = true
+        } catch (error: IOException) {
+            loadError = (error as? ApiException)?.message ?: "加载失败"
         } finally {
             loading = false
         }
@@ -194,7 +197,7 @@ internal fun MemoryScreen(
         )
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = scroll) {
-            if (records.isEmpty() && !loading && !failed) {
+            if (records.isEmpty() && !loading && loadError == null) {
                 item {
                     Text(
                         if (query.isBlank()) "暂无记录" else "没有找到相关记录",
@@ -206,9 +209,10 @@ internal fun MemoryScreen(
             items(records, key = { it.id }) { record ->
                 RecordRow(record = record, open = { select(record.id) }, compact = true)
             }
-            if (failed)
+            val error = loadError
+            if (error != null)
                 item {
-                    SettingRow(title = "加载失败，重试", click = {
+                    SettingRow(title = error, value = "重试", click = {
                         if (!loading) scope.launch { load(before = nextBefore) }
                     })
                 }

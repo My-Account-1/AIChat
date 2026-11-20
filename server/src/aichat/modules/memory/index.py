@@ -2,15 +2,15 @@
 
 import asyncio
 import json
-import logging
 import time
 from datetime import datetime
 
 from sqlalchemy import delete, func, or_, select, text
 
-from aichat.adapters.dashscope import DashScope, RetrievalUnavailable
+from aichat.adapters.dashscope import DashScope
 from aichat.config import MemoryOptions
 from aichat.modules.media.assets import attached, memory_body
+from aichat.modules.memory.encoding import IndexEncoding
 from aichat.modules.memory.text import (
     Segment,
     group_segments,
@@ -25,8 +25,6 @@ from aichat.storage.media import IndexDirty
 from aichat.storage.memory import ChunkSource, IndexProgress, IndexVersion, MemoryText, SearchChunk
 from aichat.storage.tables import Conversation, Message, Role
 
-logger = logging.getLogger(__name__)
-
 
 class MemoryIndex:
     """按会话消费正式消息，全文和向量各自就绪。"""
@@ -35,6 +33,7 @@ class MemoryIndex:
         self.database = database
         self.options = options
         self.semantic = semantic
+        self.encoding = IndexEncoding(retry_seconds = options.retry_seconds)
 
     def initialize(self, *, rebuild: bool = False) -> None:
         """切分或向量空间变化时，重新从原消息建立派生数据。"""
@@ -243,16 +242,16 @@ class MemoryIndex:
             )
         return True
 
-    def _unencoded(self, *, limit: int) -> list[tuple[int, str, str, str | None]]:
+    def _unencoded(self, *, limit: int, deferred: tuple[str, ...]) -> list[tuple[int, str, str]]:
         with self.database.session() as session:
             return list(session.execute(
-                    statement = select(SearchChunk.id, SearchChunk.body, Conversation.account_id, Message.task_id)
+                    statement = select(SearchChunk.id, SearchChunk.body, Conversation.account_id)
                     .join(Conversation, Conversation.id == SearchChunk.conversation_id)
-                    .join(Message, Message.seq == SearchChunk.last_seq)
                     .outerjoin(Role, Role.id == Conversation.role_id)
                     .where(
                         or_(Conversation.role_id.is_(None), Role.state != 'revoked'),
                         SearchChunk.vector.is_(None),
+                        Conversation.account_id.not_in(deferred),
                     )
                     .order_by(SearchChunk.id)
                     .limit(limit)
@@ -267,28 +266,24 @@ class MemoryIndex:
         """补齐已分词片段的向量。"""
         if self.semantic is None:
             return False
-        entries = await asyncio.to_thread(self._unencoded, limit = self.semantic.config.batch_size)
+        entries = await asyncio.to_thread(
+            self._unencoded, limit = self.semantic.config.batch_size, deferred = self.encoding.deferred(),
+        )
         if not entries:
             return False
-        account_id, task_id = entries[0][2:]
-        batch = [(entry[0], entry[1]) for entry in entries if entry[2:] == (account_id, task_id)]
-        vectors = await self.semantic.embed(
-            texts = [body for _, body in batch], kind = 'document', account_id = account_id, task_id = task_id,
+        account_id = entries[0][2]
+        batch = [(entry[0], entry[1]) for entry in entries if entry[2] == account_id]
+        vectors = await self.encoding.encode(
+            semantic = self.semantic, account_id = account_id, texts = [body for _, body in batch],
         )
-        await asyncio.to_thread(self._write_vectors, entries = batch, vectors = vectors)
+        if vectors is not None:
+            await asyncio.to_thread(self._write_vectors, entries = batch, vectors = vectors)
         return True
 
     async def serve(self) -> None:
         """逐批编入，语义暂时不可用时继续维护关键词索引。"""
-        retry_at = 0.0
         while True:
             indexed = await asyncio.to_thread(self.index_once)
-            encoded = False
-            if time.monotonic() >= retry_at:
-                try:
-                    encoded = await self.encode_once()
-                except RetrievalUnavailable as error:
-                    logger.warning('向量索引延后：%s', error)
-                    retry_at = time.monotonic() + self.options.retry_seconds
+            encoded = await self.encode_once()
             if not indexed and not encoded:
                 await asyncio.sleep(delay = self.options.poll_seconds)

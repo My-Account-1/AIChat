@@ -57,7 +57,11 @@ def main() -> None:
         from aichat.modules.media.assets import Assets
 
         database = Database(directory = settings.server.data_dir)
-        assets = Assets(database = database, options = settings.media, annotate = settings.sticker_model() is not None)
+        assets = Assets(
+            database = database,
+            options = settings.media,
+            annotate = settings.sticker_model() is not None and settings.credentials.public_sticker_account_id is not None,
+        )
         value = assets.import_sticker(path = arguments.path, description = arguments.description, tags = arguments.tag)
         print(value['id'])
         database.engine.dispose()

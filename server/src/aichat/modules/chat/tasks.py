@@ -518,7 +518,8 @@ class ReplyStore:
                     conversation = session.get(entity = Conversation, ident = task.conversation_id),
                 )
 
-    def fail(self, *, task_id: str, error: str) -> None:
+    def fail(self, *, task_id: str, error: str, public_error: str = '回复暂未完成，请重试') -> None:
+        """记录任务失败，向会话同步可以展示的错误。"""
         with self.database.session(write = True) as session:
             task = session.get(entity = ReplyTask, ident = task_id)
             if task.status not in OPEN_REPLY_STATES:
@@ -529,7 +530,6 @@ class ReplyStore:
                 statement = select(Message.id).where(Message.task_id == task.id).limit(1),
             ) is not None
             self.activity.finish(session = session, task = task, decision = None, spoke = spoke, pending = False)
-            session.get(entity = Conversation, ident = task.conversation_id).reply_error = (
-                '回复暂未完成，请重试'
-            )
+            conversation = session.get(entity = Conversation, ident = task.conversation_id)
+            conversation.reply_error = public_error
             self.chat.emit_conversation(session = session, conversation_id = task.conversation_id)

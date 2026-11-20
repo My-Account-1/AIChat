@@ -1,6 +1,5 @@
 """DashScope 文本编码和候选重排协议。"""
 
-import os
 from datetime import UTC, datetime
 from decimal import Decimal
 from math import isfinite
@@ -9,6 +8,7 @@ from uuid import uuid4
 import httpx
 from sqlite_vec import serialize_float32
 
+from aichat.adapters.credentials import CredentialFailure, Credentials, check_response
 from aichat.config import SemanticSearch
 from aichat.storage.activity import RetrievalCall
 from aichat.storage.database import Database
@@ -21,40 +21,47 @@ class RetrievalUnavailable(Exception):
 class DashScope:
     """只收发用于检索的正文、查询和候选位置。"""
 
-    def __init__(self, *, config: SemanticSearch, client: httpx.AsyncClient, database: Database) -> None:
+    def __init__(
+        self, *, config: SemanticSearch, client: httpx.AsyncClient,
+        database: Database, credentials: Credentials,
+    ) -> None:
         self.config = config
         self.client = client
         self.database = database
+        self.credentials = credentials
 
     async def _request(
         self, *, route: str, body: dict, account_id: str, task_id: str | None,
         operation: str, unit_price: Decimal,
     ) -> dict:
-        key = os.getenv(self.config.api_key_env)
-        if not key:
-            raise RetrievalUnavailable('未配置语义服务凭据')
+        key = self.credentials.bind(account_id = account_id, group = self.config.api_key_env)
         call_id = str(uuid4())
         with self.database.session(write = True) as session:
             session.add(instance = RetrievalCall(
                 id = call_id, account_id = account_id, task_id = task_id,
                 operation = operation, model_id = body['model'],
-                price = {'currency': 'CNY', 'version': self.config.price_version, 'per_million_tokens': str(unit_price)},
+                price = {
+                    'currency': 'CNY', 'version': self.config.price_version,
+                    'per_million_tokens': str(unit_price), 'credential': key.attribution(),
+                },
                 status = 'calling', created_at = datetime.now(tz = UTC).isoformat(),
             ))
         try:
             response = await self.client.post(
                 url = f'{self.config.base_url.rstrip("/")}/{route}',
                 json = body,
-                headers = {'Authorization': f'Bearer {key}'},
+                headers = key.headers(),
                 timeout = self.config.timeout_seconds,
             )
-            response.raise_for_status()
+            await check_response(response = response)
             payload = response.json()
             output = payload['output']
-        except (httpx.HTTPError, ValueError, KeyError) as error:
+        except (httpx.HTTPError, ValueError, KeyError, CredentialFailure) as error:
             with self.database.session(write = True) as session:
                 call = session.get(entity = RetrievalCall, ident = call_id)
                 call.status = 'uncertain' if isinstance(error, httpx.TransportError) else 'failed'
+            if isinstance(error, CredentialFailure):
+                raise
             raise RetrievalUnavailable('语义服务请求失败') from error
         with self.database.session(write = True) as session:
             call = session.get(entity = RetrievalCall, ident = call_id)

@@ -1,7 +1,6 @@
 """按朋友圈受众和冻结范围独立索引动态及评论。"""
 
 import asyncio
-import logging
 from datetime import UTC
 from typing import TYPE_CHECKING
 
@@ -10,6 +9,7 @@ from sqlalchemy import bindparam, column, delete, func, literal_column, or_, sel
 from aichat.adapters.dashscope import DashScope, RetrievalUnavailable
 from aichat.config import MemoryOptions
 from aichat.modules.accounts import AccountError
+from aichat.modules.memory.encoding import IndexEncoding
 from aichat.modules.memory.scope import MemoryScope, owned_role
 from aichat.modules.memory.text import normalize, terms
 from aichat.modules.moments.access import records
@@ -20,7 +20,6 @@ from aichat.storage.tables import Role
 if TYPE_CHECKING:
     from aichat.modules.memory.search import SearchRequest
 
-logger = logging.getLogger(__name__)
 SOURCE = 'moments'
 FTS = table('moment_fts', column('rowid'), column('tokens'))
 
@@ -37,6 +36,7 @@ class MomentMemory:
         self.database = database
         self.options = options
         self.semantic = semantic
+        self.encoding = IndexEncoding(retry_seconds = options.retry_seconds)
 
     def _scope(self, *, session, scope: MemoryScope):
         owned_role(session = session, scope = scope)
@@ -219,12 +219,15 @@ class MomentMemory:
                     params = {'id': row.seq, 'tokens': ' '.join(terms(value))})
             return bool(rows)
 
-    def _unencoded(self):
+    def _unencoded(self, *, limit: int, deferred: tuple[str, ...]):
         with self.database.session() as session:
-            return list(session.execute(statement = select(MomentIndex.seq, MomentIndex.body, MomentRecord.account_id, MomentRecord.task_id)
+            return list(session.execute(statement = select(MomentIndex.seq, MomentIndex.body, MomentRecord.account_id)
                 .join(MomentRecord, MomentRecord.seq == MomentIndex.seq)
-                .where(or_(MomentIndex.vector_space.is_(None), MomentIndex.vector_space != self._space))
-                .order_by(MomentIndex.seq).limit(self.semantic.config.batch_size)))
+                .where(
+                    or_(MomentIndex.vector_space.is_(None), MomentIndex.vector_space != self._space),
+                    MomentRecord.account_id.not_in(deferred),
+                )
+                .order_by(MomentIndex.seq).limit(limit)))
 
     def _save_vectors(self, *, batch, vectors):
         with self.database.session(write = True) as session:
@@ -236,28 +239,23 @@ class MomentMemory:
     async def encode_once(self) -> bool:
         if self.semantic is None:
             return False
-        entries = await asyncio.to_thread(self._unencoded)
+        entries = await asyncio.to_thread(
+            self._unencoded, limit = self.semantic.config.batch_size, deferred = self.encoding.deferred(),
+        )
         if not entries:
             return False
-        account_id, task_id = entries[0][2:]
-        batch = [item for item in entries if item[2:] == (account_id, task_id)]
-        vectors = await self.semantic.embed(
-            texts = [item[1] for item in batch], kind = 'document', account_id = account_id, task_id = task_id,
+        account_id = entries[0][2]
+        batch = [item for item in entries if item[2] == account_id]
+        vectors = await self.encoding.encode(
+            semantic = self.semantic, account_id = account_id, texts = [item[1] for item in batch],
         )
-        await asyncio.to_thread(self._save_vectors, batch = batch, vectors = vectors)
+        if vectors is not None:
+            await asyncio.to_thread(self._save_vectors, batch = batch, vectors = vectors)
         return True
 
     async def serve(self) -> None:
         """索引进程独立于角色是否曾经浏览。"""
-        loop = asyncio.get_running_loop()
-        next_encode = 0.0
         while True:
             indexed = await asyncio.to_thread(self.index_once)
-            encoded = False
-            if loop.time() >= next_encode:
-                try:
-                    encoded = await self.encode_once()
-                except RetrievalUnavailable:
-                    next_encode = loop.time() + self.options.retry_seconds
-                    logger.warning('朋友圈向量服务暂不可用')
+            encoded = await self.encode_once()
             await asyncio.sleep(delay = 0 if indexed or encoded else self.options.poll_seconds)

@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 from aichat.adapters.chat_completions import CompletionGateway
+from aichat.adapters.credentials import CredentialFailure, Credentials
 from aichat.adapters.dashscope import DashScope
 from aichat.adapters.media import MediaGateway
 from aichat.api import accounts, characters, chats, groups, media, memory, moments, realtime
@@ -32,6 +33,7 @@ from aichat.modules.moments.activities import MomentActivity
 from aichat.modules.moments.store import Moments
 from aichat.modules.sync import LiveSignals, SyncLog
 from aichat.storage.database import Database
+from aichat.storage.tables import Account
 
 
 def create_app(
@@ -44,6 +46,14 @@ def create_app(
     """单 worker 共享调度与实时信号，持久性由数据库承担。"""
     actual = settings or Settings.load()
     database = Database(directory = actual.server.data_dir)
+    credentials = Credentials(settings = actual)
+    sticker_account = actual.credentials.public_sticker_account_id
+    if sticker_account is not None:
+        with database.session() as session:
+            exists = session.get(entity = Account, ident = str(sticker_account)) is not None
+        if not exists:
+            database.engine.dispose()
+            raise ValueError('公共表情标注的归属账号不存在')
     assets = Assets(database = database, options = actual.media, annotate = actual.sticker_model() is not None)
     account_module = Accounts(database = database, options = actual.server)
     chat = ChatStore(database = database)
@@ -63,17 +73,20 @@ def create_app(
     media_http = media_client or httpx.AsyncClient(timeout = 180)
     retrieval_http = retrieval_client or httpx.AsyncClient()
     semantic = (
-        DashScope(config = actual.memory.semantic, client = retrieval_http, database = database)
+        DashScope(
+            config = actual.memory.semantic, client = retrieval_http, database = database,
+            credentials = credentials,
+        )
         if actual.memory.semantic is not None
         else None
     )
     index = MemoryIndex(database = database, options = actual.memory, semantic = semantic)
     index.initialize()
     memories = Memory(database = database, options = actual.memory, semantic = semantic)
-    completions = CompletionGateway(database = database, client = client)
+    completions = CompletionGateway(database = database, client = client, credentials = credentials)
     processing = MediaProcessor(
         assets = assets, settings = actual, gateway = MediaGateway(client = media_http),
-        completions = completions, signals = signals,
+        credentials = credentials, completions = completions, signals = signals,
     )
     engine = ReplyEngine(
         gateway = completions,
@@ -109,7 +122,7 @@ def create_app(
         settings = actual,
         accounts = account_module,
         billing = billing,
-        characters = Characters(database = database, settings = actual, chat = chat),
+        characters = Characters(database = database, settings = actual, credentials = credentials, chat = chat),
         chat = chat,
         groups = Groups(chat = chat, settings = actual),
         assets = assets,
@@ -123,6 +136,13 @@ def create_app(
     @app.exception_handler(AccountError)
     async def account_error(request, error: AccountError):
         return JSONResponse(status_code = error.status, content = {'detail': error.message})
+
+    @app.exception_handler(CredentialFailure)
+    async def provider_credential_error(request, error: CredentialFailure):
+        return JSONResponse(
+            status_code = error.status,
+            content = {'detail': str(error), 'code': 'provider_' + error.reason},
+        )
 
     for router in (
         accounts.router,

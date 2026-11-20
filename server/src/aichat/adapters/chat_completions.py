@@ -1,12 +1,12 @@
 """Chat Completions 协议与供应商用量记录。"""
 
-import os
 from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import uuid4
 
 import httpx
 
+from aichat.adapters.credentials import CredentialFailure, Credentials, check_response
 from aichat.config import ModelService
 from aichat.storage.database import Database
 from aichat.storage.media import MediaCall
@@ -59,15 +59,16 @@ def estimate_cost(*, model: ModelService, usage: dict) -> Decimal:
 class CompletionGateway:
     """完整保存原始消息与用量，密钥仅用于 HTTP 请求头。"""
 
-    def __init__(self, *, database: Database, client: httpx.AsyncClient) -> None:
+    def __init__(self, *, database: Database, client: httpx.AsyncClient, credentials: Credentials) -> None:
         self.database = database
         self.client = client
+        self.credentials = credentials
 
     async def complete(
         self,
         *,
         task_id: str | None,
-        account_id: str | None,
+        account_id: str,
         model: ModelService,
         stage: str,
         messages: list[dict],
@@ -75,6 +76,7 @@ class CompletionGateway:
         json_mode: bool = False,
         asset_id: str | None = None,
     ) -> dict:
+        key = self.credentials.bind(account_id = account_id, group = model.api_key_env)
         request = {
             'model': model.model,
             'messages': messages,
@@ -92,7 +94,8 @@ class CompletionGateway:
         if task_id is None:
             record = MediaCall(
                 id = call_id, account_id = account_id, asset_id = asset_id,
-                operation = stage, service_id = model.id, price = model.price.model_dump(mode = 'json'),
+                operation = stage, service_id = model.id,
+                price = model.price.model_dump(mode = 'json') | {'credential': key.attribution()},
                 status = 'calling', created_at = created,
             )
         else:
@@ -107,27 +110,27 @@ class CompletionGateway:
             ]
             record = ModelCall(
                 id = call_id, account_id = account_id, task_id = task_id,
-                stage = stage, model_id = model.id, model_snapshot = model.model_dump(mode = 'json'),
+                stage = stage, model_id = model.id,
+                model_snapshot = model.model_dump(mode = 'json') | {'credential': key.attribution()},
                 request = request | {'messages': recorded_messages}, status = 'calling', created_at = created,
             )
         with self.database.session(write = True) as session:
             session.add(instance = record)
         try:
-            key = os.environ.get(model.api_key_env)
-            if not key:
-                raise ModelFailure('服务器未配置模型凭据')
             response = await self.client.post(
                 url = model.base_url.rstrip('/') + '/chat/completions',
-                headers = {'Authorization': f'Bearer {key}'},
+                headers = key.headers(),
                 json = request,
             )
-            response.raise_for_status()
+            await check_response(response = response)
             payload = response.json()
-        except (httpx.HTTPError, ValueError, ModelFailure) as error:
+        except (httpx.HTTPError, ValueError, CredentialFailure) as error:
             with self.database.session(write = True) as session:
                 call = session.get(entity = type(record), ident = call_id)
                 call.status = 'uncertain' if isinstance(error, httpx.TransportError) else 'failed'
-                call.error = type(error).__name__ + ': ' + str(error)
+                call.error = error.reason if isinstance(error, CredentialFailure) else type(error).__name__
+            if isinstance(error, CredentialFailure):
+                raise
             raise ModelFailure('模型服务暂未完成请求') from error
         usage = payload.get('usage')
         with self.database.session(write = True) as session:

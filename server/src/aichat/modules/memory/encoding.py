@@ -1,0 +1,32 @@
+"""后台向量批次按账号退避。"""
+
+import logging
+import time
+
+from aichat.adapters.credentials import CredentialFailure
+from aichat.adapters.dashscope import DashScope, RetrievalUnavailable
+
+logger = logging.getLogger(__name__)
+
+
+class IndexEncoding:
+    """延后失败账号的编码，其他账号继续建立向量。"""
+
+    def __init__(self, *, retry_seconds: float):
+        self.retry_seconds = retry_seconds
+        self.retry_at: dict[str, float] = {}
+
+    def deferred(self) -> tuple[str, ...]:
+        now = time.monotonic()
+        self.retry_at = {account: until for account, until in self.retry_at.items() if until > now}
+        return tuple(self.retry_at)
+
+    async def encode(self, *, semantic: DashScope, account_id: str, texts: list[str]) -> list[bytes] | None:
+        try:
+            return await semantic.embed(
+                texts = texts, kind = 'document', account_id = account_id, task_id = None,
+            )
+        except (CredentialFailure, RetrievalUnavailable) as error:
+            self.retry_at[account_id] = time.monotonic() + self.retry_seconds
+            logger.warning('账号 %s 的后台向量化延后：%s', account_id, error)
+            return None

@@ -6,6 +6,7 @@ import random
 import time
 
 from aichat.adapters.chat_completions import ModelFailure
+from aichat.adapters.credentials import CredentialFailure
 from aichat.config import Settings
 from aichat.modules.chat.tasks import ReplyStore
 from aichat.modules.chat.replies import ReplyEngine
@@ -184,6 +185,8 @@ class ReplyWorker:
                     continue
                 self.store.complete(task_id = task_id, decision = reply.next_action.model_dump())
                 return
+        except CredentialFailure as error:
+            self.store.fail(task_id = task_id, error = error.reason, public_error = str(error))
         except ModelFailure as error:
             self.store.fail(task_id = task_id, error = str(error))
         except asyncio.CancelledError:

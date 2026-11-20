@@ -92,7 +92,7 @@ async def update_me(body: ProfilePatch, account_id: CurrentAccount, service: Api
 
 @router.get('/catalog')
 def catalog(account_id: CurrentAccount, service: ApiServices):
-    return service.settings.catalog
+    return service.characters.catalog(account_id = account_id)
 
 
 @router.get('/activity-limits')
