@@ -50,11 +50,12 @@ def page(
 def search(
     *, session: Session, access: ChatAccess, query: str, before: int | None, limit: int,
 ) -> dict:
+    term = func.lower(query)
     scope = access.records().outerjoin(MessageAsset, MessageAsset.message_id == Message.id).outerjoin(
         Asset, Asset.id == MessageAsset.asset_id,
     ).where(or_(
-        func.instr(func.lower(Message.text), query.lower()) > 0,
-        func.instr(func.lower(Asset.name), query.lower()) > 0,
+        func.instr(func.lower(Message.text), term) > 0,
+        func.instr(func.lower(Asset.name), term) > 0,
     ))
     if before is not None:
         scope = scope.where(Message.seq < before)
