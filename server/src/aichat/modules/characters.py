@@ -3,7 +3,7 @@
 import time
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from aichat.adapters.credentials import Credentials
@@ -16,7 +16,7 @@ from aichat.modules.chat.conversations import ChatStore, now_text
 from aichat.config import Catalog, Settings
 from aichat.storage.database import Database
 from aichat.modules.sync import emit
-from aichat.storage.tables import Account, AccountDefaults, Conversation, ConversationKind, Role, RoleName, RolePreset
+from aichat.storage.tables import Account, AccountDefaults, Conversation, ConversationKind, ReplyTask, Role, RoleName, RolePreset
 
 
 def require_role(*, session: Session, account_id: str, role_id: str) -> Role:
@@ -193,6 +193,9 @@ class Characters:
             role.avatar_id = store_avatar(session = session, avatar = value.config.avatar)
             role.config = value.config.model_dump()
             role.remark = value.remark
+            session.execute(statement = update(ReplyTask).where(
+                ReplyTask.role_id == role.id, ReplyTask.status == 'queued',
+            ).values(claim_after = 0))
             if profile_changed and self.shared:
                 self.shared.role_changed(session = session, role = role)
             result = role_payload(session = session, role = role)

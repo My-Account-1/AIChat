@@ -272,6 +272,10 @@ class Groups:
                 room.allow_autonomy = allow_autonomy
                 if not allow_autonomy:
                     cancel_wakes(session = session, conversation_id = room.id, group_default = True)
+                else:
+                    session.execute(statement = update(ReplyTask).where(
+                        ReplyTask.conversation_id == room.id, ReplyTask.status == 'queued',
+                    ).values(claim_after = 0))
             return emit_group(session = session, room = room, account_id = account_id)
 
     def set_members(self, *, account_id: str, group_id: str, role_ids: set[str]) -> dict:

@@ -563,16 +563,18 @@ class ReplyStore:
                     conversation = session.get(entity = Conversation, ident = task.conversation_id),
                 )
 
-    def fail(self, *, task_id: str, error: str, public_error: str = '回复暂未完成，请重试') -> None:
+    def fail(self, *, task_id: str, generation: int | None = None, message: str = '回复暂未完成，请重试') -> None:
         """记录任务失败，向会话同步可以展示的错误。"""
         with self.database.session(write = True) as session:
             task = session.get(entity = ReplyTask, ident = task_id)
             if task.status not in OPEN_REPLY_STATES:
                 return
+            if generation is not None:
+                self._require_round(session = session, task = task, generation = generation)
             task.status = 'failed'
             member = session.get(entity = GroupMember, ident = (task.conversation_id, task.role_id))
             room = session.get(entity = GroupRoom, ident = task.conversation_id)
-            task.error = public_error
+            task.error = message
             spoke = session.scalar(
                 statement = select(Message.id).where(Message.task_id == task.id).limit(1),
             ) is not None

@@ -109,6 +109,7 @@ class ReplyWorker:
     async def _execute(self, *, task_id: str) -> None:
         task = self.store.task(task_id = task_id)
         group = self.store.is_group(conversation_id = task.conversation_id)
+        generation = None
         try:
             while self.store.permitted(task_id = task_id):
                 context = self.store.context(task_id = task_id)
@@ -210,15 +211,15 @@ class ReplyWorker:
                 )
                 return
         except CredentialFailure as error:
-            self.store.fail(task_id = task_id, error = error.reason, public_error = str(error))
+            self.store.fail(task_id = task_id, generation = generation, message = str(error))
         except ModelFailure as error:
-            self.store.fail(task_id = task_id, error = str(error), public_error = str(error))
+            self.store.fail(task_id = task_id, generation = generation, message = str(error))
         except asyncio.CancelledError:
             raise
         except ReplyScopeChanged:
             raise
         except Exception:
-            self.store.fail(task_id = task_id, error = '内部执行失败')
+            self.store.fail(task_id = task_id)
             raise
         finally:
             self._notify(task)

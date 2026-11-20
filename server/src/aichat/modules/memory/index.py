@@ -6,7 +6,7 @@ import time
 from datetime import datetime
 
 from sqlalchemy import case, delete, func, or_, select, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from aichat.adapters.dashscope import DashScope
 from aichat.config import MemoryOptions
@@ -272,8 +272,10 @@ class MemoryIndex:
             ))
 
     def _eligible(self, sequence):
-        shared = select(GroupMember.role_id).where(
+        role = aliased(Role)
+        shared = select(GroupMember.role_id).join(role, role.id == GroupMember.role_id).where(
             GroupMember.group_id == Conversation.id,
+            role.state != 'revoked',
             or_(GroupMember.active.is_(True), sequence <= GroupMember.history_until),
         ).correlate(Conversation, Message, SearchChunk).exists()
         return or_(
