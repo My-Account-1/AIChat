@@ -2,28 +2,33 @@
 
 import time
 from collections.abc import Sequence
+from contextlib import ExitStack
 from uuid import uuid4
 
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from aichat.modules.accounts import AccountError
+from aichat.modules.activity.schedule import cancel_wakes
 from aichat.modules.chat.access import shared_roster
 from aichat.modules.chat.conversations import ChatStore, now_text
-from aichat.modules.groups.relations import last_sequence
+from aichat.modules.groups.relations import enter, last_sequence, leave, members
+from aichat.modules.moments.access import freeze_on_loss
 from aichat.modules.sync import emit
 from aichat.storage.contacts import DirectContact
+from aichat.storage.groups import GroupMember, GroupName, GroupRoom
 from aichat.storage.shared_groups import SharedAvatar, SharedInvitation, SharedMember, SharedRoom, SharedRosterSnapshot
-from aichat.storage.tables import Conversation, ConversationKind
+from aichat.storage.tables import Conversation, ConversationKind, Role
 
 
 class SharedGroups:
     """一次写事务完成群状态、成员授权、归档和相应账号投影。"""
 
-    def __init__(self, *, chat: ChatStore, confirmation_seconds: float) -> None:
+    def __init__(self, *, chat: ChatStore, confirmation_seconds: float, max_roles: int) -> None:
         self.chat = chat
         self.database = chat.database
         self.confirmation_seconds = confirmation_seconds
+        self.max_roles = max_roles
 
     def _access(self, *, session: Session, group_id: str, account_id: str) -> tuple[SharedRoom, SharedMember]:
         member = session.get(entity = SharedMember, ident = (group_id, account_id))
@@ -40,8 +45,8 @@ class SharedGroups:
         if room.owner_id != member.account_id:
             raise AccountError(message = '此操作由群主处理', status = 403)
 
-    def _roster(self, *, active) -> list[dict]:
-        return [
+    def _roster(self, *, session: Session, group_id: str, active):
+        people = [
             {
                 'id': account.id,
                 'username': account.username,
@@ -49,13 +54,27 @@ class SharedGroups:
                 'avatar_id': account.avatar_id,
                 'group_nickname': member.nickname,
                 'membership_id': member.membership_id,
+                'kind': 'user',
             }
             for member, account in active
         ]
+        settings = {}
+        for member, role in members(session = session, group_id = group_id):
+            people.append({
+                'id': role.id, 'kind': 'role', 'creator_id': role.account_id,
+                'username': '', 'nickname': role.config['nickname'],
+                'avatar_id': role.avatar_id, 'group_nickname': member.nickname,
+                'membership_id': member.membership_id,
+            })
+            settings.setdefault(role.account_id, {})[role.id] = {
+                'allow_direct': member.allow_direct, 'allow_autonomy': member.allow_autonomy,
+                'allow_personal_memory': member.allow_personal_memory,
+            }
+        return people, settings
 
     def _metadata(self, *, room: SharedRoom, member: SharedMember) -> dict:
         return {
-            'id': room.id, 'title': room.title, 'owner_id': room.owner_id,
+            'id': room.id, 'title': room.group.title, 'owner_id': room.owner_id,
             'membership_id': member.membership_id, 'joined_seq': member.joined_seq,
             'cutoff': None, 'state': 'active', 'revision': room.revision,
         }
@@ -64,16 +83,24 @@ class SharedGroups:
         if member.archive is not None:
             return self._archive_view(session = session, member = member)
         active = shared_roster(session = session, group_id = room.id)
-        return self._metadata(room = room, member = member) | {'members': self._roster(active = active)}
+        roster, settings = self._roster(session = session, group_id = room.id, active = active)
+        return self._projection(room = room, member = member, roster = roster, settings = settings)
+
+    def _projection(self, *, room: SharedRoom, member: SharedMember, roster: list[dict], settings: dict) -> dict:
+        return self._metadata(room = room, member = member) | {
+            'members': roster, 'role_settings': settings.get(member.account_id, {}),
+            'allow_autonomy': room.group.allow_autonomy,
+        }
 
     def _archive_view(self, *, session: Session, member: SharedMember) -> dict:
         snapshot = session.get(entity = SharedRosterSnapshot, ident = member.archive['roster_id'])
         return {key: value for key, value in member.archive.items() if key != 'roster_id'} | {'members': snapshot.members}
 
-    def _snapshot(self, *, session: Session, active) -> str:
+    def _snapshot(self, *, session: Session, group_id: str, active) -> str:
         identity = str(uuid4())
+        roster, _ = self._roster(session = session, group_id = group_id, active = active)
         session.add(instance = SharedRosterSnapshot(
-            id = identity, members = self._roster(active = active),
+            id = identity, members = roster,
         ))
         return identity
 
@@ -92,12 +119,12 @@ class SharedGroups:
     ) -> list[str]:
         room.revision += 1
         active = shared_roster(session = session, group_id = room.id)
-        roster = self._roster(active = active)
+        roster, settings = self._roster(session = session, group_id = room.id, active = active)
         recipients = [member for member, _ in active] + list(closed)
         for member in recipients:
             value = (
                 self._archive_view(session = session, member = member) if member.archive is not None
-                else self._metadata(room = room, member = member) | {'members': roster}
+                else self._projection(room = room, member = member, roster = roster, settings = settings)
             )
             emit(
                 session = session, account_id = member.account_id, kind = 'shared_group.upsert',
@@ -148,8 +175,103 @@ class SharedGroups:
         }
         member.cutoff = sequence
 
+    def _record_name(self, *, session: Session, room: SharedRoom, identity: str, nickname: str) -> None:
+        if nickname:
+            session.add(instance = GroupName(
+                group_id = room.id, sender_id = identity, name = nickname,
+                recorded_at = now_text(), after_seq = last_sequence(session = session, group_id = room.id),
+            ))
+
+    def _add_roles(self, *, session: Session, room: SharedRoom, account_id: str, role_ids: set[str]) -> None:
+        if not role_ids:
+            return
+        available = set(session.scalars(statement = select(Role.id).where(
+            Role.id.in_(role_ids), Role.account_id == account_id, Role.state != 'revoked',
+        )))
+        if available != role_ids:
+            raise AccountError(message = '只能添加自己创建的角色', status = 403)
+        active = {member.role_id for member, _ in members(session = session, group_id = room.id)}
+        if len(active | role_ids) > self.max_roles:
+            raise AccountError(message = '已达到群角色上限')
+        sequence = last_sequence(session = session, group_id = room.id)
+        for role_id in sorted(role_ids - active):
+            enter(session = session, room = room.group, role_id = role_id, sequence = sequence)
+            member = session.get(entity = GroupMember, ident = (room.id, role_id))
+            member.membership_id = str(uuid4())
+            member.allow_direct = member.allow_autonomy = True
+            member.allow_personal_memory = False
+
+    def add_roles(
+        self, *, account_id: str, group_id: str, membership_id: str, role_ids: set[str],
+    ) -> tuple[dict, list[str]]:
+        with self.database.session(write = True) as session:
+            room, actor = self._access(session = session, group_id = group_id, account_id = account_id)
+            self._active(actor)
+            if actor.membership_id != membership_id:
+                raise AccountError(message = '群成员关系已更新', status = 409)
+            self._add_roles(session = session, room = room, account_id = account_id, role_ids = role_ids)
+            recipients = self._publish(session = session, room = room)
+            return self._current(session = session, room = room, member = actor), recipients
+
+    def manage_role(
+        self, *, account_id: str, group_id: str, role_id: str, membership_id: str,
+        remove: bool = False, nickname: str | None = None, allow_direct: bool | None = None,
+        allow_autonomy: bool | None = None, allow_personal_memory: bool | None = None,
+    ) -> tuple[dict, list[str]]:
+        with self.database.session(write = True) as session:
+            room, actor = self._access(session = session, group_id = group_id, account_id = account_id)
+            self._active(actor)
+            row = session.get(entity = GroupMember, ident = (group_id, role_id))
+            if row is None or not row.active:
+                raise AccountError(message = '该角色不在群中', status = 404)
+            role = session.get(entity = Role, ident = role_id)
+            if role.account_id != account_id and (not remove or room.owner_id != account_id):
+                raise AccountError(message = '此操作由角色创建者处理', status = 403)
+            if row.membership_id != membership_id:
+                raise AccountError(message = '群成员关系已更新', status = 409)
+            if remove:
+                with freeze_on_loss(session = session, account_id = role.account_id):
+                    leave(
+                        session = session, member = row,
+                        sequence = last_sequence(session = session, group_id = group_id),
+                    )
+            else:
+                if nickname is not None and row.nickname != nickname:
+                    row.nickname = nickname
+                    self._record_name(session = session, room = room, identity = role_id, nickname = nickname)
+                if allow_direct is not None:
+                    row.allow_direct = allow_direct
+                if allow_personal_memory is not None:
+                    if row.allow_personal_memory != allow_personal_memory:
+                        role.memory_revision += 1
+                    row.allow_personal_memory = allow_personal_memory
+                if allow_autonomy is not None:
+                    row.allow_autonomy = allow_autonomy
+                    if not allow_autonomy:
+                        cancel_wakes(session = session, conversation_id = group_id, role_id = role_id)
+            recipients = self._publish(session = session, room = room, summaries = remove)
+            return self._current(session = session, room = room, member = actor), recipients
+
+    def role_changed(self, *, session: Session, role: Role) -> None:
+        """角色资料变更和注销与群投影一同提交。"""
+        rows = list(session.execute(statement = select(SharedRoom, GroupMember).join(
+            GroupMember, GroupMember.group_id == SharedRoom.id,
+        ).where(GroupMember.role_id == role.id, GroupMember.active.is_(True))).tuples())
+        for room, row in rows:
+            revoked = role.state == 'revoked'
+            if revoked:
+                leave(session = session, member = row, sequence = last_sequence(session = session, group_id = room.id))
+            self._publish(session = session, room = room, summaries = revoked)
+
+    def role_recipients(self, *, role_id: str) -> set[str]:
+        with self.database.session() as session:
+            return set(session.scalars(statement = select(SharedMember.account_id).join(
+                GroupMember, GroupMember.group_id == SharedMember.group_id,
+            ).where(GroupMember.role_id == role_id, SharedMember.cutoff.is_(None))))
+
     def create(
         self, *, account_id: str, group_id: str, title: str, friend_ids: set[str],
+        role_ids: set[str] = frozenset(),
     ) -> tuple[dict, list[str]]:
         with self.database.session(write = True) as session:
             room = session.get(entity = SharedRoom, ident = group_id)
@@ -160,15 +282,19 @@ class SharedGroups:
                 raise AccountError(message = '群聊标识已使用', status = 409)
             session.add(instance = Conversation(id = group_id, account_id = account_id, kind = ConversationKind.SHARED))
             session.flush()
+            group = GroupRoom(id = group_id, title = title, created_at = now_text())
+            session.add(instance = group)
+            session.flush()
             room = SharedRoom(
                 id = group_id, creator_id = account_id, owner_id = account_id,
-                title = title, created_at = now_text(),
+                group = group,
             )
             session.add(instance = room)
             session.flush()
             self._join(session = session, room = room, account_id = account_id, sequence = 0)
             if friend_ids:
                 self._invite(session = session, room = room, account_id = account_id, friend_ids = friend_ids)
+            self._add_roles(session = session, room = room, account_id = account_id, role_ids = role_ids)
             recipients = self._publish(session = session, room = room, summaries = True)
             member = session.get(entity = SharedMember, ident = (group_id, account_id))
             return self._current(session = session, room = room, member = member), recipients
@@ -198,7 +324,7 @@ class SharedGroups:
 
     def edit(
         self, *, account_id: str, group_id: str, membership_id: str,
-        title: str | None, nickname: str | None,
+        title: str | None, nickname: str | None, allow_autonomy: bool | None = None,
     ) -> tuple[dict, list[str]]:
         with self.database.session(write = True) as session:
             room, member = self._access(session = session, group_id = group_id, account_id = account_id)
@@ -207,9 +333,15 @@ class SharedGroups:
                 raise AccountError(message = '群成员关系已更新', status = 409)
             if title is not None:
                 self._owner(room = room, member = member)
-                room.title = title
+                room.group.title = title
             if nickname is not None:
                 member.nickname = nickname
+                self._record_name(session = session, room = room, identity = account_id, nickname = nickname)
+            if allow_autonomy is not None:
+                self._owner(room = room, member = member)
+                room.group.allow_autonomy = allow_autonomy
+                if not allow_autonomy:
+                    cancel_wakes(session = session, conversation_id = group_id, group_default = True)
             recipients = self._publish(session = session, room = room)
             return self._current(session = session, room = room, member = member), recipients
 
@@ -239,11 +371,17 @@ class SharedGroups:
                 recipients = self._publish(session = session, room = room)
             else:
                 active = shared_roster(session = session, group_id = room.id)
+                sequence = last_sequence(session = session, group_id = group_id)
                 self._freeze(
-                    room = room, member = target, roster_id = self._snapshot(session = session, active = active),
-                    sequence = last_sequence(session = session, group_id = group_id),
+                    room = room, member = target,
+                    roster_id = self._snapshot(session = session, group_id = group_id, active = active),
+                    sequence = sequence,
                     reason = 'left' if action == 'leave' else 'removed',
                 )
+                with freeze_on_loss(session = session, account_id = target.account_id):
+                    for row, role in members(session = session, group_id = group_id):
+                        if role.account_id == target.account_id:
+                            leave(session = session, member = row, sequence = sequence)
                 recipients = self._publish(session = session, room = room, closed = [target], summaries = True)
             return self._current(session = session, room = room, member = actor), recipients
 
@@ -258,19 +396,26 @@ class SharedGroups:
     def dissolve(self, *, account_id: str, group_id: str, confirmation_id: str) -> tuple[dict, list[str]]:
         with self.database.session(write = True) as session:
             room, owner = self._access(session = session, group_id = group_id, account_id = account_id)
-            if room.dissolved_at and room.owner_id == account_id and room.confirmation_id == confirmation_id:
+            if room.group.state == 'dissolved' and room.owner_id == account_id and room.confirmation_id == confirmation_id:
                 return self._current(session = session, room = room, member = owner), []
             self._owner(room = room, member = owner)
             if room.confirmation_id != confirmation_id or time.time() < room.confirmation_after:
                 raise AccountError(message = '请完成解散确认', status = 409)
             active = shared_roster(session = session, group_id = room.id)
-            roster_id = self._snapshot(session = session, active = active)
-            members = [member for member, _ in active]
+            roster_id = self._snapshot(session = session, group_id = room.id, active = active)
+            humans = [member for member, _ in active]
             sequence = last_sequence(session = session, group_id = room.id)
-            room.dissolved_at = now_text()
-            for member in members:
+            roles = members(session = session, group_id = room.id)
+            with ExitStack() as frozen:
+                for creator in {role.account_id for _, role in roles}:
+                    frozen.enter_context(freeze_on_loss(session = session, account_id = creator))
+                room.group.state = 'dissolved'
+                for row, _ in roles:
+                    leave(session = session, member = row, sequence = sequence)
+            cancel_wakes(session = session, conversation_id = room.id)
+            for member in humans:
                 self._freeze(room = room, member = member, roster_id = roster_id, sequence = sequence, reason = 'dissolved')
-            recipients = self._publish(session = session, room = room, closed = members, summaries = True)
+            recipients = self._publish(session = session, room = room, closed = humans, summaries = True)
             return self._current(session = session, room = room, member = owner), recipients
 
     def profile_changed(self, *, session: Session, account_id: str) -> list[str]:

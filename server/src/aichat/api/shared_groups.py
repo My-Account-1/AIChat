@@ -17,6 +17,7 @@ class NewSharedGroup(BaseModel):
     id: UUID
     title: Title
     friend_ids: set[UUID] = Field(default_factory = set, max_length = 100)
+    role_ids: set[UUID] = Field(default_factory = set, max_length = 100)
 
 
 class Invitation(BaseModel):
@@ -32,6 +33,7 @@ class GroupEdit(BaseModel):
     membership_id: UUID
     title: Title | None = None
     nickname: Nickname | None = None
+    allow_autonomy: bool | None = None
 
 
 class ManageMember(BaseModel):
@@ -40,6 +42,24 @@ class ManageMember(BaseModel):
     action: Literal['leave', 'remove', 'transfer']
     target_id: UUID
     membership_id: UUID
+
+
+class NewRoles(BaseModel):
+    """添加当前账号创建的角色。"""
+
+    membership_id: UUID
+    role_ids: set[UUID] = Field(min_length = 1, max_length = 100)
+
+
+class RoleEdit(BaseModel):
+    """操作绑定到角色的入群代次。"""
+
+    membership_id: UUID
+    remove: bool = False
+    nickname: Nickname | None = None
+    allow_direct: bool | None = None
+    allow_autonomy: bool | None = None
+    allow_personal_memory: bool | None = None
 
 
 router = APIRouter(prefix = '/v1/shared-groups')
@@ -57,6 +77,7 @@ async def create(body: NewSharedGroup, account_id: CurrentAccount, service: ApiS
     return await modify(
         service, service.shared_groups.create, account_id = account_id,
         group_id = str(body.id), title = body.title, friend_ids = set(map(str, body.friend_ids)),
+        role_ids = set(map(str, body.role_ids)),
     )
 
 
@@ -86,6 +107,26 @@ async def edit(group_id: UUID, body: GroupEdit, account_id: CurrentAccount, serv
     return await modify(
         service, service.shared_groups.edit, account_id = account_id, group_id = str(group_id),
         membership_id = str(body.membership_id), title = body.title, nickname = body.nickname,
+        allow_autonomy = body.allow_autonomy,
+    )
+
+
+@router.post('/{group_id}/roles')
+async def add_roles(group_id: UUID, body: NewRoles, account_id: CurrentAccount, service: ApiServices):
+    return await modify(
+        service, service.shared_groups.add_roles, group_id = str(group_id), account_id = account_id,
+        membership_id = str(body.membership_id), role_ids = set(map(str, body.role_ids)),
+    )
+
+
+@router.patch('/{group_id}/roles/{role_id}')
+async def manage_role(
+    group_id: UUID, role_id: UUID, body: RoleEdit, account_id: CurrentAccount, service: ApiServices,
+):
+    return await modify(
+        service, service.shared_groups.manage_role, group_id = str(group_id), account_id = account_id,
+        role_id = str(role_id), membership_id = str(body.membership_id),
+        **body.model_dump(exclude = {'membership_id'}, exclude_unset = True),
     )
 
 

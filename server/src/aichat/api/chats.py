@@ -93,8 +93,14 @@ async def mark_read(
 
 
 @router.post('/{conversation_id}/retry', status_code = 204)
-async def retry(conversation_id: str, account_id: CurrentAccount, service: ApiServices):
+async def retry(
+    conversation_id: str, account_id: CurrentAccount, service: ApiServices, role_id: str | None = None,
+):
     await run_in_threadpool(
-        service.chat.retry, account_id = account_id, conversation_id = conversation_id
+        service.chat.retry, account_id = account_id, conversation_id = conversation_id, role_id = role_id,
     )
-    service.signals.notify(account_id = account_id)
+    recipients = await run_in_threadpool(
+        service.chat.recipients, account_id = account_id, conversation_id = conversation_id,
+    )
+    for recipient in recipients:
+        service.signals.notify(account_id = recipient)

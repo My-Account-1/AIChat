@@ -215,6 +215,7 @@ class ReplyStore:
         with self.database.session() as session:
             task = session.get(entity = ReplyTask, ident = task_id)
             room = session.get(entity = GroupRoom, ident = task.conversation_id)
+            role = session.get(entity = Role, ident = task.role_id)
             incoming = (
                 inbox(group_id = room.id, role_id = task.role_id)
                 if room
@@ -285,8 +286,11 @@ class ReplyStore:
                     'id': room.id,
                     'title': room.title,
                     'members': model_roster(session = session, room = room, account_id = task.account_id),
+                    'shared': room.shared,
                 }
             return {
+                'conversation_id': task.conversation_id,
+                'memory_revision': role.memory_revision,
                 'snapshot': task.config_snapshot,
                 'wake': self.activity.input_context(session = session, task = task),
                 'messages': message_payloads(session = session, rows = selected),
@@ -295,7 +299,8 @@ class ReplyStore:
                 'input_until': cutoff,
                 'observed_until': observed,
                 'unpublished_reference': (
-                    previous.reply['messages'][previous.published :] if previous else []
+                    previous.reply['messages'][previous.published :]
+                    if previous and previous.context['memory_revision'] == role.memory_revision else []
                 ),
             }
 
@@ -323,11 +328,12 @@ class ReplyStore:
         with self.database.session(write = True) as session:
             session.get(entity = ReplyRound, ident = (task_id, generation)).preparation = preparation
 
-    def freeze_reply(self, *, task_id: str, generation: int, context: dict) -> None:
+    def freeze_reply(self, *, task_id: str, generation: int, context: dict) -> bool:
         with self.database.session(write = True) as session:
             task = session.get(entity = ReplyTask, ident = task_id)
-            if task.status != 'preparing':
-                return
+            revision = session.get(entity = Role, ident = task.role_id).memory_revision
+            if task.status != 'preparing' or revision != context['memory_revision']:
+                return False
             task.status = 'replying'
             task.input_until = context['input_until']
             task.observed_until = context['observed_until']
@@ -338,6 +344,7 @@ class ReplyStore:
                         task_id = task_id, generation = generation, message_id = message_id
                     )
                 )
+            return True
 
     def save_reply(self, *, task_id: str, generation: int, reply: dict) -> None:
         with self.database.session(write = True) as session:
@@ -356,6 +363,9 @@ class ReplyStore:
             role = session.get(entity = Role, ident = task.role_id)
             if task.status != 'publishing' or not self._eligible(session = session, task = task):
                 return 'paused'
+            round_record = session.get(entity = ReplyRound, ident = (task_id, generation))
+            if round_record.context['memory_revision'] != role.memory_revision:
+                return 'reorganize'
             message_id = str(uuid5(namespace = UUID(task_id), name = f'{generation}:{index}'))
             if session.scalar(statement = select(Message.id).where(Message.id == message_id)):
                 return 'published'
@@ -458,7 +468,10 @@ class ReplyStore:
                 generation = generation,
                 bubble_index = index,
             )
-            self.chat.publish_message(session = session, message = message, links = links, asset = asset)
+            self.chat.publish_message(
+                session = session, message = message, links = links, asset = asset,
+                include_notes = room is None or not room.shared,
+            )
             self.activity.published(session = session, task = task)
             round_record = session.get(entity = ReplyRound, ident = (task_id, generation))
             round_record.published = max(round_record.published, index + 1)
@@ -489,6 +502,9 @@ class ReplyStore:
                     .values(handled_by = task_id)
                 )
                 member = session.get(entity = GroupMember, ident = (room.id, task.role_id))
+                if member.failed_task_id is not None:
+                    member.failed_task_id = None
+                    self.chat.emit_conversation(session = session, conversation_id = room.id)
                 member.silent_until = (
                     0 if spoke else time.time() + self.groups.options.silence_seconds
                 )
@@ -525,11 +541,17 @@ class ReplyStore:
             if task.status not in OPEN_REPLY_STATES:
                 return
             task.status = 'failed'
-            task.error = error
+            member = session.get(entity = GroupMember, ident = (task.conversation_id, task.role_id))
+            room = session.get(entity = GroupRoom, ident = task.conversation_id)
+            shared = room is not None and room.shared
+            task.error = public_error if shared else error
             spoke = session.scalar(
                 statement = select(Message.id).where(Message.task_id == task.id).limit(1),
             ) is not None
             self.activity.finish(session = session, task = task, decision = None, spoke = spoke, pending = False)
-            conversation = session.get(entity = Conversation, ident = task.conversation_id)
-            conversation.reply_error = public_error
+            if shared:
+                member.failed_task_id = task.id
+            else:
+                conversation = session.get(entity = Conversation, ident = task.conversation_id)
+                conversation.reply_error = public_error
             self.chat.emit_conversation(session = session, conversation_id = task.conversation_id)

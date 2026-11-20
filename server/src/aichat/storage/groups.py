@@ -1,9 +1,9 @@
 """群资料、成员历史与角色独立输入归属。"""
 
 from sqlalchemy import ForeignKey, Index
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from aichat.storage.tables import Base
+from aichat.storage.tables import Base, Conversation, ConversationKind
 
 
 class GroupRoom(Base):
@@ -11,6 +11,7 @@ class GroupRoom(Base):
 
     __tablename__ = 'groups'
     id: Mapped[str] = mapped_column(ForeignKey('conversations.id'), primary_key = True)
+    conversation: Mapped[Conversation] = relationship()
     title: Mapped[str]
     created_at: Mapped[str]
     state: Mapped[str] = mapped_column(default = 'active')
@@ -20,6 +21,10 @@ class GroupRoom(Base):
     activity_after_seq: Mapped[int] = mapped_column(default = 0)
     confirmation_id: Mapped[str | None]
     confirmation_after: Mapped[float | None]
+
+    @property
+    def shared(self) -> bool:
+        return self.conversation.kind == ConversationKind.SHARED
 
 
 class GroupMember(Base):
@@ -36,6 +41,11 @@ class GroupMember(Base):
     last_spoke: Mapped[float] = mapped_column(default = 0)
     silent_until: Mapped[float] = mapped_column(default = 0)
     waiting: Mapped[bool] = mapped_column(default = False)
+    membership_id: Mapped[str | None]
+    allow_direct: Mapped[bool] = mapped_column(default = True)
+    allow_autonomy: Mapped[bool] = mapped_column(default = True)
+    allow_personal_memory: Mapped[bool] = mapped_column(default = False)
+    failed_task_id: Mapped[str | None] = mapped_column(ForeignKey('reply_tasks.id'))
 
 
 class GroupName(Base):

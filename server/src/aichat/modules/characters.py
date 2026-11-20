@@ -7,7 +7,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aichat.adapters.credentials import Credentials
-from aichat.modules.accounts import AccountError
+from aichat.modules.accounts import AccountError, store_avatar
+from aichat.modules.groups.shared import SharedGroups
 from aichat.modules.moments.store import Moments
 from aichat.modules.groups.relations import remove_revoked, shared_groups
 from aichat.modules.schemas import RoleConfig, RoleWrite
@@ -15,7 +16,7 @@ from aichat.modules.chat.conversations import ChatStore, now_text
 from aichat.config import Catalog, Settings
 from aichat.storage.database import Database
 from aichat.modules.sync import emit
-from aichat.storage.tables import AccountDefaults, Conversation, ConversationKind, Role, RoleName, RolePreset
+from aichat.storage.tables import Account, AccountDefaults, Conversation, ConversationKind, Role, RoleName, RolePreset
 
 
 def require_role(*, session: Session, account_id: str, role_id: str) -> Role:
@@ -51,11 +52,13 @@ class Characters:
 
     def __init__(
         self, *, database: Database, settings: Settings, credentials: Credentials, chat: ChatStore,
+        shared_groups: SharedGroups | None = None,
     ) -> None:
         self.database = database
         self.settings = settings
         self.credentials = credentials
         self.chat = chat
+        self.shared = shared_groups
         self.moments = Moments(database = database)
 
     def catalog(self, *, account_id: str) -> Catalog:
@@ -138,6 +141,8 @@ class Characters:
                 if existing.account_id != account_id:
                     raise AccountError(message = '角色标识已使用', status = 409)
                 return role_payload(session = session, role = existing)
+            if session.get(entity = Account, ident = role_id) is not None:
+                raise AccountError(message = '角色标识已使用', status = 409)
             self.validate_config(account_id = account_id, config = value.config)
             conversation_id = str(uuid4())
             role = Role(
@@ -146,6 +151,7 @@ class Characters:
                 conversation_id = conversation_id,
                 config = value.config.model_dump(),
                 remark = value.remark,
+                avatar_id = store_avatar(session = session, avatar = value.config.avatar),
                 added_at = now_text(),
             )
             session.add(instance = role)
@@ -183,8 +189,12 @@ class Characters:
                         role_id = role_id, name = value.config.nickname, recorded_at = now_text()
                     )
                 )
+            profile_changed = any(role.config.get(key) != getattr(value.config, key) for key in ('nickname', 'avatar'))
+            role.avatar_id = store_avatar(session = session, avatar = value.config.avatar)
             role.config = value.config.model_dump()
             role.remark = value.remark
+            if profile_changed and self.shared:
+                self.shared.role_changed(session = session, role = role)
             result = role_payload(session = session, role = role)
             emit(
                 session = session,
@@ -216,6 +226,8 @@ class Characters:
                 self.chat.relationship_changed(session = session, role = role)
                 if state == 'revoked':
                     remove_revoked(session = session, role = role)
+                    if self.shared:
+                        self.shared.role_changed(session = session, role = role)
             result = role_payload(session = session, role = role)
             emit(
                 session = session,

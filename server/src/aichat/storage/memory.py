@@ -6,6 +6,15 @@ from sqlalchemy.orm import Mapped, mapped_column
 from aichat.storage.tables import Base
 
 
+class MemorySourceSetting(Base):
+    """角色创建者对指定来源的跨会话读取设置。"""
+
+    __tablename__ = 'memory_source_settings'
+    role_id: Mapped[str] = mapped_column(ForeignKey('roles.id'), primary_key = True)
+    source_id: Mapped[str] = mapped_column(primary_key = True)
+    allowed: Mapped[bool]
+
+
 class MessageMention(Base):
     """原生提及绑定真实身份，正文里的普通称呼独立检索。"""
 

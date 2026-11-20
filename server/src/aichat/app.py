@@ -119,15 +119,20 @@ def create_app(
             await media_http.aclose()
             database.engine.dispose()
 
+    shared = SharedGroups(
+        chat = chat, confirmation_seconds = actual.chat.revocation_wait_seconds, max_roles = actual.groups.max_members,
+    )
     app = FastAPI(title = 'AIChat', version = version('aichat-server'), lifespan = lifespan)
     app.state.services = Services(
         settings = actual,
         accounts = account_module,
         billing = billing,
-        characters = Characters(database = database, settings = actual, credentials = credentials, chat = chat),
+        characters = Characters(
+            database = database, settings = actual, credentials = credentials, chat = chat, shared_groups = shared,
+        ),
         chat = chat,
         groups = Groups(chat = chat, settings = actual),
-        shared_groups = SharedGroups(chat = chat, confirmation_seconds = actual.chat.revocation_wait_seconds),
+        shared_groups = shared,
         contacts = HumanContacts(chat = chat),
         assets = assets,
         memory = memories,

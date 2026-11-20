@@ -25,6 +25,7 @@ from aichat.storage.memory import (
     MemoryText,
     MessageMention,
     MessageReference,
+    MemorySourceSetting,
     SearchChunk,
 )
 from aichat.storage.tables import Account, Message, Role, RoleName
@@ -107,8 +108,42 @@ class Memory:
 
     def sources(self, *, scope: MemoryScope) -> list[dict]:
         with self.database.session() as session:
-            result = sources(session = session, scope = scope)
-        return [*result, {'id': SOURCE, 'title': '朋友圈', 'source': SOURCE, 'state': 'active'}]
+            return sources(session = session, scope = scope)
+
+    def set_cross_access(self, *, scope: MemoryScope, allowed: bool) -> dict:
+        with self.database.session(write = True) as session:
+            source = next((
+                item for item in sources(session = session, scope = scope) if item['id'] == scope.conversation_id
+            ), None)
+            if source is None:
+                raise AccountError(message = '找不到该记忆来源', status = 404)
+            session.merge(instance = MemorySourceSetting(
+                role_id = scope.role_id, source_id = source['id'], allowed = allowed,
+            ))
+            if source['cross_allowed'] != allowed:
+                session.get(entity = Role, ident = scope.role_id).memory_revision += 1
+            return source | {'cross_allowed': allowed}
+
+    def _shared_semantic(self, *, scope: MemoryScope) -> str | None:
+        if scope.conversation_id == SOURCE:
+            return None
+        with self.database.session() as session:
+            allowed = access(session = session, scope = scope)
+            if not allowed.shared:
+                return None
+            if self.semantic is None or not self.semantic.credentials.shared_index().available:
+                return 'keyword_only'
+            if self.semantic.shared_index_failed:
+                return 'keyword_only'
+            vectors = select(SearchChunk.vector).where(SearchChunk.conversation_id == allowed.conversation_id)
+            if allowed.cutoff is not None:
+                vectors = vectors.where(SearchChunk.last_seq <= allowed.cutoff)
+            if session.scalar(statement = vectors.where(SearchChunk.vector.is_not(None)).limit(1)) is None:
+                return 'pending'
+            if session.scalar(statement = vectors.with_only_columns(SearchChunk.id)
+                              .where(SearchChunk.vector.is_(None)).limit(1)) is not None:
+                return 'partial'
+            return 'ready'
 
     def _records(self, *, session: Session, rows: list[Message], allowed: Access) -> list[dict]:
         values = message_payloads(session = session, rows = rows)
@@ -127,7 +162,7 @@ class Memory:
         )
         for value in values:
             value['text'] = memory_body(text = value['text'], asset = value['asset'])
-            value['source'] = 'group_chat' if allowed.room else 'private_chat'
+            value['source'] = 'shared_chat' if allowed.shared else 'group_chat' if allowed.room else 'private_chat'
             value['source_title'] = allowed.room.title if allowed.room else '私聊'
             value['sender_revoked'] = value['sender_id'] in revoked
         return values
@@ -138,6 +173,7 @@ class Memory:
         """浏览本角色正式记录，索引进度独立返回。"""
         if scope.conversation_id == SOURCE:
             return self.moments.page(scope = scope, request = request, excluded = excluded)
+        status = self._shared_semantic(scope = scope)
         with self.database.session() as session:
             allowed = access(session = session, scope = scope)
             statement = allowed.messages().where(*request.predicates())
@@ -160,6 +196,7 @@ class Memory:
                     if progress and allowed.cutoff is not None
                     else progress.last_seq if progress else 0
                 ),
+                'semantic_status': status,
             }
 
     def expand(
@@ -214,7 +251,7 @@ class Memory:
                 if allowed.cutoff_time:
                     group_names = group_names.where(GroupName.recorded_at <= allowed.cutoff_time)
                 for item in session.scalars(statement = group_names.order_by(GroupName.id)):
-                    kinds[item.sender_id] = 'user' if item.sender_id == scope.account_id else 'role'
+                    kinds.setdefault(item.sender_id, 'role' if session.get(entity = Role, ident = item.sender_id) else 'user')
                     names.setdefault(item.sender_id, []).append(item.name)
                 if allowed.cutoff is None:
                     for entry in model_roster(
@@ -423,11 +460,12 @@ class Memory:
             return await asyncio.to_thread(
                 self.page, scope = scope, request = request, excluded = excluded
             )
+        status = await asyncio.to_thread(self._shared_semantic, scope = scope)
         if not await asyncio.to_thread(self.available, scope = scope, excluded = excluded):
-            return {'hits': []}
+            return {'hits': [], 'semantic_status': status}
         query_terms = set(await asyncio.to_thread(terms, query))
         vector = None
-        if self.semantic is not None:
+        if self.semantic is not None and status not in ('keyword_only', 'pending'):
             try:
                 (vector,) = await self.semantic.embed(
                     texts = [query], kind = 'query', account_id = scope.account_id, task_id = task_id,
@@ -471,7 +509,7 @@ class Memory:
             excluded = excluded or set(),
             limit = request.limit,
         )
-        return {'hits': hits}
+        return {'hits': hits, 'semantic_status': status}
 
     def available(self, *, scope: MemoryScope, excluded: set[str] | None = None) -> bool:
         """只有可检索的片段才需要发起外部查询。"""

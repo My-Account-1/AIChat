@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session, aliased
 
 from aichat.storage.groups import GroupMember, GroupRoom
 from aichat.storage.moments import MomentEvent, MomentRange, MomentRecord
-from aichat.storage.tables import Conversation, Role
+from aichat.storage.tables import Role
 
 
 def reach(*, session: Session, account_id: str) -> dict[str, set[str]]:
@@ -23,9 +23,9 @@ def reach(*, session: Session, account_id: str) -> dict[str, set[str]]:
     rows = session.execute(
         statement = select(GroupMember.group_id, GroupMember.role_id)
         .join(GroupRoom, GroupRoom.id == GroupMember.group_id)
-        .join(Conversation, Conversation.id == GroupRoom.id)
+        .join(Role, Role.id == GroupMember.role_id)
         .where(
-            Conversation.account_id == account_id,
+            Role.account_id == account_id,
             GroupRoom.state != 'dissolved',
             GroupMember.active.is_(True),
         ),

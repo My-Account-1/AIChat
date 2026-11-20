@@ -20,7 +20,7 @@ class RetrievalCall(Base):
     __tablename__ = 'retrieval_calls'
     __table_args__ = (Index('retrieval_calls_account_created', 'account_id', 'created_at'),)
     id: Mapped[str] = mapped_column(primary_key = True)
-    account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
+    account_id: Mapped[str | None] = mapped_column(ForeignKey('accounts.id'))
     task_id: Mapped[str | None] = mapped_column(ForeignKey('reply_tasks.id'))
     operation: Mapped[str]
     model_id: Mapped[str]

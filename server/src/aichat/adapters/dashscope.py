@@ -29,12 +29,16 @@ class DashScope:
         self.client = client
         self.database = database
         self.credentials = credentials
+        self.shared_index_failed = False
 
     async def _request(
-        self, *, route: str, body: dict, account_id: str, task_id: str | None,
+        self, *, route: str, body: dict, account_id: str | None, task_id: str | None,
         operation: str, unit_price: Decimal,
     ) -> dict:
-        key = self.credentials.bind(account_id = account_id, group = self.config.api_key_env)
+        key = (
+            self.credentials.shared_index() if account_id is None
+            else self.credentials.bind(account_id = account_id, group = self.config.api_key_env)
+        )
         call_id = str(uuid4())
         with self.database.session(write = True) as session:
             session.add(instance = RetrievalCall(
@@ -71,12 +75,15 @@ class DashScope:
                 call.estimated_cost = str(Decimal(call.usage['total_tokens']) * unit_price / 1000000)
         return output
 
-    async def embed(self, *, texts: list[str], kind: str, account_id: str, task_id: str | None) -> list[bytes]:
+    async def embed(
+        self, *, texts: list[str], kind: str, account_id: str | None, task_id: str | None,
+    ) -> list[bytes]:
         """分别使用 document 与 query 编码，按输入位置归还向量。"""
         output = await self._request(
             route = 'embeddings/text-embedding/text-embedding',
             account_id = account_id, task_id = task_id,
-            operation = 'embedding_' + kind, unit_price = self.config.embedding_per_million,
+            operation = 'shared_index' if account_id is None else 'embedding_' + kind,
+            unit_price = self.config.embedding_per_million,
             body = {
                 'model': self.config.embedding_model,
                 'input': {'texts': texts},

@@ -7,6 +7,7 @@ from aichat.adapters.credentials import CredentialFailure
 from aichat.adapters.dashscope import DashScope, RetrievalUnavailable
 
 logger = logging.getLogger(__name__)
+SHARED_INDEX = 'shared_index'
 
 
 class IndexEncoding:
@@ -22,11 +23,17 @@ class IndexEncoding:
         return tuple(self.retry_at)
 
     async def encode(self, *, semantic: DashScope, account_id: str, texts: list[str]) -> list[bytes] | None:
+        shared = account_id == SHARED_INDEX
         try:
-            return await semantic.embed(
-                texts = texts, kind = 'document', account_id = account_id, task_id = None,
+            vectors = await semantic.embed(
+                texts = texts, kind = 'document', account_id = None if shared else account_id, task_id = None,
             )
         except (CredentialFailure, RetrievalUnavailable) as error:
+            if shared:
+                semantic.shared_index_failed = True
             self.retry_at[account_id] = time.monotonic() + self.retry_seconds
-            logger.warning('账号 %s 的后台向量化延后：%s', account_id, error)
+            logger.warning('后台向量化延后，归属 %s：%s', account_id, error)
             return None
+        if shared:
+            semantic.shared_index_failed = False
+        return vectors

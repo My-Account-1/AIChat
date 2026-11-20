@@ -1,8 +1,9 @@
 """真人共享群及成员的历史截止位置。"""
 
 from sqlalchemy import JSON, ForeignKey
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from aichat.storage.groups import GroupRoom
 from aichat.storage.tables import Base
 
 
@@ -10,13 +11,11 @@ class SharedRoom(Base):
     """共享群的身份和模式在转让或只剩一人时仍保留。"""
 
     __tablename__ = 'shared_rooms'
-    id: Mapped[str] = mapped_column(ForeignKey('conversations.id'), primary_key = True)
+    id: Mapped[str] = mapped_column(ForeignKey('groups.id'), primary_key = True)
+    group: Mapped[GroupRoom] = relationship(lazy = 'joined')
     creator_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
     owner_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
-    title: Mapped[str]
-    created_at: Mapped[str]
     revision: Mapped[int] = mapped_column(default = 0)
-    dissolved_at: Mapped[str | None]
     confirmation_id: Mapped[str | None]
     confirmation_after: Mapped[float | None]
 

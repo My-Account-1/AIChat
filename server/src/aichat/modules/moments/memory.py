@@ -10,7 +10,8 @@ from aichat.adapters.dashscope import DashScope, RetrievalUnavailable
 from aichat.config import MemoryOptions
 from aichat.modules.accounts import AccountError
 from aichat.modules.memory.encoding import IndexEncoding
-from aichat.modules.memory.scope import MemoryScope, owned_role
+from aichat.modules.memory.scope import MOMENTS as SOURCE
+from aichat.modules.memory.scope import MemoryScope, moment_role
 from aichat.modules.memory.text import normalize, terms
 from aichat.modules.moments.access import records
 from aichat.storage.database import Database
@@ -20,7 +21,6 @@ from aichat.storage.tables import Role
 if TYPE_CHECKING:
     from aichat.modules.memory.search import SearchRequest
 
-SOURCE = 'moments'
 FTS = table('moment_fts', column('rowid'), column('tokens'))
 
 
@@ -39,7 +39,7 @@ class MomentMemory:
         self.encoding = IndexEncoding(retry_seconds = options.retry_seconds)
 
     def _scope(self, *, session, scope: MemoryScope):
-        owned_role(session = session, scope = scope)
+        moment_role(session = session, scope = scope)
         return records(session = session, account_id = scope.account_id, viewer_id = scope.role_id, history = True)
 
     def _filtered(self, *, session, scope: MemoryScope, request: 'SearchRequest', excluded):

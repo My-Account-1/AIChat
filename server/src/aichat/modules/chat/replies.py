@@ -83,6 +83,12 @@ def character_context(*, context: dict) -> str:
         }[wake['kind']]
         if wake['kind'] == 'private_default' and not wake['followup']:
             activity += '请勿追问尚未得到回答的上一轮消息。'
+    group = context.get('group')
+    relationship = {} if group and group['shared'] else {
+        '对话者': snapshot['user'],
+        '添加时间': snapshot['added_at'],
+        '共同群聊数量': snapshot['common_group_count'],
+    }
     return json.dumps(
         obj = {
             '角色': {
@@ -91,10 +97,8 @@ def character_context(*, context: dict) -> str:
                 '曾用昵称': snapshot['aliases'],
                 '身份关联': snapshot['role_id'],
             },
-            '对话者': snapshot['user'],
-            '添加时间': snapshot['added_at'],
-            '共同群聊数量': snapshot['common_group_count'],
-            '当前场景': context.get('group') or '与用户私聊',
+            **relationship,
+            '当前场景': group or '与用户私聊',
             '本次唤醒': {'原因': activity, '先前意图': wake['intent']} if wake else None,
             '尚未发布的内部参考': context['unpublished_reference'],
         },
@@ -161,6 +165,7 @@ class ReplyEngine:
                     role_id = context['snapshot']['role_id'],
                     conversation_id = context['group']['id'] if context.get('group') else None,
                     include_dissolved = True,
+                    model_conversation_id = context['conversation_id'],
                 ),
                 budget = self.settings.memory.context_budget if budget is None else budget,
                 task_id = task_id,
@@ -193,6 +198,9 @@ class ReplyEngine:
                 },
             },
         ]
+        group = context.get('group')
+        if group and group['shared']:
+            local_tools = [tool for tool in local_tools if tool['function']['name'] != 'relationship']
         if recall.budget:
             local_tools.extend(MEMORY_TOOLS)
         tools = preparation_tools(
@@ -309,7 +317,7 @@ class ReplyEngine:
                 break
             for call in calls:
                 name = call['function']['name']
-                if name == 'relationship':
+                if name == 'relationship' and not (context.get('group') and context['group']['shared']):
                     result = {
                         'added_at': context['snapshot']['added_at'],
                         'common_group_count': context['snapshot']['common_group_count'],

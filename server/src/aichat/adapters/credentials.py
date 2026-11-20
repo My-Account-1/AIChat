@@ -37,7 +37,7 @@ class BoundKey:
     """一次调用选定的凭据及可写入账本的公开标识。"""
 
     group: str | None
-    source: Literal['account', 'default', 'unkeyed']
+    source: Literal['account', 'default', 'unkeyed', 'shared_index']
     key: str | None = field(repr = False)
 
     @property
@@ -72,6 +72,10 @@ class Credentials:
         if group in groups:
             return BoundKey(group = group, source = 'account', key = os.getenv(groups[group]) or None)
         return BoundKey(group = group, source = 'default', key = os.getenv(group) or None)
+
+    def shared_index(self) -> BoundKey:
+        group = self.settings.credentials.shared_index_key_env
+        return BoundKey(group = group, source = 'shared_index', key = (os.getenv(group) or None) if group else None)
 
     def catalog(self, *, account_id: str) -> Catalog:
         """只展示该账号已配置凭据的能力，以及无需凭据的本机服务。"""

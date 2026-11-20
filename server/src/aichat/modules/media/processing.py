@@ -23,13 +23,13 @@ from aichat.adapters.credentials import BoundKey, CredentialFailure, Credentials
 from aichat.adapters.media import MediaFailure, MediaGateway
 from aichat.config import PLAIN_FORMATS, ModelService, Settings
 from aichat.modules.accounts import AccountError
-from aichat.modules.chat.access import human_conversations, message_audience
+from aichat.modules.chat.access import message_audience
 from aichat.modules.chat.messages import message_payloads
 from aichat.modules.media.assets import Assets, sticker_event
 from aichat.modules.memory.text import HAN, terms
 from aichat.modules.sync import LiveSignals, emit
 from aichat.storage.media import Asset, IndexDirty, MediaCall, MediaNote, MessageAsset
-from aichat.storage.tables import Message
+from aichat.storage.tables import Conversation, ConversationKind, Message
 
 logger = logging.getLogger(__name__)
 PROVIDER_ERRORS = (httpx.HTTPError, MediaFailure, CredentialFailure, ValueError)
@@ -139,12 +139,19 @@ class MediaProcessor:
                 .where(MessageAsset.asset_id == asset_id)
             )
         )
-        shared = human_conversations(session = session, ids = {row.conversation_id for row in rows})
-        personal = [row for row in rows if row.conversation_id not in shared]
-        stickers = [row for row in rows if row.conversation_id in shared and row.kind == 'sticker']
+        kinds = dict(session.execute(statement = select(Conversation.id, Conversation.kind).where(
+            Conversation.id.in_({row.conversation_id for row in rows}),
+        )).all())
+        personal = [row for row in rows if kinds[row.conversation_id] in (ConversationKind.PRIVATE, ConversationKind.GROUP)]
+        stickers = [
+            row for row in rows
+            if row.kind == 'sticker' and kinds[row.conversation_id] in (ConversationKind.HUMAN, ConversationKind.SHARED)
+        ]
         if index:
             earliest = {}
-            for row in personal:
+            for row in rows:
+                if kinds[row.conversation_id] == ConversationKind.HUMAN:
+                    continue
                 earliest[row.conversation_id] = min(
                     earliest.get(row.conversation_id, row.seq), row.seq
                 )

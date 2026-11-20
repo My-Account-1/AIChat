@@ -26,6 +26,17 @@ class AccountError(Exception):
         self.status = status
 
 
+def store_avatar(*, session, avatar: str | None) -> str | None:
+    """多个身份使用同一张头像时复用头像正文。"""
+    if not avatar:
+        return None
+    avatar_id = hashlib.sha256(avatar.encode('ascii')).hexdigest()
+    if session.get(entity = SharedAvatar, ident = avatar_id) is None:
+        session.add(instance = SharedAvatar(id = avatar_id, data = avatar))
+        session.flush()
+    return avatar_id
+
+
 def password_hash(*, password: str, salt: bytes | None = None) -> str:
     """每个口令使用独立盐，服务器仅保存 scrypt 结果。"""
     actual_salt = salt or secrets.token_bytes(nbytes = 16)
@@ -142,14 +153,7 @@ class Accounts:
             for name, value in changes.items():
                 setattr(account, name, value)
             if 'avatar' in changes:
-                avatar = account.avatar
-                avatar_id = hashlib.sha256(avatar.encode('ascii')).hexdigest() if avatar else None
-                if avatar and session.scalar(statement = select(SharedAvatar.id).where(
-                    SharedAvatar.id == avatar_id,
-                )) is None:
-                    session.add(instance = SharedAvatar(id = avatar_id, data = avatar))
-                    session.flush()
-                account.avatar_id = avatar_id
+                account.avatar_id = store_avatar(session = session, avatar = account.avatar)
             value = profile(account)
             emit(
                 session = session,

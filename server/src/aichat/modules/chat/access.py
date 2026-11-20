@@ -103,12 +103,6 @@ def shared_roster(*, session: Session, group_id: str, with_profiles: bool = True
     return session.execute(statement = statement.options(load_only(*fields))).all()
 
 
-def human_conversations(*, session: Session, ids: set[str]) -> set[str]:
-    return set(session.scalars(statement = select(Conversation.id).where(
-        Conversation.id.in_(ids), Conversation.kind.in_((ConversationKind.HUMAN, ConversationKind.SHARED)),
-    )))
-
-
 def message_audience(*, session: Session, message: Message) -> tuple[str, ...]:
     """共享记录只投递给当前入口仍可见的成员。"""
     kind = session.get(entity = Conversation, ident = message.conversation_id).kind

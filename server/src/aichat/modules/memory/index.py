@@ -5,12 +5,12 @@ import json
 import time
 from datetime import datetime
 
-from sqlalchemy import delete, func, or_, select, text
+from sqlalchemy import case, delete, func, or_, select, text
 
 from aichat.adapters.dashscope import DashScope
 from aichat.config import MemoryOptions
 from aichat.modules.media.assets import attached, memory_body
-from aichat.modules.memory.encoding import IndexEncoding
+from aichat.modules.memory.encoding import SHARED_INDEX, IndexEncoding
 from aichat.modules.memory.text import (
     Segment,
     group_segments,
@@ -20,7 +20,7 @@ from aichat.modules.memory.text import (
     units,
 )
 from aichat.storage.database import Database
-from aichat.storage.groups import GroupBoundary
+from aichat.storage.groups import GroupBoundary, GroupMember
 from aichat.storage.media import IndexDirty
 from aichat.storage.memory import ChunkSource, IndexProgress, IndexVersion, MemoryText, SearchChunk
 from aichat.storage.tables import Conversation, ConversationKind, Message, Role
@@ -110,7 +110,7 @@ class MemoryIndex:
                 .outerjoin(Role, Role.id == Conversation.role_id)
                 .outerjoin(IndexProgress, IndexProgress.conversation_id == Conversation.id)
                 .where(
-                    or_(Conversation.kind == ConversationKind.GROUP, Role.state != 'revoked'),
+                    self._eligible(),
                     due,
                 )
                 .order_by(last_seq, Conversation.id)
@@ -246,24 +246,34 @@ class MemoryIndex:
         return True
 
     def _unencoded(self, *, limit: int, deferred: tuple[str, ...]) -> list[tuple[int, str, str]]:
+        payer = case((Conversation.kind == ConversationKind.SHARED, SHARED_INDEX), else_ = Conversation.account_id)
         with self.database.session() as session:
             return list(session.execute(
-                    statement = select(SearchChunk.id, SearchChunk.body, Conversation.account_id)
+                    statement = select(SearchChunk.id, SearchChunk.body, payer)
                     .join(Conversation, Conversation.id == SearchChunk.conversation_id)
                     .outerjoin(Role, Role.id == Conversation.role_id)
                     .where(
-                        or_(Conversation.kind == ConversationKind.GROUP, Role.state != 'revoked'),
+                        self._eligible(),
                         SearchChunk.vector.is_(None),
-                        Conversation.account_id.not_in(deferred),
+                        payer.not_in(deferred),
                     )
                     .order_by(SearchChunk.id)
                     .limit(limit)
             ))
 
+    def _eligible(self):
+        shared = select(GroupMember.role_id).where(GroupMember.group_id == Conversation.id).exists()
+        return or_(
+            Conversation.kind == ConversationKind.GROUP, Role.state != 'revoked',
+            (Conversation.kind == ConversationKind.SHARED) & shared,
+        )
+
     def _write_vectors(self, *, entries: list[tuple[int, str]], vectors: list[bytes]) -> None:
         with self.database.session(write = True) as session:
-            for (chunk_id, _), vector in zip(entries, vectors, strict = True):
-                session.get(entity = SearchChunk, ident = chunk_id).vector = vector
+            for (chunk_id, body), vector in zip(entries, vectors, strict = True):
+                row = session.get(entity = SearchChunk, ident = chunk_id)
+                if row is not None and row.body == body:
+                    row.vector = vector
 
     async def encode_once(self) -> bool:
         """补齐已分词片段的向量。"""

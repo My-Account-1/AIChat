@@ -88,7 +88,9 @@ async def update_role(
     value = await run_in_threadpool(
         service.characters.update, account_id = account_id, role_id = role_id, value = body
     )
-    service.signals.notify(account_id = account_id)
+    recipients = await run_in_threadpool(service.shared_groups.role_recipients, role_id = role_id)
+    for recipient in recipients | {account_id}:
+        service.signals.notify(account_id = recipient)
     return value
 
 
@@ -126,6 +128,9 @@ async def revoke(
     service.signals.set_typing(
         account_id = account_id, conversation_id = value['conversation_id'], active = False
     )
+    recipients = await run_in_threadpool(service.shared_groups.role_recipients, role_id = role_id)
+    for recipient in recipients:
+        service.signals.notify(account_id = recipient)
     return value
 
 

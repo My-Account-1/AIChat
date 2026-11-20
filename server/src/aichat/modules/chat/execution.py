@@ -107,9 +107,13 @@ class ReplyWorker:
                 if not self.store.permitted(task_id = task_id):
                     return
                 latest = self.store.context(task_id = task_id)
+                if latest['memory_revision'] != context['memory_revision']:
+                    continue
                 if latest['observed_until'] > context['observed_until']:
                     await self.merge(task_id = task_id, after = context['observed_until'])
                     latest = self.store.context(task_id = task_id)
+                    if latest['memory_revision'] != context['memory_revision']:
+                        continue
                     preparation = await self.engine.prepare(
                         task_id = task_id,
                         account_id = task.account_id,
@@ -118,11 +122,15 @@ class ReplyWorker:
                     )
                 if not self.store.permitted(task_id = task_id):
                     return
-                context = self.store.context(task_id = task_id)
+                latest = self.store.context(task_id = task_id)
+                if latest['memory_revision'] != context['memory_revision']:
+                    continue
+                context = latest
                 self.store.save_preparation(
                     task_id = task_id, generation = generation, preparation = preparation.text
                 )
-                self.store.freeze_reply(task_id = task_id, generation = generation, context = context)
+                if not self.store.freeze_reply(task_id = task_id, generation = generation, context = context):
+                    continue
                 if not group:
                     self.signals.set_typing(
                         account_id = task.account_id,
@@ -174,7 +182,7 @@ class ReplyWorker:
                     if result == 'reorganize':
                         reorganize = True
                         break
-                    self.signals.notify(account_id = task.account_id)
+                    self._notify(task)
                 if reorganize:
                     self.signals.set_typing(
                         account_id = task.account_id,
@@ -188,13 +196,20 @@ class ReplyWorker:
         except CredentialFailure as error:
             self.store.fail(task_id = task_id, error = error.reason, public_error = str(error))
         except ModelFailure as error:
-            self.store.fail(task_id = task_id, error = str(error))
+            self.store.fail(task_id = task_id, error = str(error), public_error = str(error))
         except asyncio.CancelledError:
             raise
         except Exception:
             self.store.fail(task_id = task_id, error = '内部执行失败')
             raise
         finally:
+            self._notify(task)
             self.signals.set_typing(
                 account_id = task.account_id, conversation_id = task.conversation_id, active = False
             )
+
+    def _notify(self, task) -> None:
+        for account_id in self.store.chat.recipients(
+            account_id = task.account_id, conversation_id = task.conversation_id,
+        ):
+            self.signals.notify(account_id = account_id)

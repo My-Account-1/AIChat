@@ -14,6 +14,7 @@ from aichat.modules.moments.access import freeze_on_loss
 from aichat.modules.activity.schedule import cancel_wakes
 from aichat.modules.sync import emit
 from aichat.storage.groups import GroupBoundary, GroupInput, GroupMember, GroupName, GroupRoom
+from aichat.storage.shared_groups import SharedMember
 from aichat.storage.tables import (
     OPEN_REPLY_STATES,
     Account,
@@ -66,8 +67,12 @@ def shared_groups(*, session: Session, role_id: str) -> list[dict]:
 
 def model_roster(*, session: Session, room: GroupRoom, account_id: str) -> list[dict]:
     """只提供群内名称和稳定身份供模型使用。"""
-    user = session.get(entity = Account, ident = account_id)
-    return [{'id': user.id, 'name': room.user_nickname or user.nickname, 'kind': 'user'}] + [
+    if room.shared:
+        humans = shared_names(session = session, group_id = room.id)
+    else:
+        user = session.get(entity = Account, ident = account_id)
+        humans = {user.id: room.user_nickname or user.nickname}
+    return [{'id': key, 'name': name, 'kind': 'user'} for key, name in humans.items()] + [
         {
             'id': role.id,
             'name': member.nickname or role.config['nickname'],
@@ -75,6 +80,13 @@ def model_roster(*, session: Session, room: GroupRoom, account_id: str) -> list[
         }
         for member, role in members(session = session, group_id = room.id)
     ]
+
+
+def shared_names(*, session: Session, group_id: str) -> dict[str, str]:
+    rows = session.execute(statement = select(Account.id, Account.nickname, SharedMember.nickname).join(
+        SharedMember, SharedMember.account_id == Account.id,
+    ).where(SharedMember.group_id == group_id, SharedMember.cutoff.is_(None)))
+    return {identity: nickname or name for identity, name, nickname in rows}
 
 
 def group_payload(*, session: Session, room: GroupRoom) -> dict:
@@ -131,6 +143,7 @@ def enter(*, session: Session, room: GroupRoom, role_id: str, sequence: int) -> 
 def leave(*, session: Session, member: GroupMember, sequence: int) -> None:
     """离开与冻结在同一事务，重入仅开放历史，旧输入归属不复活。"""
     member.active = False
+    member.failed_task_id = None
     member.history_until = sequence
     member.history_at = datetime.now(tz = UTC).isoformat()
     if sequence and session.get(entity = GroupBoundary, ident = (member.group_id, sequence)) is None:
@@ -151,8 +164,11 @@ def leave(*, session: Session, member: GroupMember, sequence: int) -> None:
 def remove_revoked(*, session: Session, role: Role) -> None:
     for member in list(
         session.scalars(
-            statement = select(GroupMember).where(
-                GroupMember.role_id == role.id, GroupMember.active.is_(True)
+            statement = select(GroupMember).join(
+                Conversation, Conversation.id == GroupMember.group_id,
+            ).where(
+                GroupMember.role_id == role.id, GroupMember.active.is_(True),
+                Conversation.kind == ConversationKind.GROUP,
             )
         )
     ):
@@ -177,7 +193,8 @@ class Groups:
         room = session.scalar(
             statement = select(GroupRoom)
             .join(Conversation, Conversation.id == GroupRoom.id)
-            .where(GroupRoom.id == group_id, Conversation.account_id == account_id)
+            .where(GroupRoom.id == group_id, Conversation.account_id == account_id,
+                   Conversation.kind == ConversationKind.GROUP)
         )
         if room is None or room.state == 'dissolved':
             raise AccountError(message = '群聊不存在', status = 404)

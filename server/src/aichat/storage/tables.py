@@ -89,6 +89,8 @@ class Role(Base):
     conversation_id: Mapped[str] = mapped_column(unique = True)
     config: Mapped[dict] = mapped_column(JSON)
     remark: Mapped[str] = mapped_column(default = '')
+    avatar_id: Mapped[str | None] = mapped_column(ForeignKey('shared_avatars.id'))
+    memory_revision: Mapped[int] = mapped_column(default = 0)
     state: Mapped[str] = mapped_column(default = 'active')
     added_at: Mapped[str]
     revoked_at: Mapped[str | None]
@@ -173,6 +175,7 @@ class ReplyTask(Base):
     input_until: Mapped[int] = mapped_column(default = 0)
     observed_until: Mapped[int] = mapped_column(default = 0)
     protect_first: Mapped[bool] = mapped_column(default = False)
+    manual_retry: Mapped[bool] = mapped_column(default = False)
     wake_id: Mapped[str | None]
     autonomous: Mapped[bool | None]
     scene: Mapped[str | None]

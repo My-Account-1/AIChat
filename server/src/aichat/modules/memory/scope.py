@@ -7,7 +7,10 @@ from sqlalchemy.orm import Session
 
 from aichat.modules.accounts import AccountError
 from aichat.storage.groups import GroupMember, GroupRoom
-from aichat.storage.tables import Conversation, Message, Role
+from aichat.storage.memory import MemorySourceSetting
+from aichat.storage.tables import Conversation, ConversationKind, Message, Role
+
+MOMENTS = 'moments'
 
 
 @dataclass(frozen = True)
@@ -18,6 +21,7 @@ class MemoryScope:
     role_id: str
     conversation_id: str | None = None
     include_dissolved: bool = False
+    model_conversation_id: str | None = None
 
 
 @dataclass(frozen = True)
@@ -29,6 +33,7 @@ class Access:
     room: GroupRoom | None = None
     cutoff: int | None = None
     cutoff_time: str | None = None
+    shared: bool = False
 
     def messages(self):
         query = select(Message).where(Message.conversation_id == self.conversation_id)
@@ -48,52 +53,100 @@ def owned_role(*, session: Session, scope: MemoryScope) -> Role:
     return role
 
 
+def cross_allowed(*, session: Session, role_id: str, source_id: str, shared: bool) -> bool:
+    row = session.get(entity = MemorySourceSetting, ident = (role_id, source_id))
+    return row.allowed if row else not shared
+
+
+def authorize_source(*, session: Session, scope: MemoryScope, role: Role, source_id: str, shared: bool) -> None:
+    """模型按实际执行会话选择来源，角色创建者仍可在记忆页管理所有来源。"""
+    current = scope.model_conversation_id
+    if current is None:
+        return
+    if current != role.conversation_id:
+        room = session.get(entity = GroupRoom, ident = current)
+        member = session.get(entity = GroupMember, ident = (current, role.id))
+        if room is None or room.state != 'active' or member is None or not member.active:
+            raise AccountError(message = '找不到该记忆来源', status = 404)
+        if current != source_id and room.shared and (shared or not member.allow_personal_memory):
+            raise AccountError(message = '找不到该记忆来源', status = 404)
+    if source_id != current and not cross_allowed(
+        session = session, role_id = role.id, source_id = source_id, shared = shared,
+    ):
+        raise AccountError(message = '找不到该记忆来源', status = 404)
+
+
+def moment_role(*, session: Session, scope: MemoryScope) -> Role:
+    role = owned_role(session = session, scope = scope)
+    authorize_source(session = session, scope = scope, role = role, source_id = MOMENTS, shared = False)
+    return role
+
+
 def access(*, session: Session, scope: MemoryScope) -> Access:
     role = owned_role(session = session, scope = scope)
     conversation_id = scope.conversation_id or role.conversation_id
     if conversation_id == role.conversation_id:
+        authorize_source(
+            session = session, scope = scope, role = role, source_id = conversation_id, shared = False,
+        )
         return Access(role = role, conversation_id = conversation_id)
     match = session.execute(
-        statement = select(GroupRoom, GroupMember)
+        statement = select(GroupRoom, GroupMember, Conversation.kind)
         .join(GroupMember, GroupMember.group_id == GroupRoom.id)
         .join(Conversation, Conversation.id == GroupRoom.id)
         .where(
             GroupRoom.id == conversation_id,
             GroupMember.role_id == role.id,
-            Conversation.account_id == scope.account_id,
         )
     ).one_or_none()
-    if match is None or (match[0].state == 'dissolved' and not scope.include_dissolved):
+    if match is None:
         raise AccountError(message = '找不到该记忆来源', status = 404)
-    room, member = match
+    room, member, kind = match
+    shared = kind == ConversationKind.SHARED
+    if room.state == 'dissolved' and not (shared or scope.include_dissolved):
+        raise AccountError(message = '找不到该记忆来源', status = 404)
+    authorize_source(session = session, scope = scope, role = role, source_id = room.id, shared = shared)
     return Access(
         role = role,
         conversation_id = room.id,
         room = room,
         cutoff = member.history_until,
         cutoff_time = member.history_at,
+        shared = shared,
     )
 
 
 def sources(*, session: Session, scope: MemoryScope) -> list[dict]:
     role = owned_role(session = session, scope = scope)
     query = (
-        select(GroupRoom, GroupMember)
+        select(GroupRoom, GroupMember, Conversation.kind)
         .join(GroupMember, GroupMember.group_id == GroupRoom.id)
         .join(Conversation, Conversation.id == GroupRoom.id)
-        .where(GroupMember.role_id == role.id, Conversation.account_id == scope.account_id)
+        .where(GroupMember.role_id == role.id)
         .order_by(GroupRoom.created_at.desc())
     )
     if not scope.include_dissolved:
-        query = query.where(GroupRoom.state != 'dissolved')
-    return [
-        {'id': role.conversation_id, 'title': '私聊', 'source': 'private_chat', 'state': role.state}
+        query = query.where((GroupRoom.state != 'dissolved') | (Conversation.kind == ConversationKind.SHARED))
+    values = [
+        {'id': role.conversation_id, 'title': '私聊', 'source': 'private_chat', 'state': role.state},
+        {'id': MOMENTS, 'title': '朋友圈', 'source': MOMENTS, 'state': 'active'},
     ] + [
         {
             'id': room.id,
             'title': room.title,
-            'source': 'group_chat',
-            'state': room.state if member.active else 'left',
+            'source': 'shared_chat' if kind == ConversationKind.SHARED else 'group_chat',
+            'state': room.state if member.active or room.state == 'dissolved' else 'left',
         }
-        for room, member in session.execute(statement = query)
+        for room, member, kind in session.execute(statement = query)
     ]
+    result = []
+    for value in values:
+        shared = value['source'] == 'shared_chat'
+        try:
+            authorize_source(session = session, scope = scope, role = role, source_id = value['id'], shared = shared)
+        except AccountError:
+            continue
+        result.append(value | {
+            'cross_allowed': cross_allowed(session = session, role_id = role.id, source_id = value['id'], shared = shared),
+        })
+    return result

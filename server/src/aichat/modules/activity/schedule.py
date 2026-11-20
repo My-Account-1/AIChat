@@ -213,6 +213,7 @@ class ActivitySchedule:
                 ~work.exists(),
                 select(GroupMember.role_id).where(
                     GroupMember.group_id == GroupRoom.id, GroupMember.active.is_(True),
+                    GroupMember.allow_autonomy.is_(True),
                 ).exists(),
             ),
         )
@@ -245,7 +246,8 @@ class ActivitySchedule:
                     continue
                 session.add(
                     instance = ReplyTask(
-                        id = str(uuid4()), account_id = wake.account_id, role_id = role_id,
+                        id = str(uuid4()), account_id = session.get(entity = Role, ident = role_id).account_id,
+                        role_id = role_id,
                         conversation_id = wake.conversation_id, wake_id = wake.id,
                         status = 'queued', created_at = now,
                     ),
@@ -268,12 +270,13 @@ class ActivitySchedule:
             roles = list(session.scalars(
                 statement = select(GroupMember.role_id).where(
                     GroupMember.group_id == room.id, GroupMember.active.is_(True),
+                    GroupMember.allow_autonomy.is_(True),
                 ).order_by(GroupMember.role_id),
             ))
             candidates = random.sample(population = roles, k = min(len(roles), self.options.group_candidates))
         while candidates:
             member = session.get(entity = GroupMember, ident = (room.id, candidates[0]))
-            if member.active:
+            if member.active and member.allow_autonomy:
                 wake.decision = {'kind': 'group_default', 'after': seq, 'candidates': candidates}
                 return candidates[0]
             candidates = candidates[1:]
@@ -324,7 +327,8 @@ class ActivitySchedule:
             direct = any(sender == 'user' for sender, _ in inputs)
         else:
             direct = user is not None and user.handled_by is None
-        if direct or (inputs and user is not None and now - user.received_at <= self.participation_seconds):
+        if task.manual_retry or direct or (inputs and user is not None and now - user.received_at <= self.participation_seconds):
+            task.manual_retry = False
             if wake and wake.status == 'scheduled':
                 wake.status = 'cancelled'
             task.wake_id = None
@@ -337,8 +341,14 @@ class ActivitySchedule:
         if not (wake or inputs or task.config_snapshot):
             task.status = 'paused'
             return False
-        if room and not room.allow_autonomy:
-            return False
+        if room:
+            member = session.get(entity = GroupMember, ident = (room.id, role.id))
+            if not (room.allow_autonomy and member.allow_autonomy):
+                if room.shared:
+                    task.status = 'paused'
+                    if wake and wake.role_id is None and wake.status == 'scheduled':
+                        self._advance_probe(wake = wake, now = now, spoke = False)
+                return False
         kind = wake.decision['kind'] if wake else ''
         if wake and room and kind == 'group_default':
             seq, _ = self._group_last(session = session, group_id = room.id)
@@ -439,6 +449,11 @@ class ActivitySchedule:
             return
         scene = task.scene
         cancel_wakes(session = session, conversation_id = task.conversation_id, role_id = task.role_id)
+        if scene == 'group':
+            room = session.get(entity = GroupRoom, ident = task.conversation_id)
+            member = session.get(entity = GroupMember, ident = (room.id, task.role_id))
+            if room.shared and not (room.allow_autonomy and member.allow_autonomy):
+                return
         kind = decision['kind']
         when = now + decision['delay_seconds'] if kind != 'end' and decision.get('delay_seconds') else None
         if scene == 'private' and kind == 'end' and task.config_snapshot['role'].get('proactive_private'):

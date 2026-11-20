@@ -12,8 +12,8 @@ from aichat.config import GroupOptions
 from aichat.modules.chat.messages import directed_targets, read_links
 from aichat.modules.groups.relations import members
 from aichat.storage.database import Database
-from aichat.storage.groups import GroupInput, GroupRoom
-from aichat.storage.tables import OPEN_REPLY_STATES, Conversation, Message, ReplyTask
+from aichat.storage.groups import GroupInput, GroupMember, GroupRoom
+from aichat.storage.tables import OPEN_REPLY_STATES, Message, ReplyTask, Role
 
 
 def inbox(*, group_id: str, role_id: str):
@@ -40,11 +40,11 @@ def ensure_group_task(*, session: Session, group_id: str, role_id: str) -> None:
         )
     )
     if existing is None:
-        conversation = session.get(entity = Conversation, ident = group_id)
+        role = session.get(entity = Role, ident = role_id)
         session.add(
             instance = ReplyTask(
                 id = str(uuid4()),
-                account_id = conversation.account_id,
+                account_id = role.account_id,
                 role_id = role_id,
                 conversation_id = group_id,
                 created_at = time.time(),
@@ -60,6 +60,9 @@ class Events:
     rows: list[Message]
     targets: dict[str, set[str]]
     eligible: list[Message]
+
+    def points_to(self, *, row: Message, role: Role, allow_direct: bool) -> bool:
+        return role.id in self.targets[row.id] and (allow_direct or row.sender_id == role.account_id)
 
 
 class GroupRouter:
@@ -136,8 +139,10 @@ class GroupRouter:
     def interrupted(self, *, session: Session, group_id: str, role_id: str, after: int) -> bool:
         """只由指向该角色的真实关系中断当前生成轮次。"""
         events = self._events(session = session, group_id = group_id, after = after, limit = None)
+        role = session.get(entity = Role, ident = role_id)
+        member = session.get(entity = GroupMember, ident = (group_id, role_id))
         return any(
-            row.sender_id != role_id and role_id in events.targets[row.id]
+            row.sender_id != role_id and events.points_to(row = row, role = role, allow_direct = member.allow_direct)
             for row in events.eligible
         )
 
@@ -175,6 +180,10 @@ class GroupRouter:
             now = time.time()
             if now < self._deadline(rows = batch):
                 return
+            recent_human = room.shared and session.scalar(statement = select(Message.id).where(
+                Message.conversation_id == group_id, Message.sender_kind == 'user',
+                Message.received_at > now - self.options.participation_seconds,
+            ).limit(1)) is not None
             assigned = set()
             peripherals = []
             participants = []
@@ -192,7 +201,12 @@ class GroupRouter:
                     for row in batch
                     if row.seq > member.joined_after and row.sender_id != role.id
                 ]
-                explicit = [row for row in usable if role.id in events.targets[row.id]]
+                if room.shared and not recent_human and not (room.allow_autonomy and member.allow_autonomy):
+                    usable = [row for row in usable if row.sender_kind == 'user']
+                explicit = [
+                    row for row in usable
+                    if events.points_to(row = row, role = role, allow_direct = member.allow_direct)
+                ]
                 ordinary = usable
                 if explicit:
                     participants.append((role.id, ordinary, explicit, 1))
