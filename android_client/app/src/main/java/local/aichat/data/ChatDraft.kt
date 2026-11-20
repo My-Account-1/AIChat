@@ -9,7 +9,12 @@ data class ChatDraft(
     val reference: String? = null,
     val mentions: List<DraftMention> = emptyList(),
     val referencePreview: ReferencePreview? = null,
+    val updatedAt: Long = 0L,
 ) {
+    val isEmpty get() = text.isEmpty() && reference == null
+
+    fun touched(): ChatDraft = if (isEmpty) ChatDraft() else copy(updatedAt = System.currentTimeMillis())
+
     fun startsMention(value: String, at: Int): Boolean =
         value.getOrNull(at) == '@' && text.getOrNull(at) != '@'
 
@@ -63,6 +68,7 @@ data class ChatDraft(
         return JSONObject()
             .put("reference", reference ?: JSONObject.NULL)
             .put("reference_preview", referencePreview?.json() ?: JSONObject.NULL)
+            .put("updated_at", updatedAt)
             .put("mentions", JSONArray(values))
     }
 
@@ -74,6 +80,7 @@ data class ChatDraft(
                 text = text,
                 reference = links.optionalString("reference"),
                 referencePreview = links.optJSONObject("reference_preview")?.let(ReferencePreview::from),
+                updatedAt = links.optLong("updated_at"),
                 mentions =
                     List(mentions.length()) { index ->
                         val value = mentions.getJSONObject(index)

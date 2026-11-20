@@ -1,6 +1,7 @@
 package local.aichat.feature.groups
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -9,9 +10,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlin.math.ceil
 import kotlinx.coroutines.delay
@@ -114,14 +118,43 @@ internal fun SharedGroupSettings(
 ) {
     val me = group.members.firstOrNull { it.id == state.profile?.id }
     val owner = me?.id == group.ownerId
+    val preview = remember(group, me) { group.orderedMembers(me?.id) }
     var leaving by rememberSaveable { mutableStateOf(false) }
     var confirmation by remember(group.membershipId, owner, group.active) { mutableStateOf<JSONObject?>(null) }
     Header(title = "群聊信息", back = back)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        Spacer(Modifier.height(10.dp))
-        SettingRow(title = "查找聊天记录", click = search)
         SettingRow(title = "群成员", value = group.members.size.toString(), click = members)
-        if (group.active) SettingRow(title = "邀请好友", click = invite)
+        Row(
+            Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+        ) {
+            val visible = if (group.active) 4 else 5
+            preview.take(visible).forEach { member ->
+                key(member.id) {
+                    Column(
+                        Modifier.weight(1f).clickable(onClick = members).padding(vertical = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Avatar(size = 40, imageData = sharedAvatarData(group.id, member.avatarId, state.connected, model))
+                        Text(
+                            member.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
+            if (group.active) Column(
+                Modifier.weight(1f).clickable(onClick = invite).padding(vertical = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Outlined.Add, contentDescription = null)
+                }
+                Text("邀请好友", Modifier.padding(vertical = 4.dp), style = MaterialTheme.typography.bodySmall)
+            }
+            repeat(visible - group.members.size.coerceAtMost(visible)) { Spacer(Modifier.weight(1f)) }
+        }
         if (group.active) SettingRow(
             title = "群内 AI", value = group.members.count { it.isRole }.toString(), click = roles,
         )
@@ -144,6 +177,8 @@ internal fun SharedGroupSettings(
                 change = { model.editShared(group, "allow_autonomy", it) },
             )
         }
+        Spacer(Modifier.height(10.dp))
+        SettingRow(title = "查找聊天记录", click = search)
         if (group.active && me != null) {
             Spacer(Modifier.height(10.dp))
             TextButton(

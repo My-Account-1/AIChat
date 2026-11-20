@@ -31,6 +31,7 @@ class ApiException(val status: Int, message: String) : IOException(message)
 class RemoteApi {
     private val client =
         OkHttpClient.Builder()
+            .followRedirects(false)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .callTimeout(40, TimeUnit.SECONDS)
@@ -50,7 +51,7 @@ class RemoteApi {
         method: String = "GET",
         body: JSONObject? = null,
     ): JSONObject {
-        val builder = Request.Builder().url(address + path)
+        val builder = Request.Builder().url(serverAddress(address) + path)
         if (token != null) builder.header("Authorization", "Bearer $token")
         if (method != "GET")
             builder.method(
@@ -66,7 +67,7 @@ class RemoteApi {
 
     fun upload(session: Session, id: String, kind: String, input: MediaInput): JSONObject {
         val url =
-            (session.address + "/v1/assets/$id")
+            (serverAddress(session.address) + "/v1/assets/$id")
                 .toHttpUrl()
                 .newBuilder()
                 .addQueryParameter("kind", kind)
@@ -99,7 +100,7 @@ class RemoteApi {
     suspend fun download(session: Session, id: String, save: (InputStream) -> Unit) {
         val request =
             Request.Builder()
-                .url(session.address + "/v1/assets/$id")
+                .url(serverAddress(session.address) + "/v1/assets/$id")
                 .header("Authorization", "Bearer ${session.token}")
                 .build()
         suspendCancellableCoroutine { continuation ->
@@ -141,7 +142,7 @@ class RemoteApi {
     }
 
     fun changes(session: Session) = callbackFlow {
-        val address = session.address.replaceFirst("http", "ws")
+        val address = serverAddress(session.address).replaceFirst("http", "ws")
         val socket =
             liveClient.newWebSocket(
                 Request.Builder()

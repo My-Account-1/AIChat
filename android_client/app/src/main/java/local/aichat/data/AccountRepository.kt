@@ -1,8 +1,6 @@
 package local.aichat.data
 
 import java.io.IOException
-import java.net.URI
-import java.net.URISyntaxException
 import org.json.JSONObject
 
 private const val ProtocolVersion = 1
@@ -16,26 +14,11 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
     fun cached(): CachedAccount? = session?.let(local::cache)
 
     fun selectServer(input: String) {
-        val uri =
-            try {
-                URI(input.trim().trimEnd('/'))
-            } catch (error: URISyntaxException) {
-                throw IllegalArgumentException("请输入完整的服务器地址", error)
-            }
-        require(
-            uri.scheme in listOf("http", "https") &&
-                uri.host != null &&
-                uri.userInfo == null &&
-                uri.query == null &&
-                uri.fragment == null
-        ) {
-            "请输入完整的服务器地址"
-        }
-        val address = uri.toString()
-        val previous = local.session(serverId = serverId(address))
+        val address = serverAddress(input)
+        val previous = local.session(serverId = serverId(address))?.takeIf { it.address == address }
         local.address = address
         local.clearActive()
-        session = previous?.copy(address = address)
+        session = previous
         session?.let(local::saveSession)
     }
 

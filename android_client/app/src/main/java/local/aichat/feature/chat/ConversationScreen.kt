@@ -11,7 +11,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -26,6 +25,7 @@ import java.time.Duration
 import java.time.OffsetDateTime
 import java.time.ZoneId
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collect
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.data.ChatDraft
@@ -104,6 +104,7 @@ internal fun ConversationPage(
     profile: () -> Unit,
     search: (() -> Unit)? = null,
     initialMessageId: String? = null,
+    initialScrollOffset: Int = 0,
     memberProfile: (String) -> Unit = {},
     paging: ChatPaging? = null,
 ) {
@@ -120,11 +121,16 @@ internal fun ConversationPage(
     val people = remember(shared) { shared?.members.orEmpty().associateBy { it.id } }
     val contacts = remember(state.chat.contacts) { state.chat.contacts.associateBy { it.id } }
     val accountId = state.profile?.id
-    val mentionOptions = remember(group, participants, people, contacts, accountId) {
+    val mentionOptions = remember(group, participants, shared, contacts, friends, accountId) {
         if (group != null) participants.map {
             MentionOption(it.id, group.groupName(it), it.avatar, listOf(it.nickname, it.remark))
-        } else people.values.filter { it.id != accountId }.map {
-            MentionOption(it.id, it.displayName, it.person.avatar, listOf(it.person.nickname, contacts[it.id]?.remark.orEmpty()))
+        } else shared?.orderedMembers(accountId).orEmpty().filter { it.id != accountId }.map {
+            MentionOption(
+                id = it.id, name = it.displayName, avatar = null,
+                aliases = listOf(it.person.nickname, contacts[it.id]?.remark.orEmpty(), friends[it.id]?.remark.orEmpty()),
+                detail = if (it.isRole) "AI 角色" else null,
+                avatarId = it.avatarId,
+            )
         }
     }
     val participantIds = remember(mentionOptions) { mentionOptions.mapTo(hashSetOf()) { it.id } }
@@ -147,6 +153,8 @@ internal fun ConversationPage(
     var previewAsset by remember(conversationId) { mutableStateOf<MediaAsset?>(null) }
     val playback = rememberVoicePlayback()
     var actionMessage by remember { mutableStateOf<ChatMessage?>(null) }
+    var failedMessage by remember { mutableStateOf<ChatMessage?>(null) }
+    var submitting by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val fieldFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
@@ -207,7 +215,7 @@ internal fun ConversationPage(
         }
     val initialIndex = messageIndex[initialMessageId] ?: -1
     val list = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex.coerceAtLeast(0))
-    var pendingAnchor by rememberSaveable(conversationId, initialMessageId) {
+    var pendingAnchor by remember(conversationId, initialMessageId) {
         mutableStateOf(initialMessageId != null)
     }
     var latestId by remember { mutableStateOf(displayed.firstOrNull()?.id) }
@@ -237,8 +245,13 @@ internal fun ConversationPage(
         if (position != null) scope.launch { list.scrollToItem(position) }
         else paging?.locate?.invoke(id)
     }
+    val latestPaging by rememberUpdatedState(paging)
+    val publishedIds by rememberUpdatedState(remember(paging?.messages) {
+        paging?.messages.orEmpty().mapTo(hashSetOf(), ChatMessage::id)
+    })
     fun send(asset: MediaAsset? = null) {
         val consumeDraft = asset == null
+        if (consumeDraft && submitting) return
         val value = if (consumeDraft) draft else ChatDraft()
         val links =
             MessageLinks(
@@ -247,18 +260,25 @@ internal fun ConversationPage(
                 asset = asset,
                 referencePreview = value.referencePreview,
             )
-        followSentMessage = true
-        if (paging?.newer == true) {
-            paging.latest()
-        }
+        if (consumeDraft) submitting = true
         model.send(
             conversationId, value.text, links,
             consumeDraft = consumeDraft, membershipId = shared?.membershipId,
+            originalDraft = value.takeIf { consumeDraft },
+            enqueued = { saved ->
+                if (consumeDraft) {
+                    submitting = false
+                    if (saved && draft == value) {
+                        draft = ChatDraft()
+                        editor = TextFieldValue()
+                    }
+                }
+                if (saved) {
+                    followSentMessage = true
+                    latestPaging?.takeIf { it.newer }?.latest?.invoke()
+                }
+            },
         )
-        if (consumeDraft) {
-            draft = ChatDraft()
-            editor = TextFieldValue()
-        }
     }
     fun upload(kind: String, source: () -> MediaInput, settled: (Boolean) -> Unit = {}) {
         model.uploadMedia(kind, source, settled = settled) { asset ->
@@ -278,8 +298,24 @@ internal fun ConversationPage(
     BackHandler(enabled = mediaPanel != null && target.state == "active") { mediaPanel = null }
     LaunchedEffect(initialIndex) {
         if (pendingAnchor && initialIndex >= 0) {
-            list.scrollToItem(initialIndex)
+            list.scrollToItem(initialIndex, initialScrollOffset)
             pendingAnchor = false
+        }
+    }
+    LaunchedEffect(list, pendingAnchor) {
+        if (!pendingAnchor && paging != null) snapshotFlow {
+            val atLatest = latestPaging?.newer == false && !list.canScrollBackward
+            val position = list.layoutInfo.visibleItemsInfo.firstOrNull { item ->
+                item.key in publishedIds
+            }
+            when {
+                atLatest -> null to 0
+                position == null -> null
+                position.index == list.firstVisibleItemIndex -> position.key as String to list.firstVisibleItemScrollOffset
+                else -> position.key as String to 0
+            }
+        }.collect { position ->
+            if (position != null) latestPaging?.capturePosition?.invoke(position.first, position.second)
         }
     }
     LaunchedEffect(displayed.firstOrNull()?.id) {
@@ -446,7 +482,10 @@ internal fun ConversationPage(
                         },
                         mentionActor = if (target.state == "active" && mentionTarget != null)
                             ({ mention(mentionTarget) }) else null,
-                        retry = if (target.state == "active") ({ model.retryMessage(message.id, shared?.membershipId) }) else null,
+                        retry = if (target.state == "active") ({
+                            if (message.originalDraft == null) model.retryMessage(message.id, shared?.membershipId)
+                            else failedMessage = message
+                        }) else null,
                         attachment =
                             message.links.asset?.let { asset ->
                                 { ChatAttachment(message.id, asset, model, playback) { previewAsset = it } }
@@ -458,22 +497,8 @@ internal fun ConversationPage(
                 TextButton(onClick = paging.loadOlder, enabled = !paging.loading) { Text("加载更早消息") }
             }
         }
-        summary?.replyFailures.orEmpty().forEach { failure ->
-            Row(
-                Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "${name(failure.roleId, failure.name)} · ${failure.text}",
-                    modifier = Modifier.weight(1f).padding(vertical = 8.dp),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                if (failure.retry) TextButton(
-                    onClick = { model.retryReply(conversationId, failure.roleId) },
-                    enabled = !state.busy,
-                ) { Text("重试") }
-            }
+        GroupReplyStatus(summary?.replyFailures.orEmpty(), state.busy, ::name) {
+            model.retryReply(conversationId, it)
         }
         summary?.replyError?.let { error ->
             Row(
@@ -583,6 +608,30 @@ internal fun ConversationPage(
             select = {
                 mention(it)
                 mentionPicker = false
+            },
+            avatarData = { person ->
+                if (shared != null) sharedAvatarData(shared.id, person.avatarId, state.connected, model)
+                else person.avatar
+            },
+        )
+    }
+    failedMessage?.let { message ->
+        FailedTextActions(
+            hasDraft = !draft.isEmpty,
+            dismiss = { failedMessage = null },
+            retry = {
+                failedMessage = null
+                model.retryMessage(message.id, shared?.membershipId)
+            },
+            restore = {
+                failedMessage = null
+                model.restoreMessageDraft(message) { restored ->
+                    draft = restored
+                    editor = TextFieldValue(restored.text, TextRange(restored.text.length))
+                    voiceMode = false
+                    mediaPanel = null
+                    focusComposer = true
+                }
             },
         )
     }

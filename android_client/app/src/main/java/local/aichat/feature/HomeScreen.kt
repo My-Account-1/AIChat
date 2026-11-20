@@ -1,5 +1,8 @@
 package local.aichat.feature
 
+import java.time.Instant
+import java.time.OffsetDateTime
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -159,13 +162,25 @@ internal fun HomePage(
             val failedConversations =
                 state.chat.outbox.filter { it.status == "failed" }.map { it.conversationId }.toSet()
             val pendingConversations = state.chat.outbox.map { it.conversationId }.toSet()
+            val localActivity = state.chat.outbox.groupBy { it.conversationId }.mapValues { (_, rows) ->
+                rows.maxOf { OffsetDateTime.parse(it.createdAt).toInstant() }
+            }
+            fun activity(id: String, lastAt: String, active: Boolean): Instant {
+                val last = OffsetDateTime.parse(lastAt).toInstant()
+                if (!active) return last
+                return maxOf(
+                    last,
+                    localActivity[id] ?: Instant.EPOCH,
+                    Instant.ofEpochMilli(state.chat.drafts[id]?.updatedAt ?: 0L),
+                )
+            }
             val conversations =
                 state.chat.visibleConversations
                     .filter {
                         it.id in groups || it.id in sharedGroups || it.lastSeq > 0 || it.state == "inactive" ||
                             it.id in state.chat.drafts || it.id in pendingConversations
                     }
-                    .sortedByDescending { it.lastAt }
+                    .sortedByDescending { activity(it.id, it.lastAt, it.state == "active") }
             val direct = state.chat.contacts.filter { it.visible }.associateBy { it.conversationId }
             if (conversations.isEmpty()) EmptyFriends(add = add)
             else
@@ -177,6 +192,14 @@ internal fun HomePage(
                         val human = direct[conversation.id]
                         val title = group?.title ?: shared?.title ?: friend?.displayName ?: human?.displayName ?: return@items
                         val muted = conversation.id in state.alerts.muted
+                        val preview = if ((group != null || shared != null) && conversation.lastSenderName != null) {
+                            val sender = conversation.lastSenderId
+                            val name = if (sender == state.profile?.id) "我"
+                            else friends[sender]?.remark.orEmpty().ifBlank {
+                                state.chat.contacts.firstOrNull { it.id == sender }?.remark.orEmpty()
+                            }.ifBlank { conversation.lastSenderName }
+                            "$name：${conversation.lastText}"
+                        } else conversation.lastText
                         Row(
                             modifier =
                                 Modifier.fillMaxWidth()
@@ -225,7 +248,7 @@ internal fun HomePage(
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        messageTime(conversation.lastAt),
+                                        messageTime(activity(conversation.id, conversation.lastAt, conversation.state == "active").toString()),
                                         modifier = Modifier.padding(start = 8.dp),
                                         fontSize = 11.sp,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -241,11 +264,12 @@ internal fun HomePage(
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
                                         text = buildAnnotatedString {
+                                            if (muted && conversation.unread > 0) append("[${conversation.unread}条] ")
                                             when {
                                                 conversation.state in listOf("removed", "archived") ->
-                                                    append("[只读] ${conversation.lastText}")
+                                                    append("[只读] $preview")
                                                 conversation.state == "inactive" ->
-                                                    append("[已停用] ${conversation.lastText}")
+                                                    append("[已停用] $preview")
                                                 draftText != null -> {
                                                     withStyle(SpanStyle(color = colors.error)) { append("[草稿] ") }
                                                     append(draftText)
@@ -254,7 +278,7 @@ internal fun HomePage(
                                                     append("[发送失败]")
                                                 }
                                                 pending -> append("[待发送]")
-                                                else -> append(conversation.lastText)
+                                                else -> append(preview)
                                             }
                                         },
                                         modifier = Modifier.weight(1f),

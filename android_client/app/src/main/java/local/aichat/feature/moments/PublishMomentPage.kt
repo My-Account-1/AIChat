@@ -205,7 +205,7 @@ internal fun PublishMomentPage(
             SettingRow(
                 title = "谁可以看",
                 icon = if (selected == null) Icons.Outlined.PeopleOutline else Icons.Outlined.Lock,
-                value = if (selected == null) "全部好友" else "指定 ${selected.size} 位",
+                value = if (selected == null) "全部 AI 好友" else "指定 ${selected.size} 位 AI 好友",
                 click = if (state.busy) null else ({ showPeople = true }),
             )
         }
@@ -265,7 +265,7 @@ private fun MomentAudiencePage(
     LazyColumn(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
         item {
             Column(Modifier.selectableGroup()) {
-                AudienceOption("全部好友", selected = anyone) { anyone = true }
+                AudienceOption("全部 AI 好友", selected = anyone) { anyone = true }
                 HorizontalDivider()
                 AudienceOption("指定好友", selected = !anyone) { anyone = false }
                 HorizontalDivider()

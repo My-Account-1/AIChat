@@ -53,6 +53,10 @@ data class SharedGroup(
     val active get() = cutoff == null
     fun allows(seq: Long) = cutoff == null || seq <= cutoff
 
+    fun orderedMembers(viewerId: String?): List<SharedGroupMember> = members.sortedWith(
+        compareBy({ it.id != ownerId }, { it.id != viewerId }, { !it.isRole }, { it.displayName }, { it.id }),
+    )
+
     companion object {
         fun from(value: JSONObject): SharedGroup {
             val members = value.getJSONArray("members")

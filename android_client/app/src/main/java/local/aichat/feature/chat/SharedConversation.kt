@@ -1,6 +1,7 @@
 package local.aichat.feature.chat
 
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import java.io.IOException
 import kotlinx.coroutines.launch
 import local.aichat.app.AppState
@@ -22,6 +23,7 @@ internal data class ChatPaging(
     val latest: () -> Unit,
     val retry: () -> Unit,
     val locate: (String) -> Unit,
+    val capturePosition: (String?, Int) -> Unit,
 )
 
 private enum class Load { Initial, Older, Newer }
@@ -33,6 +35,11 @@ internal fun SharedConversationPage(
     back: () -> Unit, info: () -> Unit, search: () -> Unit, locate: (String) -> Unit,
     memberProfile: (String) -> Unit, latest: () -> Unit,
 ) = key(group.id, group.membershipId, group.cutoff, anchor) {
+    var savedId by rememberSaveable { mutableStateOf<String?>(null) }
+    var savedOffset by rememberSaveable { mutableIntStateOf(0) }
+    var positionCaptured by rememberSaveable { mutableStateOf(false) }
+    val restoreId = remember { if (positionCaptured) savedId else anchor }
+    val restoreOffset = remember { savedOffset }
     var window by remember { mutableStateOf<MessageWindow?>(null) }
     var loaded by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
@@ -50,7 +57,7 @@ internal fun SharedConversationPage(
                 group = group,
                 before = if (direction == Load.Older) current?.messages?.firstOrNull()?.seq else null,
                 after = if (direction == Load.Newer) current?.messages?.lastOrNull()?.seq else null,
-                anchor = if (direction == Load.Initial) anchor else null,
+                anchor = if (direction == Load.Initial) restoreId else null,
             )
             window = when {
                 current == null || direction == Load.Initial -> result
@@ -71,7 +78,7 @@ internal fun SharedConversationPage(
     }
 
     LaunchedEffect(Unit) {
-        if (anchor == null) window = model.cachedSharedHead(group)
+        if (restoreId == null) window = model.cachedSharedHead(group)
         read(Load.Initial)
     }
     LaunchedEffect(state.connected) {
@@ -99,7 +106,8 @@ internal fun SharedConversationPage(
         back = back,
         profile = info,
         search = search,
-        initialMessageId = anchor,
+        initialMessageId = restoreId,
+        initialScrollOffset = restoreOffset,
         memberProfile = memberProfile,
         paging = ChatPaging(
             messages = rows,
@@ -112,6 +120,11 @@ internal fun SharedConversationPage(
             latest = latest,
             retry = { scope.launch { read(failed) } },
             locate = locate,
+            capturePosition = { id, offset ->
+                savedId = id
+                savedOffset = offset
+                positionCaptured = true
+            },
         ),
     )
 }

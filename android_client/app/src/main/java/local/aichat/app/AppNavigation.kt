@@ -144,8 +144,10 @@ internal fun AppNavigation(
         holder.removeState(stack.last().key)
         stack = ArrayList(stack.dropLast(1))
     }
-    fun replace(next: Page) {
-        stack = ArrayList(stack.dropLast(1) + entry.copy(page = next))
+    fun replace(next: Page, reset: Boolean = false) {
+        if (reset) holder.removeState(entry.key)
+        val replacement = if (reset) Entry(next) else entry.copy(page = next)
+        stack = ArrayList(stack.dropLast(1) + replacement)
     }
     fun edit(kind: CharacterEditKind, config: JSONObject, id: String? = null, remark: String = "") {
         push(Page.Editor(kind = kind, seed = config.toString(), entityId = id, remark = remark))
@@ -480,7 +482,7 @@ internal fun AppNavigation(
                                     if (state.chat.friends.any { it.id == id }) push(Page.Role(id, fromGroup = true))
                                     else push(Page.HumanProfile(id))
                                 },
-                                latest = { replace(page.copy(anchor = null)) },
+                                latest = { replace(page.copy(anchor = null), reset = true) },
                             )
                             is Page.SharedInfo -> SharedGroupSettings(
                                 state = state,

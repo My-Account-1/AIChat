@@ -16,7 +16,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
-internal data class MentionOption(val id: String, val name: String, val avatar: String?, val aliases: List<String>)
+internal data class MentionOption(
+    val id: String, val name: String, val avatar: String?, val aliases: List<String>,
+    val detail: String? = null, val avatarId: String? = null,
+)
 
 @Composable
 internal fun MentionPicker(
@@ -24,6 +27,7 @@ internal fun MentionPicker(
     options: List<MentionOption>,
     dismiss: () -> Unit,
     select: (MentionOption) -> Unit,
+    avatarData: @Composable (MentionOption) -> String? = { it.avatar },
 ) {
     var search by remember { mutableStateOf("") }
     val term = search.trim()
@@ -46,9 +50,12 @@ internal fun MentionPicker(
                                 .clickable { select(person) }.padding(horizontal = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Avatar(size = 34, imageData = person.avatar)
+                            Avatar(size = 34, imageData = avatarData(person))
                             Spacer(Modifier.width(12.dp))
-                            Text(person.name)
+                            Column {
+                                Text(person.name)
+                                person.detail?.let { Text(it, style = androidx.compose.material3.MaterialTheme.typography.bodySmall) }
+                            }
                         }
                     }
                 }

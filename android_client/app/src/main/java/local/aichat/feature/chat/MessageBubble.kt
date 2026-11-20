@@ -84,7 +84,7 @@ internal fun MessageRow(
                     IconButton(onClick = retry) {
                         Icon(
                             Icons.Outlined.ErrorOutline,
-                            contentDescription = "发送失败，点击重试",
+                            contentDescription = if (message.originalDraft == null) "发送失败，点击重试" else "发送失败，查看操作",
                             tint = MaterialTheme.colorScheme.error,
                         )
                     }

@@ -166,7 +166,7 @@ internal fun MemoryScreen(
             picker = "source"
         })
         if (current != null) SwitchRow(
-            label = "允许在其他会话使用",
+            label = if (current.kind == "shared_chat") "允许在私聊和个人群中使用" else "允许在其他会话使用",
             checked = current.crossAllowed,
             enabled = connected,
             modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
@@ -190,10 +190,16 @@ internal fun MemoryScreen(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            OutlinedTextField(
+            TextField(
                 value = text,
                 onValueChange = { text = it.take(1500) },
                 label = { Text("搜索${sourceTitle}记录") },
+                colors = TextFieldDefaults.colors(
+                    focusedContainerColor = MaterialTheme.colorScheme.background,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.background,
+                    focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
+                    unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
+                ),
                 singleLine = true,
                 modifier = Modifier.weight(1f),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
@@ -213,6 +219,7 @@ internal fun MemoryScreen(
         val status = when (semanticStatus) {
             "keyword_only" -> "语义检索暂不可用 · 可搜索关键词"
             "pending", "partial" -> "语义索引构建中"
+            "partial_unavailable" -> "部分新记录等待建立语义索引"
             else -> null
         }
         if (status != null) Text(

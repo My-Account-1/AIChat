@@ -1,6 +1,7 @@
 package local.aichat.app
 
 import android.app.Application
+import android.database.sqlite.SQLiteException
 import android.net.Network
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -60,6 +61,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val guard = Mutex()
     private val projection = Mutex()
     private val localWrites = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+    private val pendingDrafts = mutableMapOf<Pair<String, String>, ChatDraft>()
     private val mutable = MutableStateFlow(AppState())
     val state = mutable.asStateFlow()
     private var connection: Job? = null
@@ -72,12 +74,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch {
             refresh()
-            for (write in localWrites) write()
+            for (write in localWrites) {
+                try {
+                    write()
+                } catch (_: SQLiteException) {
+                    showError("本机存储写入失败，请重试")
+                }
+            }
         }
     }
 
     private fun identity(session: Session?) =
         session?.let { "${it.serverId}:${it.accountId}" }.orEmpty()
+
+    private fun Map<String, ChatDraft>.withDraft(conversationId: String, draft: ChatDraft) =
+        if (draft.isEmpty) this - conversationId else this + (conversationId to draft)
 
     private suspend fun refresh() =
         projection.withLock {
@@ -94,6 +105,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             if (accounts.session != session) return@withLock
             val identity = identity(session)
+            val drafts = pendingDrafts.entries.fold(data.first.drafts) { current, (key, draft) ->
+                if (key.first == identity) current.withDraft(key.second, draft) else current
+            }
             val previous = mutable.value
             mutable.update {
                 val sameAccount = session != null && it.identityKey == identity
@@ -111,7 +125,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     identityKey = identity,
                     profile = profile,
                     address = address,
-                    chat = data.first,
+                    chat = data.first.copy(drafts = drafts),
                     momentDraft = data.second,
                     alerts = settings,
                     pendingAlerts = pending,
@@ -400,21 +414,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun draft(conversationId: String, value: ChatDraft) {
         val session = accounts.session ?: return
+        val updated = value.touched()
+        val identity = identity(session)
+        val key = identity to conversationId
+        pendingDrafts[key] = updated
+        mutable.update { current ->
+            if (current.identityKey == identity) {
+                current.copy(chat = current.chat.copy(drafts = current.chat.drafts.withDraft(conversationId, updated)))
+            } else current
+        }
         localWrites.trySend {
-            withContext(Dispatchers.IO) { accounts.local.saveDraft(session, conversationId, value) }
-            mutable.update { current ->
-                if (current.identityKey == identity(session)) {
-                    val drafts = current.chat.drafts
-                    current.copy(
-                        chat =
-                            current.chat.copy(
-                                drafts =
-                                    if (value == ChatDraft()) drafts - conversationId
-                                    else drafts + (conversationId to value)
-                            )
-                    )
-                } else {
-                    current
+            if (pendingDrafts[key] !== updated) return@trySend
+            projection.withLock {
+                try {
+                    withContext(Dispatchers.IO) { accounts.local.saveDraft(session, conversationId, updated) }
+                } finally {
+                    if (pendingDrafts[key] === updated) pendingDrafts.remove(key)
                 }
             }
         }
@@ -426,15 +441,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         links: MessageLinks = MessageLinks(),
         consumeDraft: Boolean = links.nudge == null,
         membershipId: String? = null,
+        originalDraft: ChatDraft? = null,
+        enqueued: (Boolean) -> Unit = {},
     ) {
         val session = accounts.session ?: return
         val id = UUID.randomUUID().toString()
         localWrites.trySend {
-            withContext(Dispatchers.IO) {
-                accounts.local.enqueue(session, conversationId, id, text, links, consumeDraft, membershipId)
+            val saved = try {
+                withContext(Dispatchers.IO) {
+                    accounts.local.enqueue(
+                        session = session, conversationId = conversationId, id = id, text = text,
+                        links = links, consumeDraft = consumeDraft, membershipId = membershipId,
+                        originalDraft = originalDraft,
+                    )
+                }
+                true
+            } catch (_: SQLiteException) {
+                showError("消息未存入发件箱，请重试")
+                false
             }
-            refresh()
-            flushMessages()
+            if (saved) refresh()
+            if (accounts.session == session) enqueued(saved)
+            if (saved) flushMessages()
         }
     }
 
@@ -444,6 +472,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             withContext(Dispatchers.IO) { accounts.local.retryOutbox(session, id, membershipId) }
             refresh()
             flushMessages()
+        }
+    }
+
+    fun restoreMessageDraft(message: ChatMessage, restored: (ChatDraft) -> Unit) {
+        val session = accounts.session ?: return
+        localWrites.trySend {
+            val draft = withContext(Dispatchers.IO) { accounts.local.restoreDraft(session, message) }
+            if (draft != null && accounts.session == session) restored(draft)
+            refresh()
         }
     }
 

@@ -222,7 +222,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
 
     private fun writeDraft(session: Session, conversationId: String, draft: ChatDraft) {
         val args = arrayOf(session.serverId, session.accountId, conversationId)
-        if (draft == ChatDraft()) {
+        if (draft.isEmpty) {
             writableDatabase.delete(
                 "drafts",
                 "server_id = ? AND account_id = ? AND conversation_id = ?",
@@ -271,6 +271,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         links: MessageLinks = MessageLinks(),
         consumeDraft: Boolean = links.nudge == null,
         membershipId: String? = null,
+        originalDraft: ChatDraft? = null,
     ) {
         val db = writableDatabase
         db.beginTransaction()
@@ -284,7 +285,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                     put("id", id)
                     put("conversation_id", conversationId)
                     put("text", text)
-                    put("links", links.cached().toString())
+                    put("links", links.cached().put("draft", originalDraft?.links() ?: JSONObject.NULL).toString())
                     put("created_at", java.time.Instant.now().toString())
                     put("status", "pending")
                     put("membership_id", membershipId)
@@ -319,6 +320,9 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                         senderId = session.accountId,
                         links = MessageLinks.from(JSONObject(it.getString(5))),
                         membershipId = it.getString(6),
+                        originalDraft = JSONObject(it.getString(5)).optJSONObject("draft")?.let { saved ->
+                            ChatDraft.from(text = it.getString(2), links = saved)
+                        },
                     )
                 )
             }
@@ -344,6 +348,26 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             "server_id = ? AND account_id = ? AND id = ?",
             arrayOf(session.serverId, session.accountId, id),
         )
+    }
+
+    /** 草稿和待发条目在同一次提交中交换位置。 */
+    fun restoreDraft(session: Session, message: ChatMessage): ChatDraft? {
+        val draft = checkNotNull(message.originalDraft).touched()
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val removed = db.delete(
+                "outbox",
+                "server_id = ? AND account_id = ? AND id = ? AND status = 'failed'",
+                arrayOf(session.serverId, session.accountId, message.id),
+            )
+            if (removed == 0) return null
+            writeDraft(session, message.conversationId, draft)
+            db.setTransactionSuccessful()
+            return draft
+        } finally {
+            db.endTransaction()
+        }
     }
 
     /** 发送应答已持久化，后续增量可以独立推进游标。 */
