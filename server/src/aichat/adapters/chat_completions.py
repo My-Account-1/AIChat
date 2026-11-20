@@ -77,7 +77,6 @@ class CompletionGateway:
         json_mode: bool = False,
         asset_id: str | None = None,
     ) -> dict:
-        check_reply_scope()
         key = self.credentials.bind(account_id = account_id, group = model.api_key_env)
         request = {
             'model': model.model,
@@ -117,6 +116,7 @@ class CompletionGateway:
                 request = request | {'messages': recorded_messages}, status = 'calling', created_at = created,
             )
         with self.database.session(write = True) as session:
+            check_reply_scope(session = session)
             session.add(instance = record)
         try:
             response = await self.client.post(

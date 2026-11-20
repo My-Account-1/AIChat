@@ -94,7 +94,7 @@ class ReplyWorker:
             await asyncio.sleep(delay = min(delay, self.settings.chat.poll_seconds))
 
     async def execute(self, *, task_id: str) -> None:
-        token = reply_scope.set(lambda: self.store.check_request(task_id = task_id))
+        token = reply_scope.set(lambda session: self.store.check_request(session = session, task_id = task_id))
         try:
             while self.store.permitted(task_id = task_id):
                 try:

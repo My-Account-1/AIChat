@@ -101,9 +101,9 @@ class MediaProcessor:
         price: dict,
         key: BoundKey,
     ):
-        check_reply_scope()
         call_id = str(uuid4())
         with self.database.session(write = True) as session:
+            check_reply_scope(session = session)
             session.add(
                 instance = MediaCall(
                     id = call_id,

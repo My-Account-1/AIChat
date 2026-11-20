@@ -36,13 +36,13 @@ class DashScope:
         self, *, route: str, body: dict, account_id: str | None, task_id: str | None,
         operation: str, unit_price: Decimal,
     ) -> dict:
-        check_reply_scope()
         key = (
             self.credentials.shared_index() if account_id is None
             else self.credentials.bind(account_id = account_id, group = self.config.api_key_env)
         )
         call_id = str(uuid4())
         with self.database.session(write = True) as session:
+            check_reply_scope(session = session)
             session.add(instance = RetrievalCall(
                 id = call_id, account_id = account_id, task_id = task_id,
                 operation = operation, model_id = body['model'],

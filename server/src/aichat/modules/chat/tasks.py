@@ -5,9 +5,10 @@ import time
 from uuid import UUID, uuid5
 
 from sqlalchemy import case, func, or_, select, update
+from sqlalchemy.orm import Session
 
-from aichat.config import ActivityOptions, ChatOptions, GroupOptions
 from aichat.adapters.request_scope import ReplyScopeChanged
+from aichat.config import ActivityOptions, ChatOptions, GroupOptions
 from aichat.modules.activity.billing import ActivityBilling
 from aichat.modules.activity.schedule import ActivitySchedule
 from aichat.modules.chat.conversations import (
@@ -146,16 +147,15 @@ class ReplyStore:
             task = session.get(entity = ReplyTask, ident = task_id)
             return task.status in OPEN_REPLY_STATES and self._eligible(session = session, task = task)
 
-    def check_request(self, *, task_id: str) -> None:
+    def check_request(self, *, session: Session, task_id: str) -> None:
         """供应商请求沿用发布前的资格和记忆版本。"""
-        with self.database.session() as session:
-            task = session.get(entity = ReplyTask, ident = task_id)
-            if task.status not in OPEN_REPLY_STATES or not self._eligible(session = session, task = task):
-                raise ReplyScopeChanged()
-            role = session.get(entity = Role, ident = task.role_id)
-            current = session.get(entity = ReplyRound, ident = (task_id, task.generation))
-            if current.context['memory_revision'] != role.memory_revision:
-                raise ReplyScopeChanged()
+        task = session.get(entity = ReplyTask, ident = task_id)
+        if task.status not in OPEN_REPLY_STATES or not self._eligible(session = session, task = task):
+            raise ReplyScopeChanged()
+        role = session.get(entity = Role, ident = task.role_id)
+        current = session.get(entity = ReplyRound, ident = (task_id, task.generation))
+        if current.context['memory_revision'] != role.memory_revision:
+            raise ReplyScopeChanged()
 
     def is_group(self, *, conversation_id: str) -> bool:
         with self.database.session() as session:
