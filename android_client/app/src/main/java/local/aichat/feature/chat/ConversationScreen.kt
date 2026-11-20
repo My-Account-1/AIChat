@@ -134,7 +134,7 @@ internal fun ConversationPage(
             return people[id]?.displayName ?: group?.userNickname.orEmpty().ifBlank { account.nickname }
         if (shared != null) {
             val display = people[id]?.displayName ?: fallback
-            return contacts[id]?.remark.orEmpty().ifBlank { display }
+            return contacts[id]?.remark.orEmpty().ifBlank { friends[id]?.remark.orEmpty() }.ifBlank { display }
         }
         if (human != null && id == human.id) return human.displayName
         val friend = friends[id] ?: return fallback
@@ -432,7 +432,8 @@ internal fun ConversationPage(
                         profile =
                             when {
                                 human != null -> profile
-                                shared != null && contacts[message.senderId]?.visible == true -> ({ memberProfile(message.senderId) })
+                                shared != null && (contacts[message.senderId]?.visible == true || actor != null) ->
+                                    ({ memberProfile(message.senderId) })
                                 actor == null -> null
                                 group == null -> profile
                                 else -> ({ memberProfile(actor.id) })
@@ -455,6 +456,23 @@ internal fun ConversationPage(
             }
             if (paging?.older == true) item {
                 TextButton(onClick = paging.loadOlder, enabled = !paging.loading) { Text("加载更早消息") }
+            }
+        }
+        summary?.replyFailures.orEmpty().forEach { failure ->
+            Row(
+                Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "${name(failure.roleId, failure.name)} · ${failure.text}",
+                    modifier = Modifier.weight(1f).padding(vertical = 8.dp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (failure.retry) TextButton(
+                    onClick = { model.retryReply(conversationId, failure.roleId) },
+                    enabled = !state.busy,
+                ) { Text("重试") }
             }
         }
         summary?.replyError?.let { error ->

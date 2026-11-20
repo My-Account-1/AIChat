@@ -19,6 +19,7 @@ import local.aichat.app.AppViewModel
 import local.aichat.data.Friend
 import local.aichat.data.GroupInfo
 import local.aichat.data.Profile
+import local.aichat.data.SharedGroup
 import local.aichat.ui.*
 import org.json.JSONObject
 
@@ -109,6 +110,7 @@ internal fun GroupSettings(
     manage: () -> Unit,
     profile: (String) -> Unit,
     search: () -> Unit,
+    copyToShared: () -> Unit,
 ) {
     var edit by remember { mutableStateOf<EditGroupValue?>(null) }
     var confirmation by remember { mutableStateOf<JSONObject?>(null) }
@@ -122,6 +124,7 @@ internal fun GroupSettings(
         item {
             SettingRow("查找聊天记录", click = search)
             SettingRow("管理成员", value = active.size.toString(), click = manage)
+            SettingRow("创建共享群", click = copyToShared)
             HorizontalDivider(thickness = .5.dp)
         }
         item {
@@ -256,30 +259,37 @@ internal fun CommonGroups(
     groups: List<GroupInfo>,
     friends: Map<String, Friend>,
     account: Profile?,
+    shared: List<SharedGroup>,
+    model: AppViewModel,
+    connected: Boolean,
     back: () -> Unit,
     open: (String) -> Unit,
+    openShared: (String) -> Unit,
 ) {
     Header(title = "共同群聊", back = back)
     LazyColumn(Modifier.fillMaxSize()) {
-        items(groups, key = { it.id }) { group ->
-            Row(
-                Modifier.fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surface)
-                    .clickable { open(group.id) }
-                    .padding(14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                GroupAvatar(avatars = group.avatars(account, friends), size = 40)
-                Text(
-                    group.title,
-                    Modifier.weight(1f).padding(start = 14.dp),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (group.state == "inactive")
-                    Text("已停用", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        items(shared, key = { it.id }) { group ->
+            CommonGroupRow(group.title, "共享群", open = { openShared(group.id) }) {
+                SharedGroupAvatar(group, model, connected, size = 40)
             }
-            HorizontalDivider(thickness = .5.dp)
+        }
+        items(groups, key = { it.id }) { group ->
+            CommonGroupRow(group.title, "已停用".takeIf { group.state == "inactive" }, open = { open(group.id) }) {
+                GroupAvatar(avatars = group.avatars(account, friends), size = 40)
+            }
         }
     }
+}
+
+@Composable
+private fun CommonGroupRow(title: String, detail: String?, open: () -> Unit, avatar: @Composable () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).clickable(onClick = open).padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        avatar()
+        Text(title, Modifier.weight(1f).padding(start = 14.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (detail != null) Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    HorizontalDivider(thickness = .5.dp)
 }

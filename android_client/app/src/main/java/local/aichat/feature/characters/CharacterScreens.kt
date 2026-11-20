@@ -482,15 +482,18 @@ internal fun FriendPage(
             Spacer(Modifier.height(12.dp))
         }
         SettingRow("添加时间", value = shortDate(friend.addedAt))
-        val shared =
-            state.chat.groups.filter { group ->
+        val personalCount =
+            state.chat.groups.count { group ->
                 group.state != "dissolved" &&
                     group.members.any { it.active && it.roleId == friend.id }
             }
+        val sharedCount = state.chat.sharedGroups.count { group ->
+            group.active && group.members.any { it.id == friend.id }
+        }
         SettingRow(
             "共同群聊",
-            value = shared.size.toString(),
-            click = commonGroups.takeIf { shared.isNotEmpty() },
+            value = (personalCount + sharedCount).toString(),
+            click = commonGroups.takeIf { personalCount + sharedCount > 0 },
         )
         if (friend.state == "revoked") {
             SettingRow("该账号已注销")

@@ -29,6 +29,7 @@ import local.aichat.data.MemoryRecord
 import local.aichat.data.MemorySource
 import local.aichat.ui.Header
 import local.aichat.ui.SettingRow
+import local.aichat.ui.SwitchRow
 import local.aichat.ui.messageTime
 
 /** 按来源和时间浏览角色记忆，选择记录后展开同一来源的上下文。 */
@@ -58,6 +59,7 @@ internal fun MemoryScreen(
     var sources by remember(friend.id) { mutableStateOf(emptyList<MemorySource>()) }
     var sourceLoading by remember(friend.id) { mutableStateOf(true) }
     var sourceFailed by remember(friend.id) { mutableStateOf(false) }
+    var semanticStatus by remember(friend.id, conversationId) { mutableStateOf<String?>(null) }
     var nextBefore by remember(friend.id, conversationId, query, start, end, refresh) {
         mutableStateOf<Long?>(null)
     }
@@ -84,6 +86,7 @@ internal fun MemoryScreen(
                 )
             records = if (before == null) page.records else records + page.records
             nextBefore = page.nextBefore
+            semanticStatus = page.semanticStatus
         } catch (error: IOException) {
             loadError = (error as? ApiException)?.message ?: "加载失败"
         } finally {
@@ -162,6 +165,17 @@ internal fun MemoryScreen(
             sourceRefresh++
             picker = "source"
         })
+        if (current != null) SwitchRow(
+            label = "允许在其他会话使用",
+            checked = current.crossAllowed,
+            enabled = connected,
+            modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
+            change = { allowed ->
+                model.setMemoryAccess(friend.id, current.id, allowed) {
+                    sources = sources.map { if (it.id == current.id) it.copy(crossAllowed = allowed) else it }
+                }
+            },
+        )
         SettingRow(
             "日期",
             value = start?.let {
@@ -196,6 +210,17 @@ internal fun MemoryScreen(
             style = MaterialTheme.typography.labelLarge,
         )
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        val status = when (semanticStatus) {
+            "keyword_only" -> "语义检索暂不可用 · 可搜索关键词"
+            "pending", "partial" -> "语义索引构建中"
+            else -> null
+        }
+        if (status != null) Text(
+            status,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall,
+        )
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = scroll) {
             if (records.isEmpty() && !loading && loadError == null) {
                 item {

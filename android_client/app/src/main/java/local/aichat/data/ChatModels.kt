@@ -50,6 +50,7 @@ data class ChatSummary(
     val lastAt: String,
     val replyError: String?,
     val type: String = "private",
+    val replyFailures: List<GroupReplyFailure> = emptyList(),
 ) {
     companion object {
         fun from(value: JSONObject) =
@@ -65,9 +66,22 @@ data class ChatSummary(
                 replyError =
                     if (value.isNull("reply_error")) null else value.getString("reply_error"),
                 type = value.getString("type"),
+                replyFailures = value.optJSONArray("reply_failures")?.let { rows ->
+                    (0 until rows.length()).map { index ->
+                        val row = rows.getJSONObject(index)
+                        GroupReplyFailure(
+                            roleId = row.getString("role_id"),
+                            name = row.getString("name"),
+                            text = row.getString("error"),
+                            retry = row.getBoolean("retry"),
+                        )
+                    }
+                }.orEmpty(),
             )
     }
 }
+
+data class GroupReplyFailure(val roleId: String, val name: String, val text: String, val retry: Boolean)
 
 data class ChatMessage(
     val id: String,

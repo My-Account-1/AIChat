@@ -44,7 +44,7 @@ private sealed interface Page : Serializable {
     data object Presets : Page
     data object NewGroup : Page
     data object GroupKind : Page
-    data object NewSharedGroup : Page
+    data class NewSharedGroup(val source: String? = null) : Page
     data object Moments : Page
     data object PublishMoment : Page
     data class Search(val contactsOnly: Boolean = false, val conversationId: String? = null) : Page
@@ -62,6 +62,9 @@ private sealed interface Page : Serializable {
     data class SharedRoster(val id: String) : Page
     data class SharedInvite(val id: String) : Page
     data class SharedEdit(val id: String, val field: String) : Page
+    data class SharedRoles(val id: String) : Page
+    data class SharedRolePicker(val id: String) : Page
+    data class SharedRole(val id: String, val roleId: String) : Page
     data class CommonGroups(val roleId: String) : Page
     data class Memory(val roleId: String, val source: String? = null, val anchor: String? = null) : Page
     data class Editor(
@@ -93,6 +96,13 @@ private sealed interface Page : Serializable {
             is SharedRoster -> shared(id)
             is SharedInvite -> shared(id, activeOnly = true)
             is SharedEdit -> shared(id, activeOnly = true)
+            is SharedRoles -> shared(id, activeOnly = true)
+            is SharedRolePicker -> shared(id, activeOnly = true)
+            is SharedRole -> state.chat.sharedGroups.any { group ->
+                group.id == id && group.active && group.members.any { it.id == roleId && it.isRole } &&
+                    (roleId in group.roleSettings || group.ownerId == state.profile?.id)
+            }
+            is NewSharedGroup -> source == null || group(source)
             is CommonGroups -> role(roleId)
             is Search -> conversationId == null || state.chat.visibleConversations.any { it.id == conversationId }
             is Memory -> role(roleId)
@@ -202,7 +212,8 @@ internal fun AppNavigation(
             val memory = item.page
             if (memory is Page.Memory && memory.source != null &&
                 memory.source != "moments" &&
-                !state.chat.groups.any { it.id == memory.source && it.state != "dissolved" }
+                !state.chat.groups.any { it.id == memory.source && it.state != "dissolved" } &&
+                !state.chat.sharedGroups.any { it.id == memory.source }
             ) item.copy(page = memory.copy(source = null, anchor = null)) else item
         }
         if (stack != valid) stack = ArrayList(valid)
@@ -415,17 +426,23 @@ internal fun AppNavigation(
                             is Page.CommonGroups -> CommonGroups(
                                 friends = state.chat.friends.associateBy { it.id },
                                 account = state.profile,
+                                shared = state.chat.sharedGroups.filter { group ->
+                                    group.active && group.members.any { it.id == page.roleId }
+                                },
+                                model = model,
+                                connected = state.connected,
                                 groups = state.chat.groups.filter { item ->
                                     item.state != "dissolved" &&
                                         item.members.any { it.active && it.roleId == page.roleId }
                                 },
                                 back = ::back,
                                 open = { push(Page.GroupChat(it)) },
+                                openShared = { push(Page.SharedChat(it)) },
                             )
                             Page.GroupKind -> GroupKindPage(
                                 back = ::back,
                                 personal = { push(Page.NewGroup) },
-                                shared = { push(Page.NewSharedGroup) },
+                                shared = { push(Page.NewSharedGroup()) },
                             )
                             Page.NewGroup -> SelectGroupMembers(state, group = null, back = ::back) { title, roles ->
                                 model.createGroup(requestId = entry.key, title = title, roles = roles) { id ->
@@ -436,12 +453,17 @@ internal fun AppNavigation(
                                     }
                                 }
                             }
-                            Page.NewSharedGroup -> SelectSharedFriends(state, group = null, back = ::back) { title, friends ->
-                                model.createSharedGroup(entry.key, title, friends) {
+                            is Page.NewSharedGroup -> SelectSharedFriends(
+                                state = state, group = null, back = ::back,
+                                source = state.chat.groups.firstOrNull { it.id == page.source },
+                            ) { title, friends, roles ->
+                                model.createSharedGroup(entry.key, title, friends, roles) {
                                     if (stack.last().key == entry.key) {
-                                        back()
-                                        back()
-                                        push(Page.SharedChat(entry.key))
+                                        if (page.source == null) {
+                                            back()
+                                            back()
+                                            push(Page.SharedChat(entry.key))
+                                        } else replace(Page.SharedChat(entry.key))
                                     }
                                 }
                             }
@@ -454,7 +476,10 @@ internal fun AppNavigation(
                                 info = { push(Page.SharedInfo(page.id)) },
                                 search = { push(Page.Search(conversationId = page.id)) },
                                 locate = { push(Page.SharedChat(page.id, it)) },
-                                memberProfile = { push(Page.HumanProfile(it)) },
+                                memberProfile = { id ->
+                                    if (state.chat.friends.any { it.id == id }) push(Page.Role(id, fromGroup = true))
+                                    else push(Page.HumanProfile(id))
+                                },
                                 latest = { replace(page.copy(anchor = null)) },
                             )
                             is Page.SharedInfo -> SharedGroupSettings(
@@ -466,15 +491,33 @@ internal fun AppNavigation(
                                 invite = { push(Page.SharedInvite(page.id)) },
                                 search = { push(Page.Search(conversationId = page.id)) },
                                 edit = { push(Page.SharedEdit(page.id, it)) },
+                                roles = { push(Page.SharedRoles(page.id)) },
                             )
                             is Page.SharedRoster -> SharedRosterPage(
                                 state, state.chat.sharedGroups.first { it.id == page.id }, model, back = ::back,
                             )
                             is Page.SharedInvite -> {
                                 val group = state.chat.sharedGroups.first { it.id == page.id }
-                                SelectSharedFriends(state, group, back = ::back) { _, friends ->
+                                SelectSharedFriends(state, group, back = ::back) { _, friends, _ ->
                                     model.inviteShared(group, entry.key, friends) { if (stack.last().key == entry.key) back() }
                                 }
+                            }
+                            is Page.SharedRoles -> SharedRolesPage(
+                                state = state, group = state.chat.sharedGroups.first { it.id == page.id }, model = model,
+                                back = ::back, add = { push(Page.SharedRolePicker(page.id)) },
+                                open = { push(Page.SharedRole(page.id, it)) },
+                            )
+                            is Page.SharedRolePicker -> {
+                                val group = state.chat.sharedGroups.first { it.id == page.id }
+                                SelectSharedRoles(state, group, back = ::back) { roles ->
+                                    model.addSharedRoles(group, roles) {
+                                        if (stack.last().key == entry.key) back()
+                                    }
+                                }
+                            }
+                            is Page.SharedRole -> {
+                                val group = state.chat.sharedGroups.first { it.id == page.id }
+                                SharedRolePage(state, group, group.members.first { it.id == page.roleId }, model, back = ::back)
                             }
                             is Page.SharedEdit -> {
                                 val group = state.chat.sharedGroups.first { it.id == page.id }
@@ -498,6 +541,7 @@ internal fun AppNavigation(
                                 manage = { push(Page.GroupMembers(page.id)) },
                                 profile = { push(Page.Role(it, fromGroup = true)) },
                                 search = { push(Page.Search(conversationId = page.id)) },
+                                copyToShared = { push(Page.NewSharedGroup(page.id)) },
                             )
                             is Page.GroupChat -> ConversationPage(
                                 state = state,
@@ -520,8 +564,12 @@ internal fun AppNavigation(
                                     select = { replace(page.copy(anchor = it)) },
                                     selectSource = { replace(page.copy(source = it, anchor = null)) },
                                     openChat = {
-                                        push(page.source?.let { Page.GroupChat(it, page.anchor) }
-                                            ?: Page.PrivateChat(friend.id, page.anchor))
+                                        val source = page.source
+                                        push(when {
+                                            source == null -> Page.PrivateChat(friend.id, page.anchor)
+                                            state.chat.sharedGroups.any { it.id == source } -> Page.SharedChat(source, page.anchor)
+                                            else -> Page.GroupChat(source, page.anchor)
+                                        })
                                     },
                                 )
                             }

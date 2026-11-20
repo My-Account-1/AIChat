@@ -499,8 +499,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun retryReply(conversationId: String) =
-        action(block = { chats.command("/v1/conversations/$conversationId/retry", "POST") })
+    fun retryReply(conversationId: String, roleId: String? = null) =
+        action(block = {
+            val role = roleId?.let { "?role_id=$it" }.orEmpty()
+            chats.command("/v1/conversations/$conversationId/retry$role", "POST")
+        })
 
     fun saveMomentDraft(draft: MomentDraft?, settled: (Boolean) -> Unit) {
         val session = checkNotNull(accounts.session)
@@ -634,14 +637,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
         )
 
-    fun createSharedGroup(id: String, title: String, friends: Set<String>, saved: () -> Unit) =
-        action(block = { sharedGroups.create(id, title, friends) }, completed = saved)
+    fun createSharedGroup(id: String, title: String, friends: Set<String>, roles: Set<String>, saved: () -> Unit) =
+        action(block = { sharedGroups.create(id, title, friends, roles) }, completed = saved)
 
     fun inviteShared(group: SharedGroup, id: String, friends: Set<String>, saved: () -> Unit) =
         action(block = { sharedGroups.invite(group.id, id, friends) }, completed = saved)
 
-    fun editShared(group: SharedGroup, field: String, value: String, saved: () -> Unit) =
+    fun editShared(group: SharedGroup, field: String, value: Any, saved: () -> Unit = {}) =
         action(block = { sharedGroups.edit(group, field, value) }, completed = saved)
+
+    fun addSharedRoles(group: SharedGroup, roles: Set<String>, saved: () -> Unit) =
+        action(block = { sharedGroups.addRoles(group, roles) }, completed = saved)
+
+    fun editSharedRole(groupId: String, member: SharedGroupMember, field: String, value: Any) =
+        action(block = { sharedGroups.editRole(groupId, member, field, value) })
 
     fun manageShared(group: SharedGroup, member: SharedGroupMember, operation: SharedMemberAction) =
         action(block = { sharedGroups.manage(group.id, member, operation) })
@@ -697,6 +706,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun memorySources(roleId: String): List<MemorySource> =
         withContext(Dispatchers.IO) { memory.sources(roleId = roleId) }
+
+    fun setMemoryAccess(roleId: String, sourceId: String, allowed: Boolean, saved: () -> Unit) =
+        action(block = { memory.setAccess(roleId, sourceId, allowed) }, completed = saved)
 
     private suspend fun sync(notifiedCursor: Long? = null) {
         val changed =

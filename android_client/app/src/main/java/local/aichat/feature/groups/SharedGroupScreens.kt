@@ -17,6 +17,7 @@ import kotlin.math.ceil
 import kotlinx.coroutines.delay
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
+import local.aichat.data.GroupInfo
 import local.aichat.data.SharedGroup
 import local.aichat.data.SharedGroupMember
 import local.aichat.data.SharedMemberAction
@@ -35,26 +36,34 @@ internal fun GroupKindPage(back: () -> Unit, personal: () -> Unit, shared: () ->
 /** 创建时可暂不选好友，后续邀请沿用同一个选择页面。 */
 @Composable
 internal fun SelectSharedFriends(
-    state: AppState, group: SharedGroup?, back: () -> Unit, save: (String, Set<String>) -> Unit,
+    state: AppState, group: SharedGroup?, back: () -> Unit, source: GroupInfo? = null,
+    save: (String, Set<String>, Set<String>) -> Unit,
 ) {
-    var title by rememberSaveable { mutableStateOf("") }
+    var title by rememberSaveable { mutableStateOf(source?.title.orEmpty()) }
     var query by rememberSaveable { mutableStateOf("") }
     var selected by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    var selectedRoles by rememberSaveable {
+        mutableStateOf(ArrayList(source?.members.orEmpty().filter { it.active }.map { it.roleId }))
+    }
     val members = group?.members.orEmpty().mapTo(hashSetOf()) { it.id }
     val friends = state.chat.contacts.filter { it.active && it.visible && it.id !in members }
         .sortedBy { it.displayName }
     val valid = selected.filterTo(linkedSetOf()) { id -> friends.any { it.id == id } }
     val shown = friends.filter { it.matchesName(query.trim()) }
+    val roles = if (group == null) state.chat.friends.filter { it.state != "revoked" } else emptyList()
+    val validRoles = roles.filter { it.id in selectedRoles }.mapTo(linkedSetOf()) { it.id }
+    val shownRoles = roles.filter { it.matchesName(query.trim()) }.sortedBy { it.displayName }
     Header(
         title = if (group == null) "创建共享群" else "邀请好友",
         back = back,
         actions = {
             TextButton(
                 enabled = !state.busy && if (group == null) title.isNotBlank() else valid.isNotEmpty(),
-                onClick = { save(title.trim(), valid) },
+                onClick = { save(title.trim(), valid, validRoles) },
             ) {
                 val action = if (group == null) "创建" else "邀请"
-                Text(if (valid.isEmpty()) action else "$action（${valid.size}）")
+                val count = valid.size + validRoles.size
+                Text(if (count == 0) action else "$action（$count）")
             }
         },
     )
@@ -64,17 +73,18 @@ internal fun SelectSharedFriends(
                 Field(value = title, change = { title = it.take(64) }, label = "群聊名称", enabled = !state.busy)
             }
         }
-        if (friends.size >= 8) item {
+        if (friends.size + roles.size >= 8) item {
             Box(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Field(query, { query = it }, "搜索好友", enabled = !state.busy)
+                Field(query, { query = it }, if (group == null) "搜索好友与角色" else "搜索好友", enabled = !state.busy)
             }
         }
-        if (shown.isEmpty()) item {
+        if (shown.isEmpty() && shownRoles.isEmpty()) item {
             Text(
                 if (query.isBlank()) "暂无可邀请的好友" else "没有匹配的好友",
                 Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+        if (group == null && shown.isNotEmpty()) item { MemberSection("真人好友") }
         items(shown, key = { it.id }) { friend ->
             val checked = friend.id in selected
             val toggle = {
@@ -84,13 +94,23 @@ internal fun SelectSharedFriends(
                 Checkbox(checked = checked, enabled = !state.busy, onCheckedChange = { toggle() })
             }
         }
+        if (shownRoles.isNotEmpty()) item { MemberSection("AI 角色") }
+        items(shownRoles, key = { it.id }) { role ->
+            val checked = role.id in selectedRoles
+            val toggle = {
+                selectedRoles = ArrayList(if (checked) selectedRoles - role.id else (selectedRoles + role.id).take(100))
+            }
+            PersonRow(name = role.displayName, avatar = role.avatar, open = toggle) {
+                Checkbox(checked = checked, enabled = !state.busy, onCheckedChange = { toggle() })
+            }
+        }
     }
 }
 
 @Composable
 internal fun SharedGroupSettings(
     state: AppState, group: SharedGroup, model: AppViewModel, back: () -> Unit,
-    members: () -> Unit, invite: () -> Unit, search: () -> Unit, edit: (String) -> Unit,
+    members: () -> Unit, invite: () -> Unit, search: () -> Unit, edit: (String) -> Unit, roles: () -> Unit,
 ) {
     val me = group.members.firstOrNull { it.id == state.profile?.id }
     val owner = me?.id == group.ownerId
@@ -102,6 +122,9 @@ internal fun SharedGroupSettings(
         SettingRow(title = "查找聊天记录", click = search)
         SettingRow(title = "群成员", value = group.members.size.toString(), click = members)
         if (group.active) SettingRow(title = "邀请好友", click = invite)
+        if (group.active) SettingRow(
+            title = "群内 AI", value = group.members.count { it.isRole }.toString(), click = roles,
+        )
         Spacer(Modifier.height(10.dp))
         SettingRow(title = "群聊名称", value = group.title, click = if (owner && group.active) ({ edit("title") }) else null)
         if (group.active) {
@@ -112,6 +135,13 @@ internal fun SharedGroupSettings(
                 enabled = true,
                 modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 18.dp),
                 change = { model.setMuted(group.id, it) },
+            )
+            if (owner) SwitchRow(
+                label = "允许 AI 自主交流",
+                checked = group.allowAutonomy,
+                enabled = !state.busy,
+                modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 18.dp),
+                change = { model.editShared(group, "allow_autonomy", it) },
             )
         }
         if (group.active && me != null) {
@@ -214,10 +244,10 @@ internal fun SharedRosterPage(
         }
         items(shown, key = { it.id }) { member ->
             val name = contacts[member.id]?.remark.orEmpty().ifBlank { member.displayName }
-            val manageable = owner && member.id != group.ownerId
+            val manageable = owner && member.id != group.ownerId && !member.isRole
             PersonRow(
                 name = name, avatar = sharedAvatarData(group.id, member.avatarId, state.connected, model),
-                detail = "群主".takeIf { member.id == group.ownerId },
+                detail = if (member.isRole) "AI 角色" else "群主".takeIf { member.id == group.ownerId },
                 open = if (manageable) ({ selected = member.membershipId }) else null,
             ) {
                 if (manageable) Icon(Icons.Outlined.MoreHoriz, contentDescription = "管理$name")

@@ -49,12 +49,12 @@ internal fun MemorySourcePage(
         val matches = sources.filter {
             val eligible = when (type) {
                 SourceFilter.All -> true
-                SourceFilter.Groups -> it.kind == "group_chat"
-                SourceFilter.Left -> it.state == "left"
+                SourceFilter.Groups -> it.isGroup
+                SourceFilter.Left -> it.state == "left" || it.state == "dissolved"
             }
             eligible && it.title.contains(term, ignoreCase = true)
         }
-        matches.sortedBy { it.kind == "group_chat" }
+        matches.sortedBy { it.isGroup }
     }
     BackHandler(onBack = back)
     Header(title = "选择记忆来源", back = back)
@@ -78,6 +78,8 @@ internal fun MemorySourcePage(
                     source.id == currentId && source.state == "left" -> "已选 · 已退出"
                     source.id == currentId -> "已选"
                     source.state == "left" -> "已退出"
+                    source.state == "dissolved" -> "已解散"
+                    source.kind == "shared_chat" -> "共享群"
                     source.state == "inactive" -> "已停用"
                     else -> ""
                 }

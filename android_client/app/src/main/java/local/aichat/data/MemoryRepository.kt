@@ -31,6 +31,7 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
             return MemoryPageData(
                 records = records(result.getJSONArray("records")),
                 nextBefore = if (result.isNull("next_before")) null else result.getLong("next_before"),
+                semanticStatus = result.optionalString("semantic_status"),
             )
         }
         val hits = result.getJSONArray("hits")
@@ -39,7 +40,7 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
                 val hit = hits.getJSONObject(index)
                 records(hit.getJSONArray("records")).first { it.id == hit.getString("anchor_id") }
             }
-        return MemoryPageData(records = found)
+        return MemoryPageData(records = found, semanticStatus = result.optionalString("semantic_status"))
     }
 
     fun nearby(roleId: String, messageId: String, conversationId: String?): List<MemoryRecord> =
@@ -63,8 +64,16 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
                 title = value.getString("title"),
                 kind = value.getString("source"),
                 state = value.getString("state"),
+                crossAllowed = value.getBoolean("cross_allowed"),
             )
         }
+    }
+
+    fun setAccess(roleId: String, sourceId: String, allowed: Boolean) {
+        accounts.command(
+            path = "/v1/roles/$roleId/memory/sources/$sourceId", method = "PUT",
+            body = JSONObject().put("cross_allowed", allowed),
+        )
     }
 
     private fun records(values: JSONArray): List<MemoryRecord> =
@@ -92,8 +101,13 @@ data class MemoryRecord(
 )
 
 /** 已退出的群仍保留可查询的历史。 */
-data class MemorySource(val id: String, val title: String, val kind: String, val state: String) {
+data class MemorySource(
+    val id: String, val title: String, val kind: String, val state: String, val crossAllowed: Boolean,
+) {
     val conversationId: String? get() = id.takeUnless { kind == "private_chat" }
+    val isGroup get() = kind == "group_chat" || kind == "shared_chat"
 }
 
-data class MemoryPageData(val records: List<MemoryRecord>, val nextBefore: Long? = null)
+data class MemoryPageData(
+    val records: List<MemoryRecord>, val nextBefore: Long? = null, val semanticStatus: String? = null,
+)
