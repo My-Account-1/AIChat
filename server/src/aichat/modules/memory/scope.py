@@ -33,6 +33,7 @@ class Access:
     room: GroupRoom | None = None
     cutoff: int | None = None
     cutoff_time: str | None = None
+    title: str = '私聊'
     shared: bool = False
 
     def messages(self):
@@ -112,6 +113,7 @@ def access(*, session: Session, scope: MemoryScope) -> Access:
         room = room,
         cutoff = member.history_until,
         cutoff_time = member.history_at,
+        title = member.history_title or room.title,
         shared = shared,
     )
 
@@ -133,9 +135,9 @@ def sources(*, session: Session, scope: MemoryScope) -> list[dict]:
     ] + [
         {
             'id': room.id,
-            'title': room.title,
+            'title': member.history_title or room.title,
             'source': 'shared_chat' if kind == ConversationKind.SHARED else 'group_chat',
-            'state': room.state if member.active or room.state == 'dissolved' else 'left',
+            'state': member.history_state or room.state,
         }
         for room, member, kind in session.execute(statement = query)
     ]

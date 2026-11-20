@@ -30,6 +30,7 @@ class SharedMember(Base):
     joined_seq: Mapped[int]
     cutoff: Mapped[int | None]
     read_seq: Mapped[int]
+    unread: Mapped[int] = mapped_column(default = 0)
     nickname: Mapped[str] = mapped_column(default = '')
     archive: Mapped[dict | None] = mapped_column(JSON, nullable = True)
 

@@ -115,12 +115,12 @@ class SharedGroups:
 
     def _publish(
         self, *, session: Session, room: SharedRoom, closed: Sequence[SharedMember] = (),
-        summaries: bool = False,
+        summaries: bool = False, only: SharedMember | None = None,
     ) -> list[str]:
         room.revision += 1
         active = shared_roster(session = session, group_id = room.id)
         roster, settings = self._roster(session = session, group_id = room.id, active = active)
-        recipients = [member for member, _ in active] + list(closed)
+        recipients = [only] if only is not None else [member for member, _ in active] + list(closed)
         for member in recipients:
             value = (
                 self._archive_view(session = session, member = member) if member.archive is not None
@@ -145,6 +145,7 @@ class SharedGroups:
             member.membership_id = str(uuid4())
             member.joined_seq = sequence
             member.read_seq = sequence
+            member.unread = 0
             member.cutoff = None
             member.archive = None
 
@@ -249,7 +250,10 @@ class SharedGroups:
                     row.allow_autonomy = allow_autonomy
                     if not allow_autonomy:
                         cancel_wakes(session = session, conversation_id = group_id, role_id = role_id)
-            recipients = self._publish(session = session, room = room, summaries = remove)
+            recipients = self._publish(
+                session = session, room = room, summaries = remove,
+                only = actor if not remove and nickname is None else None,
+            )
             return self._current(session = session, room = room, member = actor), recipients
 
     def role_changed(self, *, session: Session, role: Role) -> None:

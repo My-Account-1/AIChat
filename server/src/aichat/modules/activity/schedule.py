@@ -1,6 +1,7 @@
 """持久预约、默认活动和任务启动资格。"""
 
 import hashlib
+import math
 import random
 import time
 from datetime import datetime, time as day_time, timedelta
@@ -267,17 +268,19 @@ class ActivitySchedule:
             return None
         candidates = wake.decision.get('candidates')
         if candidates is None:
-            roles = list(session.scalars(
-                statement = select(GroupMember.role_id).where(
+            roles = [
+                role_id for role_id, owner in session.execute(statement = select(Role.id, Role.account_id)
+                .join(GroupMember, GroupMember.role_id == Role.id).where(
                     GroupMember.group_id == room.id, GroupMember.active.is_(True),
                     GroupMember.allow_autonomy.is_(True),
-                ).order_by(GroupMember.role_id),
-            ))
+                ).order_by(Role.id))
+                if self.billing.limits(session = session, account_id = owner).group
+            ]
             candidates = random.sample(population = roles, k = min(len(roles), self.options.group_candidates))
         while candidates:
             member = session.get(entity = GroupMember, ident = (room.id, candidates[0]))
             if member.active and member.allow_autonomy:
-                wake.decision = {'kind': 'group_default', 'after': seq, 'candidates': candidates}
+                wake.decision = wake.decision | {'after': seq, 'candidates': candidates}
                 return candidates[0]
             candidates = candidates[1:]
         self._reset_group(wake = wake, now = now)
@@ -343,7 +346,7 @@ class ActivitySchedule:
             return False
         if room:
             member = session.get(entity = GroupMember, ident = (room.id, role.id))
-            if not (room.allow_autonomy and member.allow_autonomy):
+            if not (room.allow_autonomy and member.allow_autonomy) and task.config_snapshot is None:
                 if room.shared:
                     task.status = 'paused'
                     if wake and wake.role_id is None and wake.status == 'scheduled':
@@ -377,12 +380,13 @@ class ActivitySchedule:
             or any(priority == 1 for _, priority in inputs)
         )
         task.scene = scene
-        if self.eligibility_at(
+        eligible_at = self.eligibility_at(
             session = session, task = task, role_config = role.config,
             preferred_at = due, continuing = continued, now = now,
-        ) > now:
-            if kind == 'group_default' and task.quiet_gate and task.quiet_gate['until'] > now:
-                self._advance_probe(wake = wake, now = now, spoke = False, deferred = task.quiet_gate['until'])
+        )
+        if eligible_at > now:
+            if kind == 'group_default':
+                self._advance_probe(wake = wake, now = now, spoke = False, deferred = eligible_at)
                 task.status = 'paused'
             return False
         if inputs and wake and kind == 'group_default':
@@ -426,12 +430,17 @@ class ActivitySchedule:
         self, *, wake: Appointment, now: float, spoke: bool, deferred: float | None = None,
     ) -> None:
         remaining = wake.decision['candidates'][1:]
+        deferred_times = wake.decision.get('candidate_ready_at', {})
+        if deferred is not None and math.isfinite(deferred):
+            deferred_times = deferred_times | {wake.decision['candidates'][0]: deferred}
         if spoke or not remaining:
             self._reset_group(wake = wake, now = now)
-            if deferred is not None:
-                wake.due_at = max(wake.due_at, deferred)
+            if not spoke:
+                future = [time for time in deferred_times.values() if time > now]
+                if future:
+                    wake.due_at = min(wake.due_at, min(future))
         else:
-            wake.decision = wake.decision | {'candidates': remaining}
+            wake.decision = wake.decision | {'candidates': remaining, 'candidate_ready_at': deferred_times}
 
     def finish(
         self, *, session: Session, task: ReplyTask, decision: dict | None, spoke: bool, pending: bool,

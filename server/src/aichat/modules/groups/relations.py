@@ -135,6 +135,7 @@ def enter(*, session: Session, room: GroupRoom, role_id: str, sequence: int) -> 
         member.active = True
         member.history_until = None
         member.history_at = None
+        member.history_title = member.history_state = None
         member.joined_after = sequence
         member.silent_until = member.last_spoke = 0
         member.waiting = False
@@ -146,6 +147,9 @@ def leave(*, session: Session, member: GroupMember, sequence: int) -> None:
     member.failed_task_id = None
     member.history_until = sequence
     member.history_at = datetime.now(tz = UTC).isoformat()
+    room = session.get(entity = GroupRoom, ident = member.group_id)
+    member.history_title = room.title
+    member.history_state = 'dissolved' if room.state == 'dissolved' else 'left'
     if sequence and session.get(entity = GroupBoundary, ident = (member.group_id, sequence)) is None:
         session.add(instance = GroupBoundary(group_id = member.group_id, seq = sequence))
         session.flush()

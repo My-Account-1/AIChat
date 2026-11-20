@@ -131,18 +131,19 @@ class Memory:
             allowed = access(session = session, scope = scope)
             if not allowed.shared:
                 return None
-            if self.semantic is None or not self.semantic.credentials.shared_index().available:
+            if self.semantic is None:
                 return 'keyword_only'
-            if self.semantic.shared_index_failed:
-                return 'keyword_only'
+            unavailable = (
+                not self.semantic.credentials.shared_index().available or self.semantic.shared_index_failed
+            )
             vectors = select(SearchChunk.vector).where(SearchChunk.conversation_id == allowed.conversation_id)
             if allowed.cutoff is not None:
                 vectors = vectors.where(SearchChunk.last_seq <= allowed.cutoff)
             if session.scalar(statement = vectors.where(SearchChunk.vector.is_not(None)).limit(1)) is None:
-                return 'pending'
+                return 'keyword_only' if unavailable else 'pending'
             if session.scalar(statement = vectors.with_only_columns(SearchChunk.id)
                               .where(SearchChunk.vector.is_(None)).limit(1)) is not None:
-                return 'partial'
+                return 'partial_unavailable' if unavailable else 'partial'
             return 'ready'
 
     def _records(self, *, session: Session, rows: list[Message], allowed: Access) -> list[dict]:
@@ -163,7 +164,7 @@ class Memory:
         for value in values:
             value['text'] = memory_body(text = value['text'], asset = value['asset'])
             value['source'] = 'shared_chat' if allowed.shared else 'group_chat' if allowed.room else 'private_chat'
-            value['source_title'] = allowed.room.title if allowed.room else '私聊'
+            value['source_title'] = allowed.title
             value['sender_revoked'] = value['sender_id'] in revoked
         return values
 

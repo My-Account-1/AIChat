@@ -8,6 +8,7 @@ import httpx
 
 from aichat.adapters.credentials import CredentialFailure, Credentials, check_response
 from aichat.config import ModelService
+from aichat.adapters.request_scope import check_reply_scope
 from aichat.storage.database import Database
 from aichat.storage.media import MediaCall
 from aichat.storage.tables import ModelCall
@@ -76,6 +77,7 @@ class CompletionGateway:
         json_mode: bool = False,
         asset_id: str | None = None,
     ) -> dict:
+        check_reply_scope()
         key = self.credentials.bind(account_id = account_id, group = model.api_key_env)
         request = {
             'model': model.model,

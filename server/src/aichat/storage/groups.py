@@ -37,6 +37,8 @@ class GroupMember(Base):
     active: Mapped[bool] = mapped_column(default = True)
     history_until: Mapped[int | None]
     history_at: Mapped[str | None]
+    history_title: Mapped[str | None]
+    history_state: Mapped[str | None]
     joined_after: Mapped[int] = mapped_column(default = 0)
     last_spoke: Mapped[float] = mapped_column(default = 0)
     silent_until: Mapped[float] = mapped_column(default = 0)

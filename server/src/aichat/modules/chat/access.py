@@ -21,7 +21,7 @@ class ChatAccess:
     shared: SharedMember | None = None
 
     @property
-    def has_roles(self) -> bool:
+    def exposes_media_notes(self) -> bool:
         return self.conversation.kind in (ConversationKind.PRIVATE, ConversationKind.GROUP)
 
     def records(self):

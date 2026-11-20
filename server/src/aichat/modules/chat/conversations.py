@@ -82,19 +82,31 @@ class ChatStore:
                 Message.seq > read_seq,
             )
         )
+        return self._summary_value(
+            conversation = conversation, last = last, read_seq = read_seq, unread = unread,
+            state = state if member else room.state if room else role.state,
+            since = room.created_at if room else role.added_at if role else created_at,
+        )
+
+    def _summary_value(
+        self, *, conversation: Conversation, last: Message | None, read_seq: int,
+        unread: int, state: str, since: str,
+    ) -> dict:
         preview = last.text if last else ''
         if last and last.kind in ('image', 'voice', 'sticker', 'file'):
             preview = {'image': '[图片]', 'voice': '[语音]', 'sticker': '[表情]', 'file': '[文件]'}[last.kind]
         return {
             'id': conversation.id,
             'role_id': conversation.role_id,
-            'state': state if member else room.state if room else role.state,
+            'state': state,
             'type': conversation.kind,
             'read_seq': read_seq,
             'unread': unread,
             'last_text': preview,
+            'last_sender_id': last.sender_id if last else None,
+            'last_sender_name': last.sender_name if last else None,
             'last_seq': last.seq if last else 0,
-            'last_at': last.created_at if last else room.created_at if room else role.added_at if role else created_at,
+            'last_at': last.created_at if last else since,
             'reply_error': conversation.reply_error,
         }
 
@@ -102,8 +114,11 @@ class ChatStore:
         conversation = session.get(entity = Conversation, ident = conversation_id)
         if conversation.kind == ConversationKind.SHARED:
             room = session.get(entity = SharedRoom, ident = conversation_id)
+            latest, failures = self._shared_details(session = session, group_id = room.id)
             for member, _ in shared_roster(session = session, group_id = conversation_id, with_profiles = False):
-                self.shared_summary(session = session, room = room, member = member)
+                self.shared_summary(
+                    session = session, room = room, member = member, details = (latest, failures),
+                )
             return
         value = self._summary(session = session, conversation = conversation)
         emit(
@@ -150,25 +165,39 @@ class ChatStore:
             )
         return value
 
+    def _shared_details(
+        self, *, session: Session, group_id: str, cutoff: int | None = None,
+    ) -> tuple[Message | None, list]:
+        messages = select(Message).where(Message.conversation_id == group_id)
+        if cutoff is not None:
+            messages = messages.where(Message.seq <= cutoff)
+        last = session.scalar(statement = messages.order_by(Message.seq.desc()).limit(1))
+        failures = [] if cutoff is not None else list(session.execute(statement = select(
+            GroupMember.role_id, Role.account_id, Role.config['nickname'].as_string(), ReplyTask.error,
+        ).select_from(ReplyTask).join(
+            GroupMember, GroupMember.failed_task_id == ReplyTask.id,
+        ).join(Role, Role.id == GroupMember.role_id).where(
+            GroupMember.group_id == group_id, GroupMember.active.is_(True),
+        )).tuples())
+        return last, failures
+
     def shared_summary(
         self, *, session: Session, room: SharedRoom, member: SharedMember, publish: bool = True,
+        details: tuple[Message | None, list] | None = None,
     ) -> dict:
         """群会话投影按个人的未读和可读截至位置生成。"""
-        value = self._summary(
-            session = session,
+        last, failures = details if details is not None else self._shared_details(
+            session = session, group_id = room.id, cutoff = member.cutoff,
+        )
+        value = self._summary_value(
             conversation = session.get(entity = Conversation, ident = room.id),
-            member = member,
+            last = last,
+            read_seq = member.read_seq,
+            unread = member.unread,
             state = 'active' if member.cutoff is None else 'archived',
-            created_at = room.group.created_at,
+            since = room.group.created_at,
         )
         if member.cutoff is None:
-            failures = session.execute(statement = select(
-                GroupMember.role_id, Role.account_id, Role.config['nickname'].as_string(), ReplyTask.error,
-            ).select_from(ReplyTask).join(
-                GroupMember, GroupMember.failed_task_id == ReplyTask.id,
-            ).join(Role, Role.id == GroupMember.role_id).where(
-                GroupMember.group_id == room.id, GroupMember.active.is_(True),
-            )).tuples()
             value['reply_failures'] = [
                 {
                     'role_id': role_id, 'name': name,
@@ -287,7 +316,7 @@ class ChatStore:
                 if recorded != links:
                     raise AccountError(message = '消息重试关联不一致', status = 409)
                 return message_payloads(
-                    session = session, rows = [existing], include_notes = access.has_roles,
+                    session = session, rows = [existing], include_notes = access.exposes_media_notes,
                 )[0]
             if state == 'archived':
                 raise AccountError(message = '当前群聊为只读历史', status = 409)
@@ -339,7 +368,7 @@ class ChatStore:
             )
             value = self.publish_message(
                 session = session, message = message, links = links, asset = asset,
-                include_notes = access.has_roles,
+                include_notes = access.exposes_media_notes,
             )
             if access.shared is not None:
                 cancel_wakes(session = session, conversation_id = conversation_id, group_default = True)
@@ -367,6 +396,12 @@ class ChatStore:
     ) -> dict:
         session.add(instance = message)
         session.flush()
+        if session.get(entity = Conversation, ident = message.conversation_id).kind == ConversationKind.SHARED:
+            session.execute(statement = update(SharedMember).where(
+                SharedMember.group_id == message.conversation_id,
+                SharedMember.cutoff.is_(None),
+                SharedMember.account_id != message.sender_id,
+            ).values(unread = SharedMember.unread + 1))
         save_links(session = session, message_id = message.id, links = links)
         media = None
         if asset is not None:
@@ -432,6 +467,11 @@ class ChatStore:
             if access.shared is not None:
                 publish = target > access.shared.read_seq
                 if publish:
+                    count = session.scalar(statement = access.records().with_only_columns(func.count()).where(
+                        Message.seq > access.shared.read_seq, Message.seq <= target,
+                        Message.sender_id != account_id,
+                    ))
+                    access.shared.unread = max(0, access.shared.unread - count)
                     access.shared.read_seq = target
                 return self.shared_summary(
                     session = session, member = access.shared, publish = publish,
@@ -475,13 +515,14 @@ class ChatStore:
                     raise AccountError(message = '该角色正在处理新消息', status = 409)
                 failed.status = 'queued'
                 failed.error = None
+                failed.config_snapshot = None
                 failed.wake_id = None
                 failed.protect_first = True
                 failed.manual_retry = True
                 member.failed_task_id = None
                 self.emit_conversation(session = session, conversation_id = conversation_id)
                 return
-            if not access.has_roles:
+            if conversation.kind == ConversationKind.HUMAN:
                 raise AccountError(message = '真人会话没有角色回复任务', status = 404)
             if self.interaction_state(session = session, access = access) != 'active':
                 raise AccountError(message = '当前会话已停用', status = 409)

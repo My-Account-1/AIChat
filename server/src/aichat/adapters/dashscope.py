@@ -9,6 +9,7 @@ import httpx
 from sqlite_vec import serialize_float32
 
 from aichat.adapters.credentials import CredentialFailure, Credentials, check_response
+from aichat.adapters.request_scope import check_reply_scope
 from aichat.config import SemanticSearch
 from aichat.storage.activity import RetrievalCall
 from aichat.storage.database import Database
@@ -35,6 +36,7 @@ class DashScope:
         self, *, route: str, body: dict, account_id: str | None, task_id: str | None,
         operation: str, unit_price: Decimal,
     ) -> dict:
+        check_reply_scope()
         key = (
             self.credentials.shared_index() if account_id is None
             else self.credentials.bind(account_id = account_id, group = self.config.api_key_env)

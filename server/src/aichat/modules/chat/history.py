@@ -41,7 +41,7 @@ def page(
     has_older = first is not None and session.scalar(statement = scope.with_only_columns(Message.seq)
         .where(Message.seq < first).limit(1)) is not None
     return {
-        'messages': message_payloads(session = session, rows = rows, include_notes = access.has_roles),
+        'messages': message_payloads(session = session, rows = rows, include_notes = access.exposes_media_notes),
         'has_older': has_older,
         'has_newer': bool(rows and rows[-1].seq < latest),
         'latest_seq': latest,
@@ -53,7 +53,7 @@ def search(
 ) -> dict:
     return _matches(
         session = session, scope = access.records(), query = query,
-        before = before, limit = limit, include_notes = access.has_roles,
+        before = before, limit = limit, include_notes = access.exposes_media_notes,
     )
 
 

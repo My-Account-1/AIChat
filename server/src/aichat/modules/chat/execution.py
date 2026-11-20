@@ -7,6 +7,7 @@ import time
 
 from aichat.adapters.chat_completions import ModelFailure
 from aichat.adapters.credentials import CredentialFailure
+from aichat.adapters.request_scope import ReplyScopeChanged, reply_scope
 from aichat.config import Settings
 from aichat.modules.chat.tasks import ReplyStore
 from aichat.modules.chat.replies import ReplyEngine
@@ -93,6 +94,18 @@ class ReplyWorker:
             await asyncio.sleep(delay = min(delay, self.settings.chat.poll_seconds))
 
     async def execute(self, *, task_id: str) -> None:
+        token = reply_scope.set(lambda: self.store.check_request(task_id = task_id))
+        try:
+            while self.store.permitted(task_id = task_id):
+                try:
+                    await self._execute(task_id = task_id)
+                    return
+                except ReplyScopeChanged:
+                    continue
+        finally:
+            reply_scope.reset(token)
+
+    async def _execute(self, *, task_id: str) -> None:
         task = self.store.task(task_id = task_id)
         group = self.store.is_group(conversation_id = task.conversation_id)
         try:
@@ -198,6 +211,8 @@ class ReplyWorker:
         except ModelFailure as error:
             self.store.fail(task_id = task_id, error = str(error), public_error = str(error))
         except asyncio.CancelledError:
+            raise
+        except ReplyScopeChanged:
             raise
         except Exception:
             self.store.fail(task_id = task_id, error = '内部执行失败')
