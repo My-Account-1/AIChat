@@ -1,7 +1,12 @@
 package local.aichat.data
 
+import android.content.ContentResolver
+import android.content.Intent
 import android.content.SharedPreferences
+import android.net.Uri
+import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
@@ -11,21 +16,71 @@ internal class MomentsRepository(
     private val accounts: AccountRepository,
     private val media: MediaRepository,
     private val drafts: SharedPreferences,
+    private val resolver: ContentResolver,
+    private val draftFiles: File,
 ) {
     private fun draftKey(session: Session) = session.serverId + ":" + session.accountId
 
     fun draft(session: Session): MomentDraft? =
         drafts.getString(draftKey(session), null)?.let(MomentDraft::decode)
 
-    fun saveDraft(session: Session, draft: MomentDraft?) {
+    /** 单张图不可读取时保留文字、受众及其余图片。 */
+    fun saveDraft(session: Session, draft: MomentDraft?): Int {
         val key = draftKey(session)
+        val path = MessageDigest.getInstance("SHA-256").digest(key.toByteArray()).toHexString()
+        val folder = File(draftFiles, path)
+        val previous = draft(session)
+        val staged = mutableListOf<File>()
+        val photos = draft?.photos.orEmpty().mapNotNull { location ->
+            val uri = Uri.parse(location)
+            if (uri.scheme == "file") location
+            else try {
+                resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                location
+            } catch (_: SecurityException) {
+                copyDraftPhoto(uri, folder)?.also(staged::add)?.let { Uri.fromFile(it).toString() }
+            }
+        }
         val editor = drafts.edit()
-        if (draft == null) editor.remove(key) else editor.putString(key, draft.encode())
-        if (!editor.commit()) throw IOException("草稿保存失败")
+        if (draft == null) editor.remove(key) else editor.putString(key, draft.copy(photos = photos).encode())
+        if (!editor.commit()) {
+            staged.forEach { it.delete() }
+            throw IOException("草稿保存失败")
+        }
+        for (location in previous?.photos.orEmpty() - photos.toSet()) {
+            val uri = Uri.parse(location)
+            if (uri.scheme == "file") File(checkNotNull(uri.path)).delete()
+            else try {
+                resolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: SecurityException) {
+                // 原图权限可能已被系统撤回。
+            }
+        }
+        return draft?.photos.orEmpty().size - photos.size
+    }
+
+    private fun copyDraftPhoto(uri: Uri, folder: File): File? {
+        var copy: File? = null
+        return try {
+            val source = resolver.openInputStream(uri) ?: return null
+            source.use {
+                folder.mkdirs()
+                val destination = File.createTempFile("photo-", ".img", folder)
+                copy = destination
+                destination.outputStream().use(source::copyTo)
+                destination
+            }
+        } catch (_: IOException) {
+            copy?.delete()
+            null
+        } catch (_: SecurityException) {
+            copy?.delete()
+            null
+        }
     }
 
     fun clearPublishedDraft(session: Session) {
-        drafts.edit().remove(draftKey(session)).apply()
+        saveDraft(session, null)
     }
 
     private fun write(path: String, method: String, body: JSONObject) {

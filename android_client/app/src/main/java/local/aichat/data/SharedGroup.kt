@@ -5,7 +5,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** 成员代次用于重入后清除历史窗口，也用于核对成员操作。 */
-data class SharedGroupMember(val person: Person, val nickname: String, val membershipId: String) {
+data class SharedGroupMember(
+    val person: Person, val nickname: String, val membershipId: String, val avatarId: String?,
+) {
     val id get() = person.id
     val displayName get() = nickname.ifBlank { person.nickname }
 
@@ -14,6 +16,7 @@ data class SharedGroupMember(val person: Person, val nickname: String, val membe
             person = Person.from(value),
             nickname = value.getString("group_nickname"),
             membershipId = value.getString("membership_id"),
+            avatarId = value.optionalString("avatar_id"),
         )
     }
 }
@@ -30,7 +33,6 @@ data class SharedGroup(
 ) {
     val active get() = cutoff == null
     fun allows(seq: Long) = cutoff == null || seq <= cutoff
-    fun avatars(): List<String?> = members.take(4).map { it.person.avatar }
 
     companion object {
         fun from(value: JSONObject): SharedGroup {
@@ -76,6 +78,8 @@ private fun JSONObject.historyMessages(): List<ChatMessage> {
 
 /** 群资料写入按修订号合并。实时事件与历史窗口各自推进。 */
 internal class SharedGroupRepository(private val accounts: AccountRepository) {
+    private val avatarLocks = Array(16) { Any() }
+
     private fun url(id: String) = "/v1/shared-groups/$id"
 
     private fun update(path: String, body: JSONObject, method: String = "POST"): SharedGroup {
@@ -114,6 +118,15 @@ internal class SharedGroupRepository(private val accounts: AccountRepository) {
         path = url(id) + "/dissolve", body = JSONObject().put("confirmation_id", token),
     )
 
+    fun avatar(groupId: String, avatarId: String): String = synchronized(avatarLocks[avatarId.hashCode() and 15]) {
+        val session = checkNotNull(accounts.session)
+        val cached = accounts.local.entity(session, "shared_avatar", avatarId)
+        if (cached != null) return@synchronized cached.getString("avatar")
+        val value = accounts.command(session, url(groupId) + "/avatars/$avatarId", "GET")
+        accounts.local.saveEntity(session, "shared_avatar", avatarId, value)
+        value.getString("avatar")
+    }
+
     fun cachedHead(group: SharedGroup): MessageWindow? {
         val session = checkNotNull(accounts.session)
         val value = accounts.local.entity(session, "shared_head", group.id) ?: return null
@@ -137,10 +150,11 @@ internal class SharedGroupRepository(private val accounts: AccountRepository) {
         return MessageWindow.from(value)
     }
 
-    fun search(id: String, query: String, before: Long?): SharedSearch {
+    fun search(id: String?, query: String, before: Long?): SharedSearch {
         val position = before?.let { "&before=$it" }.orEmpty()
+        val path = if (id == null) "/v1/conversations/shared-search" else "/v1/conversations/$id/messages/search"
         val value = accounts.command(
-            path = "/v1/conversations/$id/messages/search?query=${Uri.encode(query)}$position", method = "GET",
+            path = "$path?query=${Uri.encode(query)}$position", method = "GET",
         )
         return SharedSearch(
             messages = value.historyMessages(),

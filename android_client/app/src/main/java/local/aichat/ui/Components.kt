@@ -59,6 +59,7 @@ internal fun Header(
     back: (() -> Unit)? = null,
     subtitle: String? = null,
     wideActions: Boolean = false,
+    centerTitle: Boolean = back != null,
     titleEnd: (@Composable () -> Unit)? = null,
     actions: (@Composable () -> Unit)? = null,
 ) {
@@ -72,11 +73,11 @@ internal fun Header(
             }
         Column(
             Modifier.align(Alignment.Center).fillMaxWidth().padding(
-                start = if (back == null) 18.dp else side,
-                end = if (back != null || wideActions) side else 64.dp,
+                start = if (centerTitle) side else 18.dp,
+                end = if (centerTitle || wideActions) side else 64.dp,
             ),
             horizontalAlignment =
-                if (back == null) Alignment.Start else Alignment.CenterHorizontally,
+                if (centerTitle) Alignment.CenterHorizontally else Alignment.Start,
         ) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),

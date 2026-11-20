@@ -173,6 +173,11 @@ internal fun HumanProfilePage(
             ).joinToString("\n"),
         )
         Spacer(Modifier.height(10.dp))
+        SettingRow(
+            title = if (contact.state == "active") "发消息" else "查看聊天记录",
+            click = chat,
+        )
+        Spacer(Modifier.height(10.dp))
         SettingRow(title = "备注", value = contact.remark, click = remark)
         SwitchRow(
             label = "消息免打扰",
@@ -187,11 +192,6 @@ internal fun HumanProfilePage(
                 val change = if (contact.stoppedByMe) ContactChange.Resume else ContactChange.Stop
                 model.changeContact(contact, change)
             }),
-        )
-        Spacer(Modifier.height(10.dp))
-        SettingRow(
-            title = if (contact.state == "active") "发消息" else "查看聊天记录",
-            click = chat,
         )
         if (!contact.active && !contact.stopped) {
             val request = contact.requestId

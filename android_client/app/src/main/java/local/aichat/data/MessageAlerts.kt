@@ -13,7 +13,6 @@ data class MessageAlert(
     val messageId: String,
     val sequence: Long,
     val conversationId: String,
-    val roleId: String?,
     val title: String,
     val text: String,
 )
@@ -64,7 +63,6 @@ internal class MessageAlerts(private val preferences: SharedPreferences) {
                 messageId = message.id,
                 sequence = message.seq,
                 conversationId = summary.id,
-                roleId = summary.roleId,
                 title = if (settings.preview) title else "AIChat",
                 text = text,
             )

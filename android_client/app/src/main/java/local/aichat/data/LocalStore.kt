@@ -47,7 +47,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         )
         db.execSQL(
             """CREATE TABLE outbox(server_id TEXT, account_id TEXT, id TEXT, conversation_id TEXT NOT NULL,
-               text TEXT NOT NULL, links TEXT NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL,
+               text TEXT NOT NULL, links TEXT NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL, membership_id TEXT,
                PRIMARY KEY(server_id, account_id, id))"""
         )
     }
@@ -270,6 +270,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         text: String,
         links: MessageLinks = MessageLinks(),
         consumeDraft: Boolean = links.nudge == null,
+        membershipId: String? = null,
     ) {
         val db = writableDatabase
         db.beginTransaction()
@@ -286,6 +287,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                     put("links", links.cached().toString())
                     put("created_at", java.time.Instant.now().toString())
                     put("status", "pending")
+                    put("membership_id", membershipId)
                 },
             )
             if (consumeDraft) writeDraft(session, conversationId, ChatDraft())
@@ -299,7 +301,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         val result = mutableListOf<ChatMessage>()
         readableDatabase
             .rawQuery(
-                """SELECT id, conversation_id, text, created_at, status, links FROM outbox
+                """SELECT id, conversation_id, text, created_at, status, links, membership_id FROM outbox
                    WHERE server_id = ? AND account_id = ? ORDER BY created_at""",
                 arrayOf(session.serverId, session.accountId),
             )
@@ -316,6 +318,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                         status = it.getString(4),
                         senderId = session.accountId,
                         links = MessageLinks.from(JSONObject(it.getString(5))),
+                        membershipId = it.getString(6),
                     )
                 )
             }
@@ -326,6 +329,18 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         writableDatabase.update(
             "outbox",
             ContentValues().apply { put("status", status) },
+            "server_id = ? AND account_id = ? AND id = ?",
+            arrayOf(session.serverId, session.accountId, id),
+        )
+    }
+
+    fun retryOutbox(session: Session, id: String, membershipId: String?) {
+        writableDatabase.update(
+            "outbox",
+            ContentValues().apply {
+                put("status", "pending")
+                put("membership_id", membershipId)
+            },
             "server_id = ? AND account_id = ? AND id = ?",
             arrayOf(session.serverId, session.accountId, id),
         )

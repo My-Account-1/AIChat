@@ -31,10 +31,11 @@ import local.aichat.feature.contacts.PersonRow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import local.aichat.app.AppState
+import local.aichat.app.AppViewModel
 import local.aichat.ui.*
 
 @Composable
-internal fun TabBar(tab: Int, select: (Int) -> Unit, totalUnread: Int = 0) {
+internal fun TabBar(tab: Int, select: (Int) -> Unit, totalUnread: Int = 0, requests: Int = 0) {
     val labels = listOf("消息", "联系人", "发现", "我")
     val icons =
         listOf(
@@ -49,7 +50,11 @@ internal fun TabBar(tab: Int, select: (Int) -> Unit, totalUnread: Int = 0) {
             HorizontalDivider(thickness = 0.5.dp)
             Row(Modifier.fillMaxWidth().selectableGroup()) {
                 labels.forEachIndexed { index, label ->
-                    val unread = if (index == 0) totalUnread else 0
+                    val unread = when (index) {
+                        0 -> totalUnread
+                        1 -> requests
+                        else -> 0
+                    }
                     val tint = if (tab == index) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                     Column(
                         modifier =
@@ -84,6 +89,7 @@ internal fun TabBar(tab: Int, select: (Int) -> Unit, totalUnread: Int = 0) {
 @Composable
 internal fun HomePage(
     state: AppState,
+    model: AppViewModel,
     tab: Int,
     profile: () -> Unit,
     settings: () -> Unit,
@@ -101,6 +107,8 @@ internal fun HomePage(
     var menu by remember { mutableStateOf(false) }
     Header(
         title = titles[tab],
+        centerTitle = tab != 3,
+        wideActions = tab == 0 || tab == 1,
         actions = {
             if (tab == 0 || tab == 1) {
                 IconButton(onClick = search) {
@@ -154,7 +162,7 @@ internal fun HomePage(
             val conversations =
                 state.chat.visibleConversations
                     .filter {
-                        it.roleId == null || it.lastSeq > 0 || it.state == "inactive" ||
+                        it.id in groups || it.id in sharedGroups || it.lastSeq > 0 || it.state == "inactive" ||
                             it.id in state.chat.drafts || it.id in pendingConversations
                     }
                     .sortedByDescending { it.lastAt }
@@ -185,7 +193,7 @@ internal fun HomePage(
                                 if (group != null)
                                     GroupAvatar(group.avatars(state.profile, friends))
                                 else if (shared != null)
-                                    GroupAvatar(shared.avatars())
+                                    SharedGroupAvatar(shared, model, state.connected)
                                 else Avatar(size = 48, imageData = friend?.avatar ?: human?.peer?.avatar)
                                 if (conversation.unread > 0 && muted) {
                                     Box(
@@ -234,6 +242,10 @@ internal fun HomePage(
                                     Text(
                                         text = buildAnnotatedString {
                                             when {
+                                                conversation.state in listOf("removed", "archived") ->
+                                                    append("[只读] ${conversation.lastText}")
+                                                conversation.state == "inactive" ->
+                                                    append("[已停用] ${conversation.lastText}")
                                                 draftText != null -> {
                                                     withStyle(SpanStyle(color = colors.error)) { append("[草稿] ") }
                                                     append(draftText)
@@ -242,10 +254,6 @@ internal fun HomePage(
                                                     append("[发送失败]")
                                                 }
                                                 pending -> append("[待发送]")
-                                                conversation.state == "inactive" ->
-                                                    append("[已停用] ${conversation.lastText}")
-                                                conversation.state in listOf("removed", "archived") ->
-                                                    append("[只读] ${conversation.lastText}")
                                                 else -> append(conversation.lastText)
                                             }
                                         },
@@ -285,6 +293,7 @@ internal fun HomePage(
                             click = requests,
                         )
                     }
+                    if (people.isNotEmpty()) item { ContactSection("真人好友") }
                     items(people, key = { "human:" + it.id }) { person ->
                         PersonRow(
                             name = person.displayName, avatar = person.peer.avatar,
@@ -297,22 +306,9 @@ internal fun HomePage(
                             )
                         }
                     }
+                    if (friends.isNotEmpty()) item { ContactSection("AI 好友") }
                     items(friends.values.sortedBy { it.displayName }, key = { it.id }) { friend ->
-                        Row(
-                            modifier =
-                                Modifier.fillMaxWidth()
-                                    .clickable { open(friend.id, false) }
-                                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Avatar(size = 42, imageData = friend.avatar)
-                            Text(
-                                friend.displayName,
-                                Modifier.weight(1f).padding(start = 16.dp),
-                                fontSize = 17.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                        PersonRow(name = friend.displayName, avatar = friend.avatar, open = { open(friend.id, false) }) {
                             if (friend.state == "inactive")
                                 Text(
                                     "已停用",
@@ -321,10 +317,6 @@ internal fun HomePage(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                         }
-                        HorizontalDivider(
-                            modifier = Modifier.padding(start = 74.dp),
-                            thickness = 0.5.dp,
-                        )
                     }
                 }
         }
@@ -368,6 +360,16 @@ internal fun HomePage(
             SettingRow(title = "设置", icon = Icons.Outlined.Settings, click = settings)
         }
     }
+}
+
+@Composable
+private fun ContactSection(title: String) {
+    Text(
+        title,
+        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background).padding(horizontal = 16.dp, vertical = 7.dp),
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 @Composable

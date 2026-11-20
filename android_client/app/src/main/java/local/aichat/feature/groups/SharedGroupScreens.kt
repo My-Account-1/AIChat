@@ -7,6 +7,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
@@ -36,11 +38,13 @@ internal fun SelectSharedFriends(
     state: AppState, group: SharedGroup?, back: () -> Unit, save: (String, Set<String>) -> Unit,
 ) {
     var title by rememberSaveable { mutableStateOf("") }
+    var query by rememberSaveable { mutableStateOf("") }
     var selected by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     val members = group?.members.orEmpty().mapTo(hashSetOf()) { it.id }
     val friends = state.chat.contacts.filter { it.active && it.visible && it.id !in members }
         .sortedBy { it.displayName }
     val valid = selected.filterTo(linkedSetOf()) { id -> friends.any { it.id == id } }
+    val shown = friends.filter { it.matchesName(query.trim()) }
     Header(
         title = if (group == null) "创建共享群" else "邀请好友",
         back = back,
@@ -48,7 +52,10 @@ internal fun SelectSharedFriends(
             TextButton(
                 enabled = !state.busy && if (group == null) title.isNotBlank() else valid.isNotEmpty(),
                 onClick = { save(title.trim(), valid) },
-            ) { Text(if (group == null) "创建" else "邀请") }
+            ) {
+                val action = if (group == null) "创建" else "邀请"
+                Text(if (valid.isEmpty()) action else "$action（${valid.size}）")
+            }
         },
     )
     LazyColumn(Modifier.fillMaxSize().imePadding()) {
@@ -57,10 +64,18 @@ internal fun SelectSharedFriends(
                 Field(value = title, change = { title = it.take(64) }, label = "群聊名称", enabled = !state.busy)
             }
         }
-        if (friends.isEmpty()) item {
-            Text("暂无可邀请的好友", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (friends.size >= 8) item {
+            Box(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                Field(query, { query = it }, "搜索好友", enabled = !state.busy)
+            }
         }
-        items(friends, key = { it.id }) { friend ->
+        if (shown.isEmpty()) item {
+            Text(
+                if (query.isBlank()) "暂无可邀请的好友" else "没有匹配的好友",
+                Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        items(shown, key = { it.id }) { friend ->
             val checked = friend.id in selected
             val toggle = {
                 selected = ArrayList(if (checked) selected - friend.id else (selected + friend.id).take(100))
@@ -84,6 +99,7 @@ internal fun SharedGroupSettings(
     Header(title = "群聊信息", back = back)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Spacer(Modifier.height(10.dp))
+        SettingRow(title = "查找聊天记录", click = search)
         SettingRow(title = "群成员", value = group.members.size.toString(), click = members)
         if (group.active) SettingRow(title = "邀请好友", click = invite)
         Spacer(Modifier.height(10.dp))
@@ -98,7 +114,6 @@ internal fun SharedGroupSettings(
                 change = { model.setMuted(group.id, it) },
             )
         }
-        SettingRow(title = "查找聊天记录", click = search)
         if (group.active && me != null) {
             Spacer(Modifier.height(10.dp))
             TextButton(
@@ -168,18 +183,45 @@ internal fun SharedRosterPage(
     state: AppState, group: SharedGroup, model: AppViewModel, back: () -> Unit,
 ) {
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
+    var query by rememberSaveable { mutableStateOf("") }
     var action by remember { mutableStateOf<SharedMemberAction?>(null) }
     val owner = group.active && group.ownerId == state.profile?.id
     Header(title = "群成员（${group.members.size}）", back = back)
     val contacts = state.chat.contacts.associateBy { it.id }
-    LazyColumn {
-        items(group.members, key = { it.id }) { member ->
-            val name = contacts[member.id]?.remark.orEmpty().ifBlank { member.displayName }
-            PersonRow(
-                name = name, avatar = member.person.avatar,
-                detail = "群主".takeIf { member.id == group.ownerId },
-                open = if (owner && member.id != group.ownerId) ({ selected = member.membershipId }) else null,
+    val term = query.trim()
+    val shown = remember(group.members, group.ownerId, state.profile?.id, contacts, term) {
+        group.members.filter { member ->
+            val remark = contacts[member.id]?.remark.orEmpty()
+            listOf(member.displayName, member.person.nickname, member.person.username, remark)
+                .any { it.contains(term, ignoreCase = true) }
+        }.sortedWith(
+            compareBy(
+                { it.id != group.ownerId },
+                { it.id != state.profile?.id },
+                { contacts[it.id]?.remark.orEmpty().ifBlank { it.displayName } },
+                { it.id },
             )
+        )
+    }
+    LazyColumn(Modifier.imePadding()) {
+        if (group.members.size >= 8) item {
+            Box(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                Field(query, { query = it }, "搜索群成员", enabled = true)
+            }
+        }
+        if (shown.isEmpty()) item {
+            Text("没有匹配的群成员", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        items(shown, key = { it.id }) { member ->
+            val name = contacts[member.id]?.remark.orEmpty().ifBlank { member.displayName }
+            val manageable = owner && member.id != group.ownerId
+            PersonRow(
+                name = name, avatar = sharedAvatarData(group.id, member.avatarId, state.connected, model),
+                detail = "群主".takeIf { member.id == group.ownerId },
+                open = if (manageable) ({ selected = member.membershipId }) else null,
+            ) {
+                if (manageable) Icon(Icons.Outlined.MoreHoriz, contentDescription = "管理$name")
+            }
         }
     }
     val member = group.members.firstOrNull { it.membershipId == selected }

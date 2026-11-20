@@ -1,6 +1,5 @@
 package local.aichat.feature.moments
 
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -92,17 +91,6 @@ internal fun PublishMomentPage(
         else back()
     }
     fun leave(keep: Boolean) {
-        if (keep) {
-            try {
-                for (location in photos) {
-                    resolver.takePersistableUriPermission(location.toUri(), Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-            } catch (_: SecurityException) {
-                exit = false
-                model.showError("无法保留所选图片，请重新选择")
-                return
-            }
-        }
         val draft = if (keep && (text.isNotBlank() || photos.isNotEmpty() || choice != null))
             MomentDraft(id = id, text = text, photos = photos, audience = choice)
         else null
@@ -239,7 +227,7 @@ private fun PhotoThumbnail(location: String) {
         value = withContext(Dispatchers.IO) {
             try {
                 val uri = location.toUri()
-                if (Build.VERSION.SDK_INT >= 29) {
+                if (Build.VERSION.SDK_INT >= 29 && uri.scheme == "content") {
                     resolver.loadThumbnail(uri, Size(420, 420), null)
                 } else {
                     val info = BitmapFactory.Options().apply { inJustDecodeBounds = true }

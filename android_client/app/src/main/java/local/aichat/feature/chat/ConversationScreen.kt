@@ -36,6 +36,7 @@ import local.aichat.data.MediaAsset
 import local.aichat.data.MediaInput
 import local.aichat.data.HumanContact
 import local.aichat.data.SharedGroup
+import local.aichat.data.ReferencePreview
 import local.aichat.data.ContactChange
 import local.aichat.data.MessageLinks
 import local.aichat.platform.voiceInput
@@ -183,7 +184,7 @@ internal fun ConversationPage(
     }
 
     fun nudge(roleId: String) {
-        model.send(conversationId, "", MessageLinks(nudge = roleId))
+        model.send(conversationId, "", MessageLinks(nudge = roleId), membershipId = shared?.membershipId)
     }
 
     LaunchedEffect(focusComposer, mentionPicker, target.state) {
@@ -225,6 +226,17 @@ internal fun ConversationPage(
     }
     val summary = state.chat.conversations.firstOrNull { it.id == conversationId }
     val latest = messages.lastOrNull()?.seq ?: 0L
+    val following = paging?.newer != true && !pendingAnchor && !list.canScrollBackward
+    SideEffect { model.followConversation(conversationId, following) }
+    DisposableEffect(conversationId) {
+        onDispose { model.followConversation(conversationId, false) }
+    }
+    fun quoteText(preview: ReferencePreview) = "${name(preview.senderId, preview.senderName)}：${preview.text}"
+    fun locateReference(id: String) {
+        val position = messageIndex[id]
+        if (position != null) scope.launch { list.scrollToItem(position) }
+        else paging?.locate?.invoke(id)
+    }
     fun send(asset: MediaAsset? = null) {
         val consumeDraft = asset == null
         val value = if (consumeDraft) draft else ChatDraft()
@@ -233,12 +245,16 @@ internal fun ConversationPage(
                 mentioned = value.mentions.map { it.roleId }.toSet() intersect participantIds,
                 reference = value.reference,
                 asset = asset,
+                referencePreview = value.referencePreview,
             )
         followSentMessage = true
         if (paging?.newer == true) {
             paging.latest()
         }
-        model.send(conversationId, value.text, links, consumeDraft = consumeDraft)
+        model.send(
+            conversationId, value.text, links,
+            consumeDraft = consumeDraft, membershipId = shared?.membershipId,
+        )
         if (consumeDraft) {
             draft = ChatDraft()
             editor = TextFieldValue()
@@ -362,7 +378,7 @@ internal fun ConversationPage(
             Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface),
             horizontalArrangement = Arrangement.End,
         ) {
-            TextButton(enabled = !paging.loading, onClick = paging.loadNewer) { Text("更新消息") }
+            TextButton(enabled = !paging.loading, onClick = paging.loadNewer) { Text("较新记录") }
             TextButton(enabled = !paging.loading, onClick = paging.latest) { Text("回到最新") }
         }
         LazyColumn(
@@ -395,27 +411,20 @@ internal fun ConversationPage(
                     val person = people[message.senderId]
                     val mentionTarget = mentionOptions.firstOrNull { it.id == message.senderId }
                     val reference = messageIndex[message.links.reference]
-                    val quotedMessage = reference?.let(displayed::get)
+                    val preview = reference?.let { ReferencePreview.from(displayed[it]) } ?: message.links.referencePreview
+                    val groupAvatar = if (shared != null && person != null && message.senderId != accountId)
+                        sharedAvatarData(shared.id, person.avatarId, state.connected, model) else null
                     MessageRow(
                         owner = state.profile,
-                        senderAvatar = human?.peer?.avatar ?: person?.person?.avatar ?: actor?.avatar,
+                        senderAvatar = human?.peer?.avatar ?: groupAvatar ?: contacts[message.senderId]?.peer?.avatar ?: actor?.avatar,
                         sender = sender,
                         showSender = group != null || shared != null,
                         message = message,
                         nudgeName =
                             message.links.nudge?.let { name(it, message.text.removePrefix("拍了拍")) },
-                        reference =
-                            quotedMessage?.let {
-                                "${name(it.senderId, it.senderName)}：${it.text.ifBlank { it.links.asset?.preview.orEmpty() }}"
-                            } ?: "引用消息".takeIf { paging != null && message.links.reference != null },
-                        onReference =
-                            when {
-                                reference != null -> ({
-                                    scope.launch { list.scrollToItem(reference) }
-                                })
-                                paging != null && message.links.reference != null -> ({ paging.locate(message.links.reference) })
-                                else -> null
-                            },
+                        reference = preview?.let(::quoteText),
+                        onReference = message.links.reference?.takeIf { reference != null || paging != null }
+                            ?.let { id -> ({ locateReference(id) }) },
                         actions =
                             if (message.status == "sent" && target.state == "active")
                                 ({ actionMessage = message })
@@ -436,7 +445,7 @@ internal fun ConversationPage(
                         },
                         mentionActor = if (target.state == "active" && mentionTarget != null)
                             ({ mention(mentionTarget) }) else null,
-                        retry = if (target.state == "active") ({ model.retryMessage(message.id) }) else null,
+                        retry = if (target.state == "active") ({ model.retryMessage(message.id, shared?.membershipId) }) else null,
                         attachment =
                             message.links.asset?.let { asset ->
                                 { ChatAttachment(message.id, asset, model, playback) { previewAsset = it } }
@@ -469,23 +478,23 @@ internal fun ConversationPage(
         }
         if (target.state == "active") {
             draft.reference?.let { id ->
-                val source = messageIndex[id]?.let(displayed::get)
-                if (source != null || paging != null) {
-                    val preview = source?.let {
-                        "${name(it.senderId, it.senderName)}：${it.text.ifBlank { it.links.asset?.preview.orEmpty() }}"
-                    } ?: "引用消息"
+                val preview = messageIndex[id]?.let { ReferencePreview.from(displayed[it]) } ?: draft.referencePreview
+                if (preview != null) {
+                    val canLocate = id in messageIndex || paging != null
                     Row(
                         Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer).padding(start = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            preview,
-                            Modifier.weight(1f),
+                            quoteText(preview),
+                            Modifier.weight(1f).then(
+                                if (canLocate) Modifier.clickable { locateReference(id) } else Modifier
+                            ),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.bodySmall,
                         )
-                        IconButton(onClick = { edit(draft.copy(reference = null)) }) {
+                        IconButton(onClick = { edit(draft.copy(reference = null, referencePreview = null)) }) {
                             Icon(Icons.Outlined.Close, contentDescription = "取消引用")
                         }
                     }
@@ -542,7 +551,7 @@ internal fun ConversationPage(
                 model,
                 state.chat.stickers,
                 state.busy,
-                upload = { kind, source -> upload(kind, source) },
+                upload = { kind, source, settled -> upload(kind, source, settled) },
                 sendSticker = { send(it) },
             )
         }
@@ -572,7 +581,7 @@ internal fun ConversationPage(
                     icon = Icons.Outlined.FormatQuote,
                     showChevron = false,
                     click = {
-                        edit(draft.copy(reference = message.id))
+                        edit(draft.copy(reference = message.id, referencePreview = ReferencePreview.from(message)))
                         actionMessage = null
                     },
                 )

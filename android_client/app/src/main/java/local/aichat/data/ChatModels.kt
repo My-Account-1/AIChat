@@ -80,6 +80,7 @@ data class ChatMessage(
     val status: String = "sent",
     val senderId: String = "",
     val links: MessageLinks = MessageLinks(),
+    val membershipId: String? = null,
 ) {
     companion object {
         fun from(value: JSONObject) =
@@ -129,11 +130,27 @@ internal fun JSONObject.optionalString(name: String): String? =
     if (isNull(name)) null else getString(name)
 
 /** 指向数据保存在待发送记录里，重试沿用原来的身份和引用 ID。 */
+data class ReferencePreview(val senderId: String, val senderName: String, val text: String) {
+    fun json() = JSONObject().put("sender_id", senderId).put("sender_name", senderName).put("text", text)
+
+    companion object {
+        fun from(value: JSONObject) = ReferencePreview(
+            value.getString("sender_id"), value.getString("sender_name"), value.getString("text"),
+        )
+
+        fun from(message: ChatMessage) = ReferencePreview(
+            message.senderId, message.senderName,
+            message.text.ifBlank { message.links.asset?.preview.orEmpty() }.take(160),
+        )
+    }
+}
+
 data class MessageLinks(
     val mentioned: Set<String> = emptySet(),
     val reference: String? = null,
     val nudge: String? = null,
     val asset: MediaAsset? = null,
+    val referencePreview: ReferencePreview? = null,
 ) {
     fun applyTo(value: JSONObject): JSONObject =
         value
@@ -144,6 +161,7 @@ data class MessageLinks(
 
     fun cached(): JSONObject =
         applyTo(JSONObject()).put("asset", asset?.toJson() ?: JSONObject.NULL)
+            .put("reference_preview", referencePreview?.json() ?: JSONObject.NULL)
 
     companion object {
         fun from(value: JSONObject): MessageLinks {
@@ -153,6 +171,7 @@ data class MessageLinks(
                 reference = value.optionalString("reference_id"),
                 nudge = value.optionalString("nudge_target_id"),
                 asset = value.optJSONObject("asset")?.let(MediaAsset::from),
+                referencePreview = value.optJSONObject("reference_preview")?.let(ReferencePreview::from),
             )
         }
     }

@@ -9,6 +9,7 @@ import local.aichat.data.ApiException
 import local.aichat.data.ChatMessage
 import local.aichat.data.MessageWindow
 import local.aichat.data.SharedGroup
+import local.aichat.data.mergeMessageRows
 
 internal data class ChatPaging(
     val messages: List<ChatMessage>,
@@ -24,9 +25,6 @@ internal data class ChatPaging(
 )
 
 private enum class Load { Initial, Older, Newer }
-
-private fun combine(first: List<ChatMessage>, second: List<ChatMessage>): List<ChatMessage> =
-    (first + second).associateBy(ChatMessage::id).values.sortedBy(ChatMessage::seq)
 
 /** 历史窗口只拼接相邻页。窗口到达最新消息时才接入已补收的实时记录。 */
 @Composable
@@ -57,10 +55,10 @@ internal fun SharedConversationPage(
             window = when {
                 current == null || direction == Load.Initial -> result
                 direction == Load.Older -> current.copy(
-                    messages = combine(result.messages, current.messages), older = result.older,
+                    messages = mergeMessageRows(result.messages, current.messages), older = result.older,
                 )
                 else -> result.copy(
-                    messages = combine(current.messages, result.messages), older = current.older,
+                    messages = mergeMessageRows(current.messages, result.messages), older = current.older,
                 )
             }
             loaded = true
@@ -85,8 +83,12 @@ internal fun SharedConversationPage(
     val rows = remember(current, live, group.cutoff) {
         val messages = when {
             current == null -> live.filter { it.seq > group.joinedSeq }.takeLast(40)
-            current.newer -> current.messages
-            else -> combine(current.messages, live.filter { it.seq > current.latestSeq })
+            else -> {
+                val shown = current.messages.mapTo(hashSetOf(), ChatMessage::id)
+                mergeMessageRows(current.messages, live.filter {
+                    it.id in shown || (!current.newer && it.seq > current.latestSeq)
+                })
+            }
         }
         messages.filter { group.allows(it.seq) }
     }

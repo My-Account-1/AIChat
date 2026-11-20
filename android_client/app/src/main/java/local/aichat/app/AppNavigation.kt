@@ -62,8 +62,7 @@ private sealed interface Page : Serializable {
     data class SharedRoster(val id: String) : Page
     data class SharedInvite(val id: String) : Page
     data class SharedEdit(val id: String, val field: String) : Page
-    data class SharedSearch(val id: String) : Page
-    data class SharedGroups(val roleId: String) : Page
+    data class CommonGroups(val roleId: String) : Page
     data class Memory(val roleId: String, val source: String? = null, val anchor: String? = null) : Page
     data class Editor(
         val kind: CharacterEditKind,
@@ -92,10 +91,10 @@ private sealed interface Page : Serializable {
             is SharedChat -> shared(id)
             is SharedInfo -> shared(id)
             is SharedRoster -> shared(id)
-            is SharedSearch -> shared(id)
             is SharedInvite -> shared(id, activeOnly = true)
             is SharedEdit -> shared(id, activeOnly = true)
-            is SharedGroups -> role(roleId)
+            is CommonGroups -> role(roleId)
+            is Search -> conversationId == null || state.chat.visibleConversations.any { it.id == conversationId }
             is Memory -> role(roleId)
             is Editor -> when (kind) {
                 CharacterEditKind.EditRole -> role(checkNotNull(entityId))
@@ -151,20 +150,19 @@ internal fun AppNavigation(
         return Page.GroupChat(id, anchor)
     }
 
-    LaunchedEffect(state.pendingAlerts, page, navIdentity) {
-        val first = state.pendingAlerts.firstOrNull() ?: return@LaunchedEffect
+    LaunchedEffect(state.pendingAlerts, state.followingConversation, navIdentity) {
+        if (state.pendingAlerts.isEmpty()) return@LaunchedEffect
         if (navIdentity != state.identityKey) return@LaunchedEffect
-        val notice = state.pendingAlerts.firstOrNull { candidate ->
-            when (page) {
-                is Page.GroupChat -> page.id != candidate.conversationId
-                is Page.SharedChat -> page.id != candidate.conversationId
-                is Page.PrivateChat -> page.roleId != candidate.roleId
-                is Page.HumanChat -> state.chat.contacts.firstOrNull { it.id == page.peerId }?.conversationId != candidate.conversationId
-                else -> true
+        val summaries = state.chat.visibleConversations.associateBy { it.id }
+        for (notice in state.pendingAlerts) {
+            val summary = summaries[notice.conversationId] ?: continue
+            if (notice.conversationId != state.followingConversation && notice.conversationId !in state.alerts.muted &&
+                summary.state == "active" && notice.sequence > summary.readSeq
+            ) {
+                model.notifications.post(state.identityKey, notice)
             }
         }
-        if (notice != null) model.notifications.post(state.identityKey, notice)
-        model.clearAlert(first.messageId)
+        model.clearAlerts(state.pendingAlerts.mapTo(hashSetOf(), local.aichat.data.MessageAlert::messageId))
     }
     LaunchedEffect(state.initialized, navIdentity, notificationDestination) {
         val target = notificationDestination ?: return@LaunchedEffect
@@ -194,7 +192,9 @@ internal fun AppNavigation(
         tab = 0
         stack = arrayListOf(Entry(Page.Home))
     }
-    LaunchedEffect(state.chat.friends, state.chat.groups, state.chat.presets, state.chat.contacts, state.chat.sharedGroups) {
+    LaunchedEffect(state.chat.friends, state.chat.groups, state.chat.presets, state.chat.contacts, state.chat.sharedGroups,
+        state.chat.conversations.map { it.id to it.state },
+    ) {
         if (!state.signedIn || navIdentity != state.identityKey) return@LaunchedEffect
         val prefix = stack.takeWhile { it.page.available(state) }
         stack.drop(prefix.size).forEach { holder.removeState(it.key) }
@@ -218,6 +218,7 @@ internal fun AppNavigation(
                         tab = tab,
                         select = { tab = it },
                         totalUnread = state.chat.visibleConversations.sumOf { it.unread },
+                        requests = state.chat.contacts.count { it.incoming },
                     )
                 }
             },
@@ -237,6 +238,7 @@ internal fun AppNavigation(
                         else -> when (page) {
                             Page.Home -> HomePage(
                                 state = state,
+                                model = model,
                                 tab = tab,
                                 profile = { push(Page.Profile) },
                                 settings = { push(Page.Settings) },
@@ -256,6 +258,7 @@ internal fun AppNavigation(
                             )
                             is Page.Search -> SearchPage(
                                 state = state,
+                                model = model,
                                 contactsOnly = page.contactsOnly,
                                 conversationId = page.conversationId,
                                 back = ::back,
@@ -396,7 +399,7 @@ internal fun AppNavigation(
                                     chat = { open(Page.PrivateChat(friend.id)) },
                                     edit = { push(Page.FriendSettings(friend.id)) },
                                     memory = { push(Page.Memory(friend.id)) },
-                                    commonGroups = { push(Page.SharedGroups(friend.id)) },
+                                    commonGroups = { push(Page.CommonGroups(friend.id)) },
                                 )
                             }
                             is Page.FriendSettings -> {
@@ -409,7 +412,7 @@ internal fun AppNavigation(
                                     edit = { edit(CharacterEditKind.EditRole, friend.config, friend.id, friend.remark) },
                                 )
                             }
-                            is Page.SharedGroups -> CommonGroups(
+                            is Page.CommonGroups -> CommonGroups(
                                 friends = state.chat.friends.associateBy { it.id },
                                 account = state.profile,
                                 groups = state.chat.groups.filter { item ->
@@ -449,7 +452,7 @@ internal fun AppNavigation(
                                 anchor = page.anchor,
                                 back = ::back,
                                 info = { push(Page.SharedInfo(page.id)) },
-                                search = { push(Page.SharedSearch(page.id)) },
+                                search = { push(Page.Search(conversationId = page.id)) },
                                 locate = { push(Page.SharedChat(page.id, it)) },
                                 memberProfile = { push(Page.HumanProfile(it)) },
                                 latest = { replace(page.copy(anchor = null)) },
@@ -461,7 +464,7 @@ internal fun AppNavigation(
                                 back = ::back,
                                 members = { push(Page.SharedRoster(page.id)) },
                                 invite = { push(Page.SharedInvite(page.id)) },
-                                search = { push(Page.SharedSearch(page.id)) },
+                                search = { push(Page.Search(conversationId = page.id)) },
                                 edit = { push(Page.SharedEdit(page.id, it)) },
                             )
                             is Page.SharedRoster -> SharedRosterPage(
@@ -481,10 +484,6 @@ internal fun AppNavigation(
                                     model.editShared(group, page.field, value) { if (stack.last().key == entry.key) back() }
                                 }
                             }
-                            is Page.SharedSearch -> SharedHistorySearch(
-                                state.chat.sharedGroups.first { it.id == page.id }, model, back = ::back,
-                                open = { push(Page.SharedChat(page.id, it)) },
-                            )
                             is Page.GroupMembers -> {
                                 val group = state.chat.groups.first { it.id == page.id }
                                 SelectGroupMembers(state, group = group, back = ::back) { _, roles ->

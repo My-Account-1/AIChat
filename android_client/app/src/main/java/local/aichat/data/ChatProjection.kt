@@ -2,6 +2,12 @@ package local.aichat.data
 
 import org.json.JSONObject
 
+/** 同 ID 的新投影覆盖原记录，按消息位置排列。 */
+internal fun mergeMessageRows(first: List<ChatMessage>, second: List<ChatMessage>): List<ChatMessage> =
+    if (second.isEmpty()) first
+    else if (first.isEmpty() || first.last().seq < second.first().seq) first + second
+    else (first + second).associateBy(ChatMessage::id).values.sortedBy(ChatMessage::seq)
+
 /** 只解码变更的实体，保持独立会话的历史列表与其他页面的数据引用。 */
 internal class ChatProjection(private val store: LocalStore) {
     private var identity: Pair<String, String>? = null
@@ -56,15 +62,7 @@ internal class ChatProjection(private val store: LocalStore) {
         val messages = changes.map { ChatMessage.from(checkNotNull(it.value)) }
         for ((conversation, delta) in messages.groupBy(ChatMessage::conversationId)) {
             val previous = current[conversation].orEmpty()
-            val ordered = delta.sortedBy(ChatMessage::seq)
-            result[conversation] = if (previous.isEmpty() || previous.last().seq < ordered.first().seq) {
-                previous + ordered
-            } else {
-                // 旧消息的媒体状态补收时按原序号替换。
-                val byId = previous.associateBy(ChatMessage::id).toMutableMap()
-                ordered.associateByTo(byId, ChatMessage::id)
-                byId.values.sortedBy(ChatMessage::seq)
-            }
+            result[conversation] = mergeMessageRows(previous, delta.sortedBy(ChatMessage::seq))
         }
         return result
     }

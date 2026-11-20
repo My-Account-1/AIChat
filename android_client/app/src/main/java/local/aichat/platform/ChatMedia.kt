@@ -27,6 +27,10 @@ import local.aichat.data.MediaInput
 
 /** 保留系统选择器提供的文件名，上传时直接读取内容。 */
 internal fun mediaInput(resolver: ContentResolver, uri: Uri, fallback: String): MediaInput {
+    if (uri.scheme == ContentResolver.SCHEME_FILE) {
+        val file = File(checkNotNull(uri.path))
+        return MediaInput(fallback, file.length()) { readSelectedMedia(file::inputStream) }
+    }
     var name = fallback
     var size = -1L
     readSelectedMedia {

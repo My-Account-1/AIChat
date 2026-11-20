@@ -79,6 +79,7 @@ class ChatRepository(private val accounts: AccountRepository) {
                         body =
                             message.links.applyTo(
                                 JSONObject().put("id", message.id).put("text", message.text)
+                                    .put("membership_id", message.membershipId ?: JSONObject.NULL)
                             ),
                     )
                 } catch (error: ApiException) {

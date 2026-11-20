@@ -36,6 +36,7 @@ data class AppState(
     val typing: Set<String> = emptySet(),
     val alerts: AlertSettings = AlertSettings(),
     val pendingAlerts: List<MessageAlert> = emptyList(),
+    val followingConversation: String? = null,
 )
 
 /** 应用状态集中协调连接，业务指令由账号和聊天 Repository 承担。 */
@@ -53,6 +54,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         accounts = accounts,
         media = media,
         drafts = application.getSharedPreferences("moment_drafts", Application.MODE_PRIVATE),
+        resolver = application.contentResolver,
+        draftFiles = File(application.filesDir, "moment-draft-photos"),
     )
     private val guard = Mutex()
     private val projection = Mutex()
@@ -97,7 +100,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 val settings = if (sameAccount) it.alerts else alerts.settings(identity)
                 val pending = if (foreground && sameAccount && it.initialized) {
                     val candidates = alerts.candidates(it.chat, data.first, checkNotNull(session).accountId, settings)
-                    if (candidates.isEmpty()) it.pendingAlerts else candidates
+                    (it.pendingAlerts + candidates).groupBy(MessageAlert::conversationId)
+                        .values.map { batch -> batch.maxBy(MessageAlert::sequence) }
                 } else {
                     emptyList()
                 }
@@ -111,6 +115,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     momentDraft = data.second,
                     alerts = settings,
                     pendingAlerts = pending,
+                    followingConversation = it.followingConversation.takeIf { sameAccount },
                 )
             }
             if (!previous.initialized || previous.identityKey != identity ||
@@ -168,9 +173,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun clearAlert(messageId: String) {
+    fun clearAlerts(messageIds: Set<String>) {
+        mutable.update { it.copy(pendingAlerts = it.pendingAlerts.filterNot { alert -> alert.messageId in messageIds }) }
+    }
+
+    fun followConversation(id: String, following: Boolean) {
         mutable.update {
-            if (it.pendingAlerts.firstOrNull()?.messageId == messageId) it.copy(pendingAlerts = emptyList())
+            if (following) it.copy(followingConversation = id)
+            else if (it.followingConversation == id) it.copy(followingConversation = null)
             else it
         }
     }
@@ -415,22 +425,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         text: String,
         links: MessageLinks = MessageLinks(),
         consumeDraft: Boolean = links.nudge == null,
+        membershipId: String? = null,
     ) {
         val session = accounts.session ?: return
         val id = UUID.randomUUID().toString()
         localWrites.trySend {
             withContext(Dispatchers.IO) {
-                accounts.local.enqueue(session, conversationId, id, text, links, consumeDraft)
+                accounts.local.enqueue(session, conversationId, id, text, links, consumeDraft, membershipId)
             }
             refresh()
             flushMessages()
         }
     }
 
-    fun retryMessage(id: String) {
+    fun retryMessage(id: String, membershipId: String? = null) {
         val session = accounts.session ?: return
         localWrites.trySend {
-            withContext(Dispatchers.IO) { accounts.local.outboxStatus(session, id, "pending") }
+            withContext(Dispatchers.IO) { accounts.local.retryOutbox(session, id, membershipId) }
             refresh()
             flushMessages()
         }
@@ -495,9 +506,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val session = checkNotNull(accounts.session)
         localWrites.trySend {
             try {
-                withContext(Dispatchers.IO) { moments.saveDraft(session, draft) }
+                val omitted = withContext(Dispatchers.IO) { moments.saveDraft(session, draft) }
                 refresh()
                 settled(true)
+                if (omitted > 0) showError("$omitted 张图片无法读取，已保留其余草稿")
             } catch (error: IOException) {
                 showError(error.message ?: "草稿保存失败")
                 settled(false)
@@ -649,8 +661,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         group: SharedGroup, before: Long? = null, after: Long? = null, anchor: String? = null,
     ): MessageWindow = withContext(Dispatchers.IO) { sharedGroups.history(group, before, after, anchor) }
 
-    suspend fun searchShared(id: String, query: String, before: Long?): SharedSearch =
+    suspend fun searchShared(id: String?, query: String, before: Long?): SharedSearch =
         withContext(Dispatchers.IO) { sharedGroups.search(id, query, before) }
+
+    suspend fun sharedAvatar(groupId: String, avatarId: String): String =
+        withContext(Dispatchers.IO) { sharedGroups.avatar(groupId, avatarId) }
 
     suspend fun memoryPage(
         roleId: String,

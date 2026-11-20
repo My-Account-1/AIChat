@@ -1,5 +1,6 @@
 package local.aichat.feature.chat
 
+import android.content.ActivityNotFoundException
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,11 +19,14 @@ import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
+import java.io.File
 import java.io.IOException
 import local.aichat.app.AppViewModel
 import local.aichat.data.MediaAsset
@@ -44,23 +48,48 @@ internal fun ChatMediaPanels(
     model: AppViewModel,
     personal: List<MediaAsset>,
     busy: Boolean,
-    upload: (String, () -> MediaInput) -> Unit,
+    upload: (String, () -> MediaInput, (Boolean) -> Unit) -> Unit,
     sendSticker: (MediaAsset) -> Unit,
 ) {
-    val resolver = LocalContext.current.contentResolver
+    val context = LocalContext.current
+    val resolver = context.contentResolver
     val images =
         rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-            if (uri != null) upload("image") { mediaInput(resolver, uri, "图片.png") }
+            if (uri != null) upload("image", { mediaInput(resolver, uri, "图片.png") }, {})
         }
     val files =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) upload("file") { mediaInput(resolver, uri, "文件.txt") }
+            if (uri != null) upload("file", { mediaInput(resolver, uri, "文件.txt") }, {})
         }
     val import =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null)
                 model.uploadMedia("sticker", { mediaInput(resolver, uri, "表情.png") }) {}
         }
+    var capturePath by rememberSaveable { mutableStateOf<String?>(null) }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+        val file = capturePath?.let(::File)
+        capturePath = null
+        if (file != null) {
+            if (success) upload("image", { MediaInput("照片.jpg", file.length(), file::inputStream) }) { file.delete() }
+            else file.delete()
+        }
+    }
+    fun takePhoto() {
+        val folder = File(context.cacheDir, "captures").apply { mkdirs() }
+        try {
+            val file = File.createTempFile("camera-", ".jpg", folder)
+            capturePath = file.path
+            val address = FileProvider.getUriForFile(context, context.packageName + ".attachments", file)
+            camera.launch(address)
+        } catch (_: ActivityNotFoundException) {
+            capturePath?.let { File(it).delete() }
+            capturePath = null
+            model.showError("没有可用的相机")
+        } catch (_: IOException) {
+            model.showError("无法保存拍摄的照片")
+        }
+    }
     if (panel == null) return
     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer)) {
         HorizontalDivider(thickness = 0.5.dp)
@@ -70,6 +99,10 @@ internal fun ChatMediaPanels(
                     AttachmentAction("相册", Icons.Outlined.Image) {
                         close()
                         images.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                    AttachmentAction("拍照", Icons.Outlined.PhotoCamera) {
+                        close()
+                        takePhoto()
                     },
                     AttachmentAction("文件", Icons.AutoMirrored.Outlined.InsertDriveFile) {
                         close()

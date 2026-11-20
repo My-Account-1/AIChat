@@ -27,9 +27,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import local.aichat.app.AppState
+import local.aichat.app.AppViewModel
 import local.aichat.data.ChatData
 import local.aichat.data.ChatMessage
 import local.aichat.data.Friend
@@ -37,6 +41,8 @@ import local.aichat.data.GroupInfo
 import local.aichat.data.HumanContact
 import local.aichat.ui.Avatar
 import local.aichat.ui.GroupAvatar
+import local.aichat.ui.SettingRow
+import local.aichat.ui.SharedGroupAvatar
 import local.aichat.ui.messageTime
 
 /** 搜索和定位共用当前账号的会话投影。 */
@@ -50,12 +56,14 @@ private class SearchIndex(chat: ChatData) {
     val messagesByConversation = chat.messagesByConversation
 
     fun title(id: String) = groups[id]?.title ?: sharedGroups[id]?.title ?: privateChats[id]?.displayName ?: humanChats[id]?.displayName
-    fun allowed(message: ChatMessage) = sharedGroups[message.conversationId]?.allows(message.seq) != false
+    fun allowed(message: ChatMessage) =
+        title(message.conversationId) != null && sharedGroups[message.conversationId]?.allows(message.seq) != false
 }
 
 @Composable
 internal fun SearchPage(
     state: AppState,
+    model: AppViewModel,
     contactsOnly: Boolean,
     conversationId: String?,
     back: () -> Unit,
@@ -77,6 +85,37 @@ internal fun SearchPage(
         else -> "搜索联系人、群聊、聊天记录"
     }
     val term = query.trim()
+    val remoteSearch = !contactsOnly && term.isNotEmpty() &&
+        (conversationId in index.sharedGroups || conversationId == null && index.sharedGroups.isNotEmpty())
+    val membership = remember(state.chat.sharedGroups, conversationId) {
+        state.chat.sharedGroups.filter { conversationId == null || it.id == conversationId }
+            .associate { it.id to (it.membershipId to it.cutoff) }
+    }
+    var remoteRows by remember(term, membership) { mutableStateOf(emptyList<ChatMessage>()) }
+    var remoteBefore by remember(term, membership) { mutableStateOf<Long?>(null) }
+    var remoteLoading by remember(term, membership) { mutableStateOf(false) }
+    var remoteError by remember(term, membership) { mutableStateOf(false) }
+    val jobs = key(term, membership) { rememberCoroutineScope() }
+    suspend fun fetch(position: Long?) {
+        if (remoteLoading) return
+        remoteLoading = true
+        remoteError = false
+        try {
+            val page = model.searchShared(conversationId, term, position)
+            remoteRows = if (position == null) page.messages else remoteRows + page.messages
+            remoteBefore = page.nextBefore
+        } catch (_: IOException) {
+            remoteError = true
+        } finally {
+            remoteLoading = false
+        }
+    }
+    LaunchedEffect(term, membership, remoteSearch, state.connected) {
+        if (remoteSearch) {
+            delay(250)
+            fetch(null)
+        }
+    }
     val friends = remember(index, term, conversationId) {
         if (term.isEmpty() || conversationId != null) emptyList()
         else index.friends.filter { it.matchesName(term) }.sortedBy(Friend::displayName)
@@ -110,6 +149,12 @@ internal fun SearchPage(
             }
         }
     }
+    val visibleMatches = remember(matches, remoteRows, index, term) {
+        if (term.isEmpty()) emptyList()
+        else (matches.orEmpty() + remoteRows).filter(index::allowed)
+            .filter { it.text.contains(term, ignoreCase = true) || it.links.asset?.name?.contains(term, ignoreCase = true) == true }
+            .associateBy(ChatMessage::id).values.sortedByDescending(ChatMessage::seq)
+    }
     LaunchedEffect(Unit) {
         if (query.isEmpty()) focus.requestFocus()
     }
@@ -123,7 +168,7 @@ internal fun SearchPage(
         }
         BasicTextField(
             value = query,
-            onValueChange = { query = it },
+            onValueChange = { query = it.take(200) },
             modifier = Modifier.weight(1f).focusRequester(focus).semantics { contentDescription = label },
             singleLine = true,
             textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
@@ -178,7 +223,7 @@ internal fun SearchPage(
         items(sharedGroups, key = { "shared:" + it.id }) { group ->
             SearchResult(
                 title = group.title,
-                avatar = { GroupAvatar(group.avatars(), size = 40) },
+                avatar = { SharedGroupAvatar(group, model, state.connected, size = 40) },
                 open = { keyboard?.hide(); openChat(group.id, null) },
             )
         }
@@ -189,9 +234,10 @@ internal fun SearchPage(
                 open = { keyboard?.hide(); openChat(group.id, null) },
             )
         }
-        if (matches == null) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-        if (matches.orEmpty().isNotEmpty()) item { SearchHeading(scope ?: "聊天记录") }
-        items(matches.orEmpty().filter(index::allowed), key = { "message:" + it.id }) { message ->
+        if (matches == null || remoteLoading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        if (visibleMatches.isNotEmpty()) item { SearchHeading(scope ?: "聊天记录") }
+        items(visibleMatches, key = { "message:" + it.id }) { message ->
+            val title = index.title(message.conversationId) ?: return@items
             val asset = message.links.asset
             val detail = if (asset?.kind == "file" && asset.name.contains(term, ignoreCase = true)) {
                 asset.name
@@ -199,15 +245,20 @@ internal fun SearchPage(
                 message.text.ifBlank { asset?.name.orEmpty() }
             }
             SearchResult(
-                title = if (conversationId == null) checkNotNull(index.title(message.conversationId))
+                title = if (conversationId == null) title
                     else message.senderName,
                 detail = detail,
                 time = messageTime(message.createdAt),
                 open = { keyboard?.hide(); openChat(message.conversationId, message.id) },
             )
         }
+        if (remoteSearch && !remoteLoading && remoteError) item {
+            SettingRow("仅显示本机记录", value = "重试", click = { jobs.launch { fetch(remoteBefore) } })
+        } else if (remoteSearch && !remoteLoading && remoteBefore != null) item {
+            SettingRow("更早结果", click = { jobs.launch { fetch(remoteBefore) } })
+        }
         if (term.isNotEmpty() && friends.isEmpty() && people.isEmpty() && groups.isEmpty() &&
-            sharedGroups.isEmpty() && matches?.isEmpty() == true
+            sharedGroups.isEmpty() && visibleMatches.isEmpty() && matches != null && !remoteLoading && !remoteError
         ) {
             item { SearchHeading("没有找到相关结果") }
         }
