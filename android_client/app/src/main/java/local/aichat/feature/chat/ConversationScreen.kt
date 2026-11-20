@@ -289,7 +289,8 @@ internal fun ConversationPage(
     Column(Modifier.fillMaxSize().imePadding()) {
         if (target.state in listOf("inactive", "removed")) {
             Row(
-                Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
+                Modifier.fillMaxWidth().heightIn(min = 44.dp)
+                    .background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
