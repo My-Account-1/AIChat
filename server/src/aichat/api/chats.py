@@ -34,7 +34,11 @@ async def send(
         nudge_target_id = str(body.nudge_target_id) if body.nudge_target_id else None,
         asset_id = str(body.asset_id) if body.asset_id else None,
     )
-    service.signals.notify(account_id = account_id)
+    recipients = await run_in_threadpool(
+        service.chat.recipients, account_id = account_id, conversation_id = conversation_id,
+    )
+    for recipient in recipients:
+        service.signals.notify(account_id = recipient)
     return value
 
 

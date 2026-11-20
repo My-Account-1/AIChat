@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import secrets
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -131,7 +132,9 @@ class Accounts:
                 )
             )
 
-    def update(self, *, account_id: str, changes: dict) -> dict:
+    def update(
+        self, *, account_id: str, changes: dict, project_contacts: Callable[..., list[str]],
+    ) -> tuple[dict, list[str]]:
         """只写入此次提交字段，保留其他设备修改的字段。"""
         with self.database.session(write = True) as session:
             account = session.get(entity = Account, ident = account_id)
@@ -145,7 +148,11 @@ class Accounts:
                 entity_id = account_id,
                 payload = value,
             )
-            return value
+            peers = (
+                project_contacts(session = session, account_id = account_id)
+                if changes.keys() & {'nickname', 'avatar'} else []
+            )
+            return value, peers
 
     def get(self, *, account_id: str) -> dict:
         with self.database.session() as session:

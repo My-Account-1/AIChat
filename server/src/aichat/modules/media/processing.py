@@ -23,11 +23,13 @@ from aichat.adapters.credentials import BoundKey, CredentialFailure, Credentials
 from aichat.adapters.media import MediaFailure, MediaGateway
 from aichat.config import PLAIN_FORMATS, ModelService, Settings
 from aichat.modules.accounts import AccountError
+from aichat.modules.chat.access import message_audience
 from aichat.modules.chat.messages import message_payloads
 from aichat.modules.media.assets import Assets, sticker_event
 from aichat.modules.memory.text import HAN, terms
 from aichat.modules.sync import LiveSignals, emit
 from aichat.storage.media import Asset, IndexDirty, MediaCall, MediaNote, MessageAsset
+from aichat.storage.contacts import DirectContact
 from aichat.storage.tables import Message
 
 logger = logging.getLogger(__name__)
@@ -138,9 +140,14 @@ class MediaProcessor:
                 .where(MessageAsset.asset_id == asset_id)
             )
         )
+        shared = set(session.scalars(statement = select(DirectContact.id).where(
+            DirectContact.id.in_({row.conversation_id for row in rows}),
+        )))
+        personal = [row for row in rows if row.conversation_id not in shared]
+        stickers = [row for row in rows if row.conversation_id in shared and row.kind == 'sticker']
         if index:
             earliest = {}
-            for row in rows:
+            for row in personal:
                 earliest[row.conversation_id] = min(
                     earliest.get(row.conversation_id, row.seq), row.seq
                 )
@@ -152,16 +159,18 @@ class MediaProcessor:
                     )
                 else:
                     dirty.from_seq = min(dirty.from_seq, sequence)
-        payloads = message_payloads(session = session, rows = rows)
-        for row, payload in zip(rows, payloads, strict = True):
-            emit(
-                session = session,
-                account_id = row.account_id,
-                kind = 'message.upsert',
-                entity_id = row.id,
-                payload = payload,
-            )
-        return {row.account_id for row in rows}
+        payloads = message_payloads(session = session, rows = personal) + message_payloads(
+            session = session, rows = stickers, include_notes = False,
+        )
+        accounts = set()
+        for row, payload in zip(personal + stickers, payloads, strict = True):
+            for account_id in message_audience(session = session, message = row):
+                accounts.add(account_id)
+                emit(
+                    session = session, account_id = account_id, kind = 'message.upsert',
+                    entity_id = row.id, payload = payload,
+                )
+        return accounts
 
     def note(self, *, asset_id: str, source: str, status: str, text: str = '') -> None:
         with self.database.session(write = True) as session:

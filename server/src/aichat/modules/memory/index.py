@@ -21,6 +21,7 @@ from aichat.modules.memory.text import (
 )
 from aichat.storage.database import Database
 from aichat.storage.groups import GroupBoundary
+from aichat.storage.contacts import DirectContact
 from aichat.storage.media import IndexDirty
 from aichat.storage.memory import ChunkSource, IndexProgress, IndexVersion, MemoryText, SearchChunk
 from aichat.storage.tables import Conversation, Message, Role
@@ -109,7 +110,11 @@ class MemoryIndex:
                 statement = select(Conversation.id, last_seq)
                 .outerjoin(Role, Role.id == Conversation.role_id)
                 .outerjoin(IndexProgress, IndexProgress.conversation_id == Conversation.id)
-                .where(or_(Conversation.role_id.is_(None), Role.state != 'revoked'), due)
+                .where(
+                    ~select(DirectContact.id).where(DirectContact.id == Conversation.id).exists(),
+                    or_(Conversation.role_id.is_(None), Role.state != 'revoked'),
+                    due,
+                )
                 .order_by(last_seq, Conversation.id)
                 .limit(1)
             ).one_or_none()

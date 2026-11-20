@@ -101,9 +101,11 @@ def message_payload(message: Message, *, links: Links = Links(), asset: dict | N
     }
 
 
-def message_payloads(*, session: Session, rows: list[Message]) -> list[dict]:
+def message_payloads(*, session: Session, rows: list[Message], include_notes: bool = True) -> list[dict]:
     if not rows:
         return []
     links = read_links(session = session, rows = rows)
-    assets = attached(session = session, message_ids = [row.id for row in rows])
+    assets = attached(
+        session = session, message_ids = [row.id for row in rows], include_notes = include_notes,
+    )
     return [message_payload(row, links = links[row.id], asset = assets.get(row.id)) for row in rows]

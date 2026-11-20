@@ -104,7 +104,7 @@ class RoleName(Base):
 
 
 class Conversation(Base):
-    """账号拥有的会话；群会话通过同 ID 的群资料描述。"""
+    """个人会话保存所属账号，真人私聊通过同 ID 的成员授权。"""
 
     __tablename__ = 'conversations'
     id: Mapped[str] = mapped_column(primary_key = True)

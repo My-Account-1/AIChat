@@ -11,6 +11,7 @@ from aichat.modules.accounts import Accounts
 from aichat.modules.activity.billing import ActivityBilling
 from aichat.modules.characters import Characters
 from aichat.modules.chat.conversations import ChatStore
+from aichat.modules.contacts import HumanContacts
 from aichat.modules.groups.relations import Groups
 from aichat.modules.media.assets import Assets
 from aichat.modules.memory.search import Memory
@@ -27,6 +28,7 @@ class Services:
     billing: ActivityBilling
     characters: Characters
     chat: ChatStore
+    contacts: HumanContacts
     groups: Groups
     assets: Assets
     memory: Memory

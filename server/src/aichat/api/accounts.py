@@ -83,10 +83,14 @@ def me(account_id: CurrentAccount, service: ApiServices):
 
 @router.patch('/me')
 async def update_me(body: ProfilePatch, account_id: CurrentAccount, service: ApiServices):
-    value = await run_in_threadpool(
-        service.accounts.update, account_id = account_id, changes = body.model_dump(exclude_unset = True)
+    value, peers = await run_in_threadpool(
+        service.accounts.update,
+        account_id = account_id,
+        changes = body.model_dump(exclude_unset = True),
+        project_contacts = service.contacts.profile_changed,
     )
-    service.signals.notify(account_id = account_id)
+    for recipient in (account_id, *peers):
+        service.signals.notify(account_id = recipient)
     return value
 
 

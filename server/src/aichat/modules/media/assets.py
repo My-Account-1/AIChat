@@ -17,10 +17,12 @@ from sqlalchemy.orm import Session
 
 from aichat.config import PARSED_FORMATS, PLAIN_FORMATS, MediaOptions
 from aichat.modules.accounts import AccountError
+from aichat.modules.chat.access import visible_conversation
 from aichat.modules.sync import emit
 from aichat.storage.database import Database
 from aichat.storage.media import Asset, MediaCall, MediaNote, MessageAsset
 from aichat.storage.moments import MomentRecord
+from aichat.storage.tables import Conversation, Message
 
 IMAGE_TYPES = {'JPEG': 'image/jpeg', 'PNG': 'image/png', 'WEBP': 'image/webp', 'GIF': 'image/gif'}
 logger = logging.getLogger(__name__)
@@ -51,7 +53,7 @@ def resolve_asset(*, session: Session, account_id: str, asset_id: str) -> Asset:
     return asset
 
 
-def attached(*, session: Session, message_ids: list[str]) -> dict[str, dict]:
+def attached(*, session: Session, message_ids: list[str], include_notes: bool = True) -> dict[str, dict]:
     """消息只引用一个附件，转写及描述以派生状态随原消息读出。"""
     if not message_ids:
         return {}
@@ -62,6 +64,8 @@ def attached(*, session: Session, message_ids: list[str]) -> dict[str, dict]:
     ).all()
     if not rows:
         return {}
+    if not include_notes:
+        return {message_id: asset_payload(asset) for message_id, asset in rows}
     notes = {}
     for note in session.scalars(
         statement = select(MediaNote)
@@ -236,7 +240,20 @@ class Assets:
 
     def get(self, *, account_id: str, asset_id: str) -> Asset:
         with self.database.session() as session:
-            return resolve_asset(session = session, account_id = account_id, asset_id = asset_id)
+            asset = session.get(entity = Asset, ident = asset_id)
+            if asset is not None:
+                if asset.owner_id in (account_id, None):
+                    return asset
+                shared = session.scalar(statement = select(MessageAsset.message_id)
+                    .join(Message, Message.id == MessageAsset.message_id)
+                    .join(Conversation, Conversation.id == Message.conversation_id)
+                    .where(
+                        MessageAsset.asset_id == asset_id,
+                        visible_conversation(account_id = account_id, conversation_id = Conversation.id),
+                    ).limit(1))
+                if shared is not None:
+                    return asset
+            raise AccountError(message = '附件不存在', status = 404)
 
     def _unpublished(self):
         images = func.json_each(MomentRecord.images).table_valued('value', joins_implicitly = True)
