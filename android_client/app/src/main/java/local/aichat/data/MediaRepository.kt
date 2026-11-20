@@ -79,8 +79,10 @@ class MediaRepository(
     private val directory: File,
     private val remote: RemoteApi,
 ) {
-    fun upload(kind: String, input: MediaInput, id: String = UUID.randomUUID().toString()): MediaAsset {
-        val uploader = accounts.session!!
+    fun upload(
+        kind: String, input: MediaInput, id: String = UUID.randomUUID().toString(),
+        uploader: Session = accounts.current(),
+    ): MediaAsset {
         accounts.local.cache(uploader).catalog?.optJSONObject("media_limits")?.let { limits ->
             val limit =
                 limits.optLong(
@@ -96,9 +98,11 @@ class MediaRepository(
                 }
             }
         }
+        accounts.authenticate(uploader)
         val asset =
             MediaAsset.from(remote.upload(uploader, id, kind, input))
-        if (kind == "sticker") accounts.pullAfterWrite()
+        accounts.requireCurrent(uploader)
+        if (kind == "sticker") accounts.pullAfterWrite(uploader)
         return asset
     }
 
@@ -116,11 +120,13 @@ class MediaRepository(
         val suffix = if (asset.kind == "file") "." + asset.name.substringAfterLast('.').lowercase() else ""
         val destination = File(folder, UUID.fromString(asset.id).toString() + suffix)
         if (destination.length() == asset.size) return destination
+        accounts.authenticate(session)
         remote.download(session, asset.id) { source ->
             val partial = File.createTempFile("download-", ".part", folder)
             try {
                 partial.outputStream().use { source.copyTo(it) }
                 if (partial.length() != asset.size) throw java.io.IOException("附件下载不完整")
+                accounts.requireCurrent(session)
                 Files.move(partial.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
             } finally {
                 partial.delete()

@@ -114,10 +114,13 @@ internal fun PublishMomentPage(
         )
         return
     }
-    Header(title = "发布动态", back = ::goBack) {
-        TextButton(
+    Header(title = "发布动态", back = ::goBack, containerColor = MaterialTheme.colorScheme.surface) {
+        Button(
             enabled = !state.busy && (selected == null || selected.isNotEmpty()) &&
                 (text.isNotBlank() || photos.isNotEmpty()),
+            modifier = Modifier.padding(end = 14.dp),
+            shape = RoundedCornerShape(7.dp),
+            contentPadding = PaddingValues(horizontal = 15.dp, vertical = 6.dp),
             onClick = {
                 model.publishMoment(
                     id = id, text = text.trim(), audience = selected,
@@ -133,7 +136,7 @@ internal fun PublishMomentPage(
         }
     }
     LazyColumn(
-        Modifier.fillMaxSize().imePadding(),
+        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).imePadding(),
         contentPadding = PaddingValues(bottom = 20.dp),
     ) {
         item {
@@ -201,13 +204,16 @@ internal fun PublishMomentPage(
             }
         }
         item {
-            Spacer(Modifier.height(10.dp))
-            SettingRow(
-                title = "谁可以看",
-                icon = if (selected == null) Icons.Outlined.PeopleOutline else Icons.Outlined.Lock,
-                value = if (selected == null) "全部 AI 好友" else "指定 ${selected.size} 位 AI 好友",
-                click = if (state.busy) null else ({ showPeople = true }),
-            )
+            Column(Modifier.padding(horizontal = 18.dp)) {
+                HorizontalDivider()
+                SettingRow(
+                    title = "谁可以看",
+                    icon = if (selected == null) Icons.Outlined.PeopleOutline else Icons.Outlined.Lock,
+                    value = if (selected == null) "全部 AI 好友" else "指定 ${selected.size} 位 AI 好友",
+                    click = if (state.busy) null else ({ showPeople = true }),
+                )
+                HorizontalDivider()
+            }
         }
     }
     if (exit) {

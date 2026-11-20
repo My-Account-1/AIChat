@@ -13,7 +13,8 @@ data class ChatDraft(
 ) {
     val isEmpty get() = text.isEmpty() && reference == null
 
-    fun touched(): ChatDraft = if (isEmpty) ChatDraft() else copy(updatedAt = System.currentTimeMillis())
+    fun touched(after: Long = updatedAt): ChatDraft =
+        if (isEmpty) ChatDraft() else copy(updatedAt = maxOf(System.currentTimeMillis(), after + 1))
 
     fun startsMention(value: String, at: Int): Boolean =
         value.getOrNull(at) == '@' && text.getOrNull(at) != '@'

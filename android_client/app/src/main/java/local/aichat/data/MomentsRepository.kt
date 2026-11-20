@@ -1,7 +1,6 @@
 package local.aichat.data
 
 import android.content.ContentResolver
-import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
 import java.io.File
@@ -25,6 +24,7 @@ internal class MomentsRepository(
         drafts.getString(draftKey(session), null)?.let(MomentDraft::decode)
 
     /** 单张图不可读取时保留文字、受众及其余图片。 */
+    @Synchronized
     fun saveDraft(session: Session, draft: MomentDraft?): Int {
         val key = draftKey(session)
         val path = MessageDigest.getInstance("SHA-256").digest(key.toByteArray()).toHexString()
@@ -34,12 +34,7 @@ internal class MomentsRepository(
         val photos = draft?.photos.orEmpty().mapNotNull { location ->
             val uri = Uri.parse(location)
             if (uri.scheme == "file") location
-            else try {
-                resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                location
-            } catch (_: SecurityException) {
-                copyDraftPhoto(uri, folder)?.also(staged::add)?.let { Uri.fromFile(it).toString() }
-            }
+            else copyDraftPhoto(uri, folder)?.also(staged::add)?.let { Uri.fromFile(it).toString() }
         }
         val editor = drafts.edit()
         if (draft == null) editor.remove(key) else editor.putString(key, draft.copy(photos = photos).encode())
@@ -50,11 +45,6 @@ internal class MomentsRepository(
         for (location in previous?.photos.orEmpty() - photos.toSet()) {
             val uri = Uri.parse(location)
             if (uri.scheme == "file") File(checkNotNull(uri.path)).delete()
-            else try {
-                resolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } catch (_: SecurityException) {
-                // 原图权限可能已被系统撤回。
-            }
         }
         return draft?.photos.orEmpty().size - photos.size
     }
@@ -83,19 +73,21 @@ internal class MomentsRepository(
         saveDraft(session, null)
     }
 
-    private fun write(path: String, method: String, body: JSONObject) {
-        accounts.command(path = path, method = method, body = body)
-        accounts.pullAfterWrite()
+    private fun write(path: String, method: String, body: JSONObject, session: Session = accounts.current()) {
+        accounts.command(session = session, path = path, method = method, body = body)
+        accounts.pullAfterWrite(session)
     }
 
     fun publish(id: String, text: String, audience: Set<String>?, images: List<Pair<String, () -> MediaInput>>) {
+        val session = accounts.current()
         val attachments = images.map { (key, open) ->
             val assetId = UUID.nameUUIDFromBytes("$id:$key".toByteArray()).toString()
-            media.upload(kind = "image", input = open(), id = assetId).id
+            media.upload(kind = "image", input = open(), id = assetId, uploader = session).id
         }
         write(
             path = "/v1/moments",
             method = "POST",
+            session = session,
             body = JSONObject()
                 .put("id", id)
                 .put("text", text)

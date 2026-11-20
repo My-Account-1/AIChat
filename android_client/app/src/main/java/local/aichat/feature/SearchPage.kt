@@ -85,8 +85,7 @@ internal fun SearchPage(
         else -> "搜索联系人、群聊、聊天记录"
     }
     val term = query.trim()
-    val remoteSearch = !contactsOnly && term.isNotEmpty() &&
-        (conversationId in index.sharedGroups || conversationId == null && index.sharedGroups.isNotEmpty())
+    val remoteSearch = !contactsOnly && term.isNotEmpty()
     val membership = remember(state.chat.sharedGroups, conversationId) {
         state.chat.sharedGroups.filter { conversationId == null || it.id == conversationId }
             .associate { it.id to (it.membershipId to it.cutoff) }
@@ -101,7 +100,7 @@ internal fun SearchPage(
         remoteLoading = true
         remoteError = false
         try {
-            val page = model.searchShared(conversationId, term, position)
+            val page = model.searchMessages(conversationId, term, position)
             remoteRows = if (position == null) page.messages else remoteRows + page.messages
             remoteBefore = page.nextBefore
         } catch (_: IOException) {

@@ -26,11 +26,13 @@ internal class ChatProjection(private val store: LocalStore) {
         val changes = store.changes(session, revision)
         val byKind = changes.groupBy { it.kind }
         fun delta(kind: String) = byKind[kind].orEmpty()
+        val timelines = store.changedTimelines(session, revision)
         chat = chat.copy(
             friends = merge(chat.friends, delta("role"), Friend::id, Friend::from),
             contacts = merge(chat.contacts, delta("contact"), HumanContact::id, HumanContact::from),
             conversations = merge(chat.conversations, delta("conversation"), ChatSummary::id, ChatSummary::from),
-            messagesByConversation = mergeMessages(chat.messagesByConversation, delta("message")),
+            messagesByConversation = if (timelines.isEmpty()) chat.messagesByConversation
+                else chat.messagesByConversation + timelines.associateWith { store.recentMessages(session, it) },
             presets = merge(chat.presets, delta("preset"), CharacterPreset::id) {
                 CharacterPreset(it.getString("id"), it.getJSONObject("config"))
             },
@@ -49,22 +51,8 @@ internal class ChatProjection(private val store: LocalStore) {
                 chat.moments
             },
         )
-        revision = changes.lastOrNull()?.revision ?: revision
+        revision = store.lastRevision(session)
         return chat
-    }
-
-    private fun mergeMessages(
-        current: Map<String, List<ChatMessage>>,
-        changes: List<LocalStore.EntityChange>,
-    ): Map<String, List<ChatMessage>> {
-        if (changes.isEmpty()) return current
-        val result = current.toMutableMap()
-        val messages = changes.map { ChatMessage.from(checkNotNull(it.value)) }
-        for ((conversation, delta) in messages.groupBy(ChatMessage::conversationId)) {
-            val previous = current[conversation].orEmpty()
-            result[conversation] = mergeMessageRows(previous, delta.sortedBy(ChatMessage::seq))
-        }
-        return result
     }
 
     private fun <T> merge(

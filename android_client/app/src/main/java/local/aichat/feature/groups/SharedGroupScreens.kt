@@ -114,7 +114,8 @@ internal fun SelectSharedFriends(
 @Composable
 internal fun SharedGroupSettings(
     state: AppState, group: SharedGroup, model: AppViewModel, back: () -> Unit,
-    members: () -> Unit, invite: () -> Unit, search: () -> Unit, edit: (String) -> Unit, roles: () -> Unit,
+    members: () -> Unit, profile: (SharedGroupMember) -> Unit,
+    invite: () -> Unit, search: () -> Unit, edit: (String) -> Unit, roles: () -> Unit,
 ) {
     val me = group.members.firstOrNull { it.id == state.profile?.id }
     val owner = me?.id == group.ownerId
@@ -132,7 +133,7 @@ internal fun SharedGroupSettings(
             preview.take(visible).forEach { member ->
                 key(member.id) {
                     Column(
-                        Modifier.weight(1f).clickable(onClick = members).padding(vertical = 4.dp),
+                        Modifier.weight(1f).clickable { profile(member) }.padding(vertical = 4.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Avatar(size = 40, imageData = sharedAvatarData(group.id, member.avatarId, state.connected, model))
@@ -246,6 +247,7 @@ internal fun TimedGroupDissolution(
 @Composable
 internal fun SharedRosterPage(
     state: AppState, group: SharedGroup, model: AppViewModel, back: () -> Unit,
+    profile: (SharedGroupMember) -> Unit,
 ) {
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
@@ -283,9 +285,11 @@ internal fun SharedRosterPage(
             PersonRow(
                 name = name, avatar = sharedAvatarData(group.id, member.avatarId, state.connected, model),
                 detail = if (member.isRole) "AI 角色" else "群主".takeIf { member.id == group.ownerId },
-                open = if (manageable) ({ selected = member.membershipId }) else null,
+                open = { profile(member) },
             ) {
-                if (manageable) Icon(Icons.Outlined.MoreHoriz, contentDescription = "管理$name")
+                if (manageable) IconButton(onClick = { selected = member.membershipId }) {
+                    Icon(Icons.Outlined.MoreHoriz, contentDescription = "管理$name")
+                }
             }
         }
     }
@@ -325,6 +329,35 @@ internal fun SharedRosterPage(
                 },
                 dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
             )
+        }
+    }
+}
+
+@Composable
+internal fun SharedPersonPage(
+    state: AppState, group: SharedGroup, memberId: String, name: String, role: Boolean,
+    model: AppViewModel, back: () -> Unit,
+) {
+    val member = group.members.firstOrNull { it.id == memberId }
+    val label = if (member?.isRole ?: role) "AI 角色" else "群成员"
+    Header(title = "成员资料", back = back)
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        Row(
+            Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(24.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Avatar(size = 64, imageData = sharedAvatarData(group.id, member?.avatarId, state.connected, model))
+            Spacer(Modifier.width(16.dp))
+            Column {
+                Text(member?.displayName ?: name, style = MaterialTheme.typography.titleLarge)
+                Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        SettingRow(title = "群聊", value = group.title)
+        member?.person?.username?.takeIf(String::isNotBlank)?.let { SettingRow(title = "账号", value = it) }
+        if (member != null && member.displayName != member.person.nickname) {
+            SettingRow(title = "昵称", value = member.person.nickname)
         }
     }
 }

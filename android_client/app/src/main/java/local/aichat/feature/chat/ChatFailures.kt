@@ -10,11 +10,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import local.aichat.data.GroupReplyFailure
+import local.aichat.data.ReplyFailure
 
 @Composable
-internal fun GroupReplyStatus(
-    failures: List<GroupReplyFailure>, busy: Boolean, name: (String, String) -> String, retry: (String) -> Unit,
+internal fun ReplyStatus(
+    failures: List<ReplyFailure>, busy: Boolean, name: (String, String) -> String, retry: (String) -> Unit,
 ) {
     if (failures.isEmpty()) return
     var open by remember { mutableStateOf(false) }

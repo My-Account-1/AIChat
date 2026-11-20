@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.selection.selectableGroup
@@ -20,6 +21,7 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
@@ -108,6 +110,9 @@ internal fun HomePage(
 ) {
     val titles = listOf("消息", "联系人", "发现", "我")
     var menu by remember { mutableStateOf(false) }
+    var contactFilter by rememberSaveable { mutableIntStateOf(0) }
+    val messageScroll = rememberLazyListState()
+    val contactScroll = List(3) { index -> key(index) { rememberLazyListState() } }
     Header(
         title = titles[tab],
         centerTitle = tab != 3,
@@ -184,7 +189,7 @@ internal fun HomePage(
             val direct = state.chat.contacts.filter { it.visible }.associateBy { it.conversationId }
             if (conversations.isEmpty()) EmptyFriends(add = add)
             else
-                LazyColumn(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
+                LazyColumn(state = messageScroll, modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
                     items(conversations, key = { it.id }) { conversation ->
                         val friend = friends[conversation.roleId]
                         val group = groups[conversation.id]
@@ -308,41 +313,56 @@ internal fun HomePage(
         1 -> {
             val incoming = state.chat.contacts.count { it.incoming }
             val people = state.chat.contacts.filter { it.active && it.visible }.sortedBy { it.displayName }
-            LazyColumn(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
-                    item {
-                        SettingRow(
-                            title = "新的朋友",
-                            icon = Icons.Outlined.PersonAdd,
-                            value = if (incoming > 0) incoming.toString() else "",
-                            click = requests,
-                        )
+            Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
+                Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("全部", "真人好友", "AI 好友").forEachIndexed { index, label ->
+                        FilterChip(selected = contactFilter == index, onClick = { contactFilter = index }, label = { Text(label) })
                     }
-                    if (people.isNotEmpty()) item { ContactSection("真人好友") }
-                    items(people, key = { "human:" + it.id }) { person ->
-                        PersonRow(
-                            name = person.displayName, avatar = person.peer.avatar,
-                            open = { openHuman(person.id, false) },
-                        ) {
-                            if (person.stopped) Text(
-                                "已停用",
-                                fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                }
+                LazyColumn(state = contactScroll[contactFilter], modifier = Modifier.fillMaxWidth().weight(1f)) {
+                    if (contactFilter != 2) {
+                        item {
+                            SettingRow(
+                                title = "新的朋友",
+                                icon = Icons.Outlined.PersonAdd,
+                                value = if (incoming > 0) incoming.toString() else "",
+                                click = requests,
                             )
                         }
+                        if (contactFilter == 0 && people.isNotEmpty()) item { ContactSection("真人好友") }
+                        items(people, key = { "human:" + it.id }) { person ->
+                            PersonRow(
+                                name = person.displayName,
+                                avatar = person.peer.avatar,
+                                open = { openHuman(person.id, false) },
+                            ) {
+                                if (person.stopped) Text(
+                                    "已停用",
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
                     }
-                    if (friends.isNotEmpty()) item { ContactSection("AI 好友") }
-                    items(friends.values.sortedBy { it.displayName }, key = { it.id }) { friend ->
-                        PersonRow(name = friend.displayName, avatar = friend.avatar, open = { open(friend.id, false) }) {
-                            if (friend.state == "inactive")
-                                Text(
+                    if (contactFilter != 1) {
+                        if (contactFilter == 0 && friends.isNotEmpty()) item { ContactSection("AI 好友") }
+                        items(friends.values.sortedBy { it.displayName }, key = { it.id }) { friend ->
+                            PersonRow(
+                                name = friend.displayName,
+                                avatar = friend.avatar,
+                                open = { open(friend.id, false) },
+                            ) {
+                                if (friend.state == "inactive") Text(
                                     "已停用",
                                     modifier = Modifier.padding(start = 8.dp),
                                     fontSize = 13.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                            }
                         }
                     }
                 }
+            }
         }
         2 -> {
             Spacer(Modifier.height(10.dp))

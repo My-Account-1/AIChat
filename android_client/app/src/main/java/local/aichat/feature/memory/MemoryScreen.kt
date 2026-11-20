@@ -60,6 +60,7 @@ internal fun MemoryScreen(
     var sourceLoading by remember(friend.id) { mutableStateOf(true) }
     var sourceFailed by remember(friend.id) { mutableStateOf(false) }
     var semanticStatus by remember(friend.id, conversationId) { mutableStateOf<String?>(null) }
+    var queryError by remember(friend.id, conversationId, query) { mutableStateOf<String?>(null) }
     var nextBefore by remember(friend.id, conversationId, query, start, end, refresh) {
         mutableStateOf<Long?>(null)
     }
@@ -87,6 +88,7 @@ internal fun MemoryScreen(
             records = if (before == null) page.records else records + page.records
             nextBefore = page.nextBefore
             semanticStatus = page.semanticStatus
+            queryError = page.queryError
         } catch (error: IOException) {
             loadError = (error as? ApiException)?.message ?: "加载失败"
         } finally {
@@ -228,6 +230,10 @@ internal fun MemoryScreen(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             style = MaterialTheme.typography.bodySmall,
         )
+        queryError?.let { reason ->
+            Text(reason, Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = scroll) {
             if (records.isEmpty() && !loading && loadError == null) {
                 item {

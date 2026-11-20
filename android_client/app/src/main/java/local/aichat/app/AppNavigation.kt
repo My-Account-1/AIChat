@@ -17,7 +17,7 @@ import local.aichat.feature.accounts.*
 import local.aichat.feature.characters.*
 import local.aichat.feature.chat.ConversationPage
 import local.aichat.feature.chat.ConversationTarget
-import local.aichat.feature.chat.SharedConversationPage
+import local.aichat.feature.chat.PagedConversation
 import local.aichat.feature.contacts.*
 import local.aichat.data.ContactChange
 import local.aichat.feature.groups.*
@@ -60,6 +60,7 @@ private sealed interface Page : Serializable {
     data class SharedChat(val id: String, val anchor: String? = null) : Page
     data class SharedInfo(val id: String) : Page
     data class SharedRoster(val id: String) : Page
+    data class SharedPerson(val id: String, val member: String, val name: String, val role: Boolean) : Page
     data class SharedInvite(val id: String) : Page
     data class SharedEdit(val id: String, val field: String) : Page
     data class SharedRoles(val id: String) : Page
@@ -94,6 +95,7 @@ private sealed interface Page : Serializable {
             is SharedChat -> shared(id)
             is SharedInfo -> shared(id)
             is SharedRoster -> shared(id)
+            is SharedPerson -> shared(id)
             is SharedInvite -> shared(id, activeOnly = true)
             is SharedEdit -> shared(id, activeOnly = true)
             is SharedRoles -> shared(id, activeOnly = true)
@@ -154,6 +156,12 @@ internal fun AppNavigation(
     }
     fun open(next: Page) {
         if (stack.getOrNull(stack.lastIndex - 1)?.page == next) back() else push(next)
+    }
+
+    fun sharedPerson(group: String, id: String, name: String, role: Boolean): Page = when {
+        state.chat.friends.any { it.id == id } -> Page.Role(id, fromGroup = true)
+        state.chat.contacts.any { it.id == id && it.visible } -> Page.HumanProfile(id)
+        else -> Page.SharedPerson(group, id, name, role)
     }
     fun destination(id: String, anchor: String? = null): Page {
         if (state.chat.sharedGroups.any { it.id == id }) return Page.SharedChat(id, anchor)
@@ -469,20 +477,17 @@ internal fun AppNavigation(
                                     }
                                 }
                             }
-                            is Page.SharedChat -> SharedConversationPage(
+                            is Page.SharedChat -> PagedConversation(
                                 state = state,
-                                group = state.chat.sharedGroups.first { it.id == page.id },
+                                target = ConversationTarget.Shared(state.chat.sharedGroups.first { it.id == page.id }),
                                 model = model,
                                 anchor = page.anchor,
                                 back = ::back,
                                 info = { push(Page.SharedInfo(page.id)) },
                                 search = { push(Page.Search(conversationId = page.id)) },
                                 locate = { push(Page.SharedChat(page.id, it)) },
-                                memberProfile = { id ->
-                                    if (state.chat.friends.any { it.id == id }) push(Page.Role(id, fromGroup = true))
-                                    else push(Page.HumanProfile(id))
-                                },
-                                latest = { replace(page.copy(anchor = null), reset = true) },
+                                memberProfile = { id, name, role -> push(sharedPerson(page.id, id, name, role)) },
+                                latest = { if (stack.last().key == entry.key) replace(page.copy(anchor = null), reset = true) },
                             )
                             is Page.SharedInfo -> SharedGroupSettings(
                                 state = state,
@@ -490,6 +495,7 @@ internal fun AppNavigation(
                                 model = model,
                                 back = ::back,
                                 members = { push(Page.SharedRoster(page.id)) },
+                                profile = { member -> push(sharedPerson(page.id, member.id, member.displayName, member.isRole)) },
                                 invite = { push(Page.SharedInvite(page.id)) },
                                 search = { push(Page.Search(conversationId = page.id)) },
                                 edit = { push(Page.SharedEdit(page.id, it)) },
@@ -497,6 +503,11 @@ internal fun AppNavigation(
                             )
                             is Page.SharedRoster -> SharedRosterPage(
                                 state, state.chat.sharedGroups.first { it.id == page.id }, model, back = ::back,
+                                profile = { member -> push(sharedPerson(page.id, member.id, member.displayName, member.isRole)) },
+                            )
+                            is Page.SharedPerson -> SharedPersonPage(
+                                state = state, group = state.chat.sharedGroups.first { it.id == page.id },
+                                memberId = page.member, name = page.name, role = page.role, model = model, back = ::back,
                             )
                             is Page.SharedInvite -> {
                                 val group = state.chat.sharedGroups.first { it.id == page.id }
@@ -545,14 +556,17 @@ internal fun AppNavigation(
                                 search = { push(Page.Search(conversationId = page.id)) },
                                 copyToShared = { push(Page.NewSharedGroup(page.id)) },
                             )
-                            is Page.GroupChat -> ConversationPage(
+                            is Page.GroupChat -> PagedConversation(
                                 state = state,
                                 target = ConversationTarget.Group(state.chat.groups.first { it.id == page.id }),
                                 model = model,
                                 back = ::back,
-                                profile = { push(Page.GroupInfo(page.id)) },
-                                initialMessageId = page.anchor,
-                                memberProfile = { push(Page.Role(it, fromGroup = true)) },
+                                info = { push(Page.GroupInfo(page.id)) },
+                                search = { push(Page.Search(conversationId = page.id)) },
+                                anchor = page.anchor,
+                                locate = { push(page.copy(anchor = it)) },
+                                latest = { if (stack.last().key == entry.key) replace(page.copy(anchor = null), reset = true) },
+                                memberProfile = { id, _, _ -> push(Page.Role(id, fromGroup = true)) },
                             )
                             is Page.Memory -> {
                                 val friend = state.chat.friends.first { it.id == page.roleId }
@@ -575,28 +589,32 @@ internal fun AppNavigation(
                                     },
                                 )
                             }
-                            is Page.PrivateChat -> ConversationPage(
+                            is Page.PrivateChat -> PagedConversation(
                                 state = state,
                                 target = ConversationTarget.Direct(state.chat.friends.first { it.id == page.roleId }),
                                 model = model,
                                 back = ::back,
-                                profile = { push(Page.Role(page.roleId)) },
+                                info = { push(Page.Role(page.roleId)) },
                                 search = {
                                     val friend = state.chat.friends.first { it.id == page.roleId }
                                     push(Page.Search(conversationId = friend.conversationId))
                                 },
-                                initialMessageId = page.anchor,
+                                anchor = page.anchor,
+                                locate = { push(page.copy(anchor = it)) },
+                                latest = { if (stack.last().key == entry.key) replace(page.copy(anchor = null), reset = true) },
                             )
                             is Page.HumanChat -> {
                                 val contact = state.chat.contacts.first { it.id == page.peerId }
-                                ConversationPage(
+                                PagedConversation(
                                     state = state,
                                     target = ConversationTarget.Human(contact),
                                     model = model,
                                     back = ::back,
-                                    profile = { open(Page.HumanProfile(page.peerId)) },
+                                    info = { open(Page.HumanProfile(page.peerId)) },
                                     search = { push(Page.Search(conversationId = contact.conversationId)) },
-                                    initialMessageId = page.anchor,
+                                    anchor = page.anchor,
+                                    locate = { push(page.copy(anchor = it)) },
+                                    latest = { if (stack.last().key == entry.key) replace(page.copy(anchor = null), reset = true) },
                                 )
                             }
                             Page.Server -> Unit

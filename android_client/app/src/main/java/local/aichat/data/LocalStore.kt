@@ -36,11 +36,13 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         db.execSQL(
             """CREATE TABLE entities(revision INTEGER PRIMARY KEY AUTOINCREMENT,
                server_id TEXT, account_id TEXT, kind TEXT, id TEXT, payload TEXT,
+               conversation_id TEXT, message_seq INTEGER,
                UNIQUE(server_id, account_id, kind, id))"""
         )
         db.execSQL(
             "CREATE INDEX entity_revisions ON entities(server_id, account_id, revision)"
         )
+        db.execSQL("CREATE INDEX recent_messages ON entities(server_id, account_id, conversation_id, message_seq DESC)")
         db.execSQL(
             """CREATE TABLE drafts(server_id TEXT, account_id TEXT, conversation_id TEXT,
                text TEXT NOT NULL, links TEXT NOT NULL, PRIMARY KEY(server_id, account_id, conversation_id))"""
@@ -153,6 +155,16 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         )
     }
 
+    fun saveProfile(session: Session, profile: JSONObject) {
+        ensureAccount(session)
+        writableDatabase.update(
+            "accounts",
+            ContentValues().apply { put("profile", profile.toString()) },
+            "server_id = ? AND account_id = ?",
+            arrayOf(session.serverId, session.accountId),
+        )
+    }
+
     private fun ensureAccount(session: Session) {
         writableDatabase.execSQL(
             "INSERT OR IGNORE INTO accounts(server_id, account_id) VALUES (?, ?)",
@@ -170,6 +182,10 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                 put("kind", kind)
                 put("id", id)
                 put("payload", value?.toString())
+                if (kind == "message" && value != null) {
+                    put("conversation_id", value.getString("conversation_id"))
+                    put("message_seq", value.getLong("seq"))
+                }
             },
             SQLiteDatabase.CONFLICT_REPLACE,
         )
@@ -196,7 +212,8 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         readableDatabase
             .rawQuery(
                 """SELECT revision, kind, id, payload FROM entities
-                   WHERE server_id = ? AND account_id = ? AND revision > ? ORDER BY revision""",
+                   WHERE server_id = ? AND account_id = ? AND revision > ?
+                     AND kind NOT IN ('message', 'chat_head', 'shared_avatar') ORDER BY revision""",
                 arrayOf(session.serverId, session.accountId, after.toString()),
             )
             .use {
@@ -207,6 +224,28 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                 }
             }
         return result
+    }
+
+    internal fun lastRevision(session: Session): Long = readableDatabase.rawQuery(
+        "SELECT coalesce(max(revision), 0) FROM entities WHERE server_id = ? AND account_id = ?",
+        arrayOf(session.serverId, session.accountId),
+    ).use { row ->
+        row.moveToFirst()
+        row.getLong(0)
+    }
+
+    internal fun changedTimelines(session: Session, after: Long): List<String> = readableDatabase.rawQuery(
+        """SELECT DISTINCT conversation_id FROM entities
+           WHERE server_id = ? AND account_id = ? AND kind = 'message' AND revision > ?""",
+        arrayOf(session.serverId, session.accountId, after.toString()),
+    ).use { rows -> buildList { while (rows.moveToNext()) add(rows.getString(0)) } }
+
+    internal fun recentMessages(session: Session, conversation: String): List<ChatMessage> = readableDatabase.rawQuery(
+        """SELECT payload FROM entities WHERE server_id = ? AND account_id = ? AND conversation_id = ?
+           ORDER BY message_seq DESC LIMIT 40""",
+        arrayOf(session.serverId, session.accountId, conversation),
+    ).use { rows ->
+        buildList { while (rows.moveToNext()) add(ChatMessage.from(JSONObject(rows.getString(0)))) }.asReversed()
     }
 
     fun saveDraft(session: Session, conversationId: String, draft: ChatDraft) {
@@ -291,7 +330,13 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                     put("membership_id", membershipId)
                 },
             )
-            if (consumeDraft) writeDraft(session, conversationId, ChatDraft())
+            if (consumeDraft) {
+                val version = readableDatabase.rawQuery(
+                    "SELECT links FROM drafts WHERE server_id = ? AND account_id = ? AND conversation_id = ?",
+                    arrayOf(session.serverId, session.accountId, conversationId),
+                ).use { row -> if (row.moveToFirst()) JSONObject(row.getString(0)).getLong("updated_at") else null }
+                if (version == originalDraft?.updatedAt) writeDraft(session, conversationId, ChatDraft())
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()

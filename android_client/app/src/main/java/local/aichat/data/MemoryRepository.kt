@@ -40,7 +40,10 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
                 val hit = hits.getJSONObject(index)
                 records(hit.getJSONArray("records")).first { it.id == hit.getString("anchor_id") }
             }
-        return MemoryPageData(records = found, semanticStatus = result.optionalString("semantic_status"))
+        return MemoryPageData(
+            records = found, semanticStatus = result.optionalString("semantic_status"),
+            queryError = result.optionalString("query_error"),
+        )
     }
 
     fun nearby(roleId: String, messageId: String, conversationId: String?): List<MemoryRecord> =
@@ -110,4 +113,5 @@ data class MemorySource(
 
 data class MemoryPageData(
     val records: List<MemoryRecord>, val nextBefore: Long? = null, val semanticStatus: String? = null,
+    val queryError: String? = null,
 )

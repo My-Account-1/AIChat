@@ -48,9 +48,8 @@ data class ChatSummary(
     val lastSeq: Long,
     val lastText: String,
     val lastAt: String,
-    val replyError: String?,
     val type: String = "private",
-    val replyFailures: List<GroupReplyFailure> = emptyList(),
+    val replyFailures: List<ReplyFailure> = emptyList(),
     val lastSenderId: String? = null,
     val lastSenderName: String? = null,
 ) {
@@ -65,15 +64,13 @@ data class ChatSummary(
                 lastSeq = value.getLong("last_seq"),
                 lastText = value.getString("last_text"),
                 lastAt = value.getString("last_at"),
-                replyError =
-                    if (value.isNull("reply_error")) null else value.getString("reply_error"),
                 type = value.getString("type"),
                 lastSenderId = value.optionalString("last_sender_id"),
                 lastSenderName = value.optionalString("last_sender_name"),
                 replyFailures = value.optJSONArray("reply_failures")?.let { rows ->
                     (0 until rows.length()).map { index ->
                         val row = rows.getJSONObject(index)
-                        GroupReplyFailure(
+                        ReplyFailure(
                             roleId = row.getString("role_id"),
                             name = row.getString("name"),
                             text = row.getString("error"),
@@ -85,7 +82,7 @@ data class ChatSummary(
     }
 }
 
-data class GroupReplyFailure(val roleId: String, val name: String, val text: String, val retry: Boolean)
+data class ReplyFailure(val roleId: String, val name: String, val text: String, val retry: Boolean)
 
 data class ChatMessage(
     val id: String,

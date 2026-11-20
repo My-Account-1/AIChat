@@ -1,6 +1,5 @@
 package local.aichat.data
 
-import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -81,29 +80,6 @@ data class SharedGroup(
 
 enum class SharedMemberAction { Leave, Remove, Transfer }
 
-data class MessageWindow(
-    val messages: List<ChatMessage>,
-    val older: Boolean,
-    val newer: Boolean,
-    val latestSeq: Long,
-) {
-    companion object {
-        fun from(value: JSONObject) = MessageWindow(
-            messages = value.historyMessages(),
-            older = value.getBoolean("has_older"),
-            newer = value.getBoolean("has_newer"),
-            latestSeq = value.getLong("latest_seq"),
-        )
-    }
-}
-
-data class SharedSearch(val messages: List<ChatMessage>, val nextBefore: Long?)
-
-private fun JSONObject.historyMessages(): List<ChatMessage> {
-    val rows = getJSONArray("messages")
-    return (0 until rows.length()).map { ChatMessage.from(rows.getJSONObject(it)) }
-}
-
 /** 群资料写入按修订号合并。实时事件与历史窗口各自推进。 */
 internal class SharedGroupRepository(private val accounts: AccountRepository) {
     private val avatarLocks = Array(16) { Any() }
@@ -114,7 +90,7 @@ internal class SharedGroupRepository(private val accounts: AccountRepository) {
         val session = checkNotNull(accounts.session)
         val value = accounts.command(session, path, method, body)
         accounts.local.saveRevisionedEntity(session, "shared_group", value)
-        accounts.pullAfterWrite()
+        accounts.pullAfterWrite(session)
         return SharedGroup.from(value)
     }
 
@@ -164,40 +140,5 @@ internal class SharedGroupRepository(private val accounts: AccountRepository) {
         val value = accounts.command(session, url(groupId) + "/avatars/$avatarId", "GET")
         accounts.local.saveEntity(session, "shared_avatar", avatarId, value)
         value.getString("avatar")
-    }
-
-    fun cachedHead(group: SharedGroup): MessageWindow? {
-        val session = checkNotNull(accounts.session)
-        val value = accounts.local.entity(session, "shared_head", group.id) ?: return null
-        return value.takeIf { it.optString("membership_id") == group.membershipId }?.let(MessageWindow::from)
-    }
-
-    fun history(group: SharedGroup, before: Long?, after: Long?, anchor: String?): MessageWindow {
-        val position = when {
-            before != null -> "&before=$before"
-            after != null -> "&after=$after"
-            anchor != null -> "&anchor_id=${Uri.encode(anchor)}"
-            else -> ""
-        }
-        val session = checkNotNull(accounts.session)
-        val value = accounts.command(
-            session = session, path = "/v1/conversations/${group.id}/messages?limit=40$position", method = "GET",
-        )
-        if (position.isEmpty()) {
-            accounts.local.saveEntity(session, "shared_head", group.id, value.put("membership_id", group.membershipId))
-        }
-        return MessageWindow.from(value)
-    }
-
-    fun search(id: String?, query: String, before: Long?): SharedSearch {
-        val position = before?.let { "&before=$it" }.orEmpty()
-        val path = if (id == null) "/v1/conversations/shared-search" else "/v1/conversations/$id/messages/search"
-        val value = accounts.command(
-            path = "$path?query=${Uri.encode(query)}$position", method = "GET",
-        )
-        return SharedSearch(
-            messages = value.historyMessages(),
-            nextBefore = if (value.isNull("next_before")) null else value.getLong("next_before"),
-        )
     }
 }

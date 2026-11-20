@@ -61,11 +61,12 @@ internal fun Header(
     wideActions: Boolean = false,
     centerTitle: Boolean = back != null,
     titleEnd: (@Composable () -> Unit)? = null,
+    containerColor: Color = MaterialTheme.colorScheme.background,
     actions: (@Composable () -> Unit)? = null,
 ) {
     val side = if (wideActions) 96.dp else 76.dp
     Box(
-        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).background(MaterialTheme.colorScheme.background),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).background(containerColor),
     ) {
         if (back != null)
             IconButton(onClick = back, modifier = Modifier.align(Alignment.CenterStart)) {
