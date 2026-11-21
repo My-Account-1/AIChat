@@ -89,7 +89,11 @@ private fun ConversationWindow(
             loaded = true
         } catch (failure: IOException) {
             failed = direction
-            error = (failure as? ApiException)?.message ?: "聊天记录加载失败"
+            error = when {
+                failure is ApiException -> failure.message
+                current != null -> "已显示本机记录"
+                else -> "聊天记录加载失败"
+            }
         } finally {
             loading = false
         }
