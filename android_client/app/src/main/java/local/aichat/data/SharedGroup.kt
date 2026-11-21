@@ -100,9 +100,10 @@ internal class SharedGroupRepository(private val accounts: AccountRepository) {
             .put("friend_ids", JSONArray(friends.toList())).put("role_ids", JSONArray(roles.toList())),
     )
 
-    fun invite(groupId: String, id: String, friends: Set<String>) = update(
-        path = url(groupId) + "/invitations",
-        body = JSONObject().put("id", id).put("friend_ids", JSONArray(friends.toList())),
+    fun invite(group: SharedGroup, id: String, friends: Set<String>) = update(
+        path = url(group.id) + "/invitations",
+        body = JSONObject().put("id", id).put("friend_ids", JSONArray(friends.toList()))
+            .put("membership_id", group.membershipId),
     )
 
     fun edit(group: SharedGroup, field: String, value: Any) = update(
@@ -120,10 +121,11 @@ internal class SharedGroupRepository(private val accounts: AccountRepository) {
         body = JSONObject().put("membership_id", member.membershipId).put(field, value),
     )
 
-    fun manage(groupId: String, member: SharedGroupMember, action: SharedMemberAction) = update(
-        path = url(groupId) + "/members/actions",
+    fun manage(group: SharedGroup, member: SharedGroupMember, action: SharedMemberAction) = update(
+        path = url(group.id) + "/members/actions",
         body = JSONObject().put("action", action.name.lowercase())
-            .put("target_id", member.id).put("membership_id", member.membershipId),
+            .put("target_id", member.id).put("membership_id", member.membershipId)
+            .put("actor_membership_id", group.membershipId),
     )
 
     fun confirmation(id: String) =

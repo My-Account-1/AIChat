@@ -27,7 +27,10 @@ data class Session(
     val serverId: String,
     val accountId: String,
     val address: String,
-    val token: String,
+    val id: String,
+    val keyAlias: String,
 )
+
+internal data class ServerIdentity(val id: String, val instance: String)
 
 data class CachedAccount(val profile: Profile?, val cursor: Long, val catalog: JSONObject?)

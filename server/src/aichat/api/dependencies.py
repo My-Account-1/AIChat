@@ -1,11 +1,13 @@
 """通信入口共用的业务实例与登录身份。"""
 
 from dataclasses import dataclass
+import hashlib
 from typing import Annotated
 
-from fastapi import Depends, HTTPException, Request
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi import Depends, Request
+from starlette.concurrency import run_in_threadpool
 
+from aichat.api.session_proof import SessionProof, validate_digest
 from aichat.config import Settings
 from aichat.modules.accounts import Accounts
 from aichat.modules.activity.billing import ActivityBilling
@@ -18,6 +20,7 @@ from aichat.modules.media.assets import Assets
 from aichat.modules.memory.search import Memory
 from aichat.modules.moments.store import Moments
 from aichat.modules.sync import LiveSignals, SyncLog
+from aichat.storage.tables import DeviceSession
 
 
 @dataclass
@@ -37,7 +40,7 @@ class Services:
     moments: Moments
     sync: SyncLog
     signals: LiveSignals
-    server_id: str
+    proof: SessionProof
 
 
 def services(request: Request) -> Services:
@@ -45,20 +48,28 @@ def services(request: Request) -> Services:
 
 
 ApiServices = Annotated[Services, Depends(services)]
-bearer = HTTPBearer(auto_error = False)
 
 
-def credentials(value: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]) -> str:
-    if value is None:
-        raise HTTPException(status_code = 401, detail = '请登录')
-    return value.credentials
+def signed_device(request: Request, service: ApiServices) -> DeviceSession:
+    return service.proof.authenticate(connection = request)
 
 
-BearerToken = Annotated[str, Depends(credentials)]
+SignedDevice = Annotated[DeviceSession, Depends(signed_device)]
 
 
-def current_account(token: BearerToken, service: ApiServices) -> str:
-    return service.accounts.authenticate(token = token)
+async def current_device(request: Request, device: SignedDevice) -> DeviceSession:
+    if 'content-digest' in request.headers:
+        body = await request.body()
+        digest = await run_in_threadpool(hashlib.sha256, body)
+        validate_digest(connection = request, digest = digest.digest())
+    return device
+
+
+CurrentDevice = Annotated[DeviceSession, Depends(current_device)]
+
+
+def current_account(device: CurrentDevice) -> str:
+    return device.account_id
 
 
 CurrentAccount = Annotated[str, Depends(current_account)]

@@ -5,6 +5,7 @@ from contextlib import suppress
 from typing import Annotated
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from aichat.api.dependencies import ApiServices, CurrentAccount
@@ -28,18 +29,23 @@ def read_events(
 @router.websocket('/live')
 async def live(websocket: WebSocket):
     service = websocket.app.state.services
-    token = websocket.headers.get('authorization', '').removeprefix('Bearer ')
     try:
-        account_id = await run_in_threadpool(service.accounts.authenticate, token = token)
-    except AccountError:
-        await websocket.close(code = 4401)
+        device = await run_in_threadpool(service.proof.authenticate, connection = websocket)
+    except AccountError as error:
+        await websocket.send_denial_response(
+            JSONResponse(
+                status_code = error.status,
+                content = {'detail': error.message, 'code': error.code},
+            )
+        )
         return
+    account_id = device.account_id
     await websocket.accept()
     try:
         with service.signals.subscribe(account_id = account_id) as signal:
             while True:
                 signal.clear()
-                await run_in_threadpool(service.accounts.authenticate, token = token)
+                await run_in_threadpool(service.accounts.device_session, session_id = device.id)
                 cursor = await run_in_threadpool(service.sync.latest, account_id = account_id)
                 await websocket.send_json(
                     data = {

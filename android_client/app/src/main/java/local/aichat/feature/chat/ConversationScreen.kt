@@ -115,6 +115,7 @@ internal fun ConversationPage(
     val direct = (target as? ConversationTarget.Direct)?.friend
     val human = (target as? ConversationTarget.Human)?.contact
     val shared = (target as? ConversationTarget.Shared)?.group
+    val membershipId = shared?.membershipId ?: human?.friendshipId
     val friends = remember(state.chat.friends) { state.chat.friends.associateBy { it.id } }
     val participants =
         remember(group, friends) {
@@ -198,7 +199,7 @@ internal fun ConversationPage(
     }
 
     fun nudge(roleId: String) {
-        model.send(conversationId, "", MessageLinks(nudge = roleId), membershipId = shared?.membershipId)
+        model.send(conversationId, "", MessageLinks(nudge = roleId), membershipId = membershipId)
     }
 
     LaunchedEffect(focusComposer, mentionPicker, target.state) {
@@ -269,7 +270,7 @@ internal fun ConversationPage(
         if (consumeDraft) submitting = true
         model.send(
             conversationId, value.text, links,
-            consumeDraft = consumeDraft, membershipId = shared?.membershipId,
+            consumeDraft = consumeDraft, membershipId = membershipId,
             originalDraft = value.takeIf { consumeDraft },
             enqueued = { saved ->
                 if (consumeDraft) submitting = false
@@ -490,7 +491,7 @@ internal fun ConversationPage(
                         mentionActor = if (target.state == "active" && mentionTarget != null)
                             ({ mention(mentionTarget) }) else null,
                         retry = if (target.state == "active") ({
-                            if (message.originalDraft == null) model.retryMessage(message.id, shared?.membershipId)
+                            if (message.originalDraft == null) model.retryMessage(message.id, membershipId)
                             else failedMessage = message
                         }) else null,
                         attachment =
@@ -610,7 +611,7 @@ internal fun ConversationPage(
             dismiss = { failedMessage = null },
             retry = {
                 failedMessage = null
-                model.retryMessage(message.id, shared?.membershipId)
+                model.retryMessage(message.id, membershipId)
             },
             restore = {
                 failedMessage = null

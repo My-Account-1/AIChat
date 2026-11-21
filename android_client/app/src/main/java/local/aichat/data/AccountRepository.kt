@@ -1,6 +1,7 @@
 package local.aichat.data
 
 import java.io.IOException
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -9,16 +10,21 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 private const val ProtocolVersion = 1
+private const val SignedSessionCapability = "device-signature-v1"
 
 internal class SessionChanged(message: String) : IOException(message)
+internal class ConnectionConfiguration(message: String) : IOException(message)
 
-/** 本地会话用于读取缓存，认证请求另行取得当前地址的身份确认。 */
+/** 维护本地会话、已确认的服务端作用域与同步游标。 */
 class AccountRepository(val local: LocalStore, private val remote: RemoteApi = RemoteApi()) {
     @Volatile
     var session: Session? = local.activeSession()
         private set
 
     private val networkGeneration = AtomicLong()
+    private data class Verified(val session: Session, val generation: Long, val server: ServerIdentity)
+    @Volatile
+    private var verified: Verified? = null
     private val eventsLock = Any()
     private val replaced = MutableSharedFlow<SessionChanged>(extraBufferCapacity = 1)
     internal val identityChanges = replaced.asSharedFlow()
@@ -30,65 +36,105 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
     @Synchronized
     fun selectServer(input: String) {
         val address = serverAddress(input)
-        val previous = local.session(serverId = serverId(address))?.takeIf { it.address == address }
+        val server = identify(address)
+        val previous = local.session(serverId = server.id)?.takeIf { it.address == address }
         local.address = address
         local.clearActive()
         session = previous
-        session?.let(local::saveSession)
+        previous?.let(local::saveSession)
+        verified = previous?.let { Verified(it, networkGeneration.get(), server) }
     }
 
     @Synchronized
     fun login(username: String, password: String) {
         val address = local.address
-        val identity = serverId(address)
-        val result =
-            remote.request(
+        val server = identify(address)
+        val generation = networkGeneration.get()
+        val alias = "aichat.device.${UUID.randomUUID()}"
+        try {
+            val result =
+                remote.request(
+                    address = address,
+                    path = "/v1/auth/login",
+                    method = "POST",
+                    body =
+                        JSONObject()
+                            .put("username", username.trim())
+                            .put("password", password)
+                            .put("device_id", local.deviceId)
+                            .put("server_id", server.id)
+                            .put("instance", server.instance)
+                            .put("public_key", DeviceKeys.create(alias)),
+                )
+            if (result.getString("server_id") != server.id) {
+                throw SessionChanged("服务器身份已变化，请重新连接")
+            }
+            val account = result.getJSONObject("account")
+            val signedIn = Session(
+                serverId = server.id,
+                accountId = account.getString("id"),
                 address = address,
-                path = "/v1/auth/login",
-                method = "POST",
-                body =
-                    JSONObject()
-                        .put("username", username.trim())
-                        .put("password", password)
-                        .put("device_id", local.deviceId),
+                id = result.getString("session_id"),
+                keyAlias = alias,
             )
-        require(result.getString("server_id") == identity) { "服务器身份发生变化，请重新连接" }
-        val signedIn =
-            Session(
-                serverId = identity,
-                accountId = result.getJSONObject("account").getString("id"),
-                address = address,
-                token = result.getString("token"),
-            )
-        local.saveProfile(signedIn, result.getJSONObject("account"))
-        local.saveSession(signedIn)
-        session = signedIn
+            val previous = local.session(server.id, signedIn.accountId)
+            local.saveProfile(signedIn, account)
+            local.saveSession(signedIn)
+            session = signedIn
+            verified = Verified(signedIn, generation, server)
+            previous?.let { DeviceKeys.delete(it.keyAlias) }
+        } finally {
+            if (session?.keyAlias != alias) DeviceKeys.delete(alias)
+        }
     }
 
-    private fun serverId(address: String): String {
+    private fun identify(address: String): ServerIdentity {
         val identity = remote.request(address = address, path = "/v1/server")
-        val id = identity.opt("server_id") as? String
-        require(!id.isNullOrBlank()) { "该地址未返回 AIChat 服务器信息" }
+        val id = identity.optString("server_id")
+        if (id.isBlank()) throw ConnectionConfiguration("该地址未返回 AIChat 服务器信息")
         val protocol = identity.optInt("protocol_version")
-        require(protocol == ProtocolVersion) { "需要协议 $ProtocolVersion 的服务器，当前为 $protocol" }
-        return id
+        if (protocol != ProtocolVersion) {
+            throw ConnectionConfiguration("需要协议 $ProtocolVersion 的服务器，当前为 $protocol")
+        }
+        val instance = identity.optString("instance")
+        val capabilities = identity.optJSONArray("capabilities")
+        if (instance.isBlank() || capabilities == null ||
+            (0 until capabilities.length()).none { capabilities.optString(it) == SignedSessionCapability }
+        ) {
+            throw ConnectionConfiguration("服务器需要安装与当前客户端配套的版本")
+        }
+        return ServerIdentity(id, instance)
     }
 
-    internal fun authenticate(expected: Session): Session {
+    internal fun authenticate(expected: Session, fresh: Boolean = false): ServerIdentity {
         requireCurrent(expected)
         val generation = networkGeneration.get()
-        val found = serverId(expected.address)
+        val cached = verified
+        if (!fresh && cached?.session === expected && cached.generation == generation) return cached.server
+        val found = identify(expected.address)
         synchronized(this) {
             requireCurrent(expected)
             if (networkGeneration.get() != generation) throw IOException("连接已变化")
-            if (found != expected.serverId) {
+            if (found.id != expected.serverId) {
                 val failure = SessionChanged("服务器身份已变化，请重新登录")
                 forgetSession(expected)
                 replaced.tryEmit(failure)
                 throw failure
             }
+            verified = Verified(expected, generation, found)
         }
-        return expected
+        return found
+    }
+
+    internal inline fun <T> authenticated(expected: Session, request: (ServerIdentity) -> T): T {
+        val reply = try {
+            request(authenticate(expected))
+        } catch (error: ApiException) {
+            if (error.code != "server_instance") throw error
+            request(authenticate(expected, fresh = true))
+        }
+        requireCurrent(expected)
+        return reply
     }
 
     internal fun requireCurrent(expected: Session) {
@@ -110,7 +156,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         var cursor = local.cursor(current)
         if (cursor == 0L) {
             val snapshot = command(session = current, path = "/v1/snapshot", method = "GET")
-            local.applyPage(current, snapshot)
+            applyPage(current, snapshot)
             cursor = snapshot.getLong("cursor")
         }
         do {
@@ -120,9 +166,15 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
                     path = "/v1/sync?after=$cursor",
                     method = "GET",
                 )
-            local.applyPage(current, page)
+            applyPage(current, page)
             cursor = page.getLong("cursor")
         } while (page.getBoolean("has_more"))
+    }
+
+    @Synchronized
+    private fun applyPage(expected: Session, page: JSONObject) {
+        requireCurrent(expected)
+        local.applyPage(expected, page)
     }
 
     /** 写操作已获确认，实时连接仍会补收暂时取不到的事件。 */
@@ -139,10 +191,17 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         pullAfterWrite(expected)
     }
 
-    fun logout() {
+    @Synchronized
+    fun logout(): (() -> Unit)? {
         val expected = current()
-        command(session = expected, path = "/v1/auth/logout", method = "POST")
+        val target = verified?.takeIf { it.session === expected }?.server
+        val revocation = try {
+            target?.let { remote.revocation(expected, it) }
+        } catch (_: IOException) {
+            null
+        }
         forgetSession(expected)
+        return revocation
     }
 
     @Synchronized
@@ -150,26 +209,22 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         if (session !== expected) return false
         session?.let(local::forget)
         session = null
+        verified = null
         return true
     }
 
     suspend fun changes(expected: Session) = withContext(Dispatchers.IO) {
-        remote.changes(authenticate(expected))
+        remote.changes(expected, authenticate(expected, fresh = true))
     }
 
     fun command(path: String, method: String, body: JSONObject? = null): JSONObject =
         command(session = current(), path = path, method = method, body = body)
 
-    internal fun command(session: Session, path: String, method: String, body: JSONObject? = null): JSONObject {
-        authenticate(session)
-        val reply = remote.request(
-            address = session.address,
-            path = path,
-            token = session.token,
-            method = method,
-            body = body,
-        )
-        requireCurrent(session)
-        return reply
-    }
+    internal fun command(session: Session, path: String, method: String, body: JSONObject? = null): JSONObject =
+        authenticated(session) { server ->
+            remote.request(
+                address = session.address, path = path, method = method, body = body,
+                session = session, server = server,
+            )
+        }
 }

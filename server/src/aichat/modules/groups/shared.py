@@ -40,6 +40,10 @@ class SharedGroups:
         if member.cutoff is not None:
             raise AccountError(message = '当前群聊为只读历史', status = 409)
 
+    def _generation(self, *, member: SharedMember, membership_id: str) -> None:
+        if member.membership_id != membership_id:
+            raise AccountError(message = '群成员关系已更新', status = 409)
+
     def _owner(self, *, room: SharedRoom, member: SharedMember) -> None:
         self._active(member)
         if room.owner_id != member.account_id:
@@ -208,8 +212,7 @@ class SharedGroups:
         with self.database.session(write = True) as session:
             room, actor = self._access(session = session, group_id = group_id, account_id = account_id)
             self._active(actor)
-            if actor.membership_id != membership_id:
-                raise AccountError(message = '群成员关系已更新', status = 409)
+            self._generation(member = actor, membership_id = membership_id)
             self._add_roles(session = session, room = room, account_id = account_id, role_ids = role_ids)
             recipients = self._publish(session = session, room = room)
             return self._current(session = session, room = room, member = actor), recipients
@@ -310,6 +313,7 @@ class SharedGroups:
 
     def invite(
         self, *, account_id: str, group_id: str, invitation_id: str, friend_ids: set[str],
+        membership_id: str,
     ) -> tuple[dict, list[str]]:
         with self.database.session(write = True) as session:
             room, member = self._access(session = session, group_id = group_id, account_id = account_id)
@@ -319,6 +323,7 @@ class SharedGroups:
                     raise AccountError(message = '邀请标识已使用', status = 409)
                 return self._current(session = session, room = room, member = member), []
             self._active(member)
+            self._generation(member = member, membership_id = membership_id)
             self._invite(session = session, room = room, account_id = account_id, friend_ids = friend_ids)
             session.add(instance = SharedInvitation(
                 group_id = group_id, id = invitation_id, account_id = account_id, invitees = sorted(friend_ids),
@@ -333,8 +338,7 @@ class SharedGroups:
         with self.database.session(write = True) as session:
             room, member = self._access(session = session, group_id = group_id, account_id = account_id)
             self._active(member)
-            if member.membership_id != membership_id:
-                raise AccountError(message = '群成员关系已更新', status = 409)
+            self._generation(member = member, membership_id = membership_id)
             if title is not None:
                 self._owner(room = room, member = member)
                 room.group.title = title
@@ -350,11 +354,13 @@ class SharedGroups:
             return self._current(session = session, room = room, member = member), recipients
 
     def manage(
-        self, *, account_id: str, group_id: str, target_id: str, membership_id: str, action: str,
+        self, *, account_id: str, group_id: str, target_id: str, membership_id: str,
+        actor_membership_id: str, action: str,
     ) -> tuple[dict, list[str]]:
         """退群、移除及转让按目标的成员代次执行。"""
         with self.database.session(write = True) as session:
             room, actor = self._access(session = session, group_id = group_id, account_id = account_id)
+            self._generation(member = actor, membership_id = actor_membership_id)
             if action == 'leave':
                 target = actor
                 if actor.account_id == room.owner_id:
@@ -364,8 +370,7 @@ class SharedGroups:
                 target = session.get(entity = SharedMember, ident = (group_id, target_id))
                 if target is None or target.account_id == actor.account_id:
                     raise AccountError(message = '请选择其他群成员', status = 404)
-            if target.membership_id != membership_id:
-                raise AccountError(message = '群成员关系已更新', status = 409)
+            self._generation(member = target, membership_id = membership_id)
             if target.cutoff is not None and action != 'transfer':
                 return self._current(session = session, room = room, member = actor), []
             self._active(target)

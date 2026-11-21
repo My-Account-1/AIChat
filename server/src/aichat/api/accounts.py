@@ -6,7 +6,8 @@ from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from aichat.api.dependencies import ApiServices, BearerToken, CurrentAccount
+from aichat.api.dependencies import ApiServices, CurrentAccount, CurrentDevice
+from aichat.api.session_proof import CAPABILITY, load_device_key
 from aichat.config import SceneLimits
 from aichat.modules.schemas import avatar_text
 
@@ -20,6 +21,9 @@ class LoginRequest(BaseModel):
     username: str = Field(min_length = 1, max_length = 64)
     password: str = Field(min_length = 1, max_length = 256)
     device_id: str = Field(min_length = 1, max_length = 128)
+    public_key: str = Field(min_length = 1, max_length = 256)
+    server_id: str = Field(max_length = 36)
+    instance: str = Field(max_length = 36)
 
 
 class ProfilePatch(BaseModel):
@@ -58,8 +62,10 @@ router = APIRouter(prefix = '/v1')
 def server_info(request: Request, response: Response, service: ApiServices):
     response.headers['Cache-Control'] = 'no-store'
     return {
-        'server_id': service.server_id,
+        'server_id': service.proof.server_id,
+        'instance': service.proof.instance,
         'protocol_version': PROTOCOL_VERSION,
+        'capabilities': [CAPABILITY],
         'server_version': request.app.version,
         'name': 'AIChat',
     }
@@ -67,14 +73,17 @@ def server_info(request: Request, response: Response, service: ApiServices):
 
 @router.post('/auth/login')
 def login(body: LoginRequest, service: ApiServices):
-    return service.accounts.login(**body.model_dump()) | {'server_id': service.server_id}
+    service.proof.check_target(server_id = body.server_id, instance = body.instance)
+    load_device_key(encoded = body.public_key)
+    return service.accounts.login(
+        **body.model_dump(exclude = {'server_id', 'instance'}),
+    ) | {'server_id': service.proof.server_id}
 
 
 @router.post('/auth/logout', status_code = 204)
-async def logout(token: BearerToken, service: ApiServices):
-    account_id = await run_in_threadpool(service.accounts.authenticate, token = token)
-    await run_in_threadpool(service.accounts.logout, token = token)
-    service.signals.notify(account_id = account_id)
+async def logout(device: CurrentDevice, service: ApiServices):
+    await run_in_threadpool(service.accounts.logout, session_id = device.id)
+    service.signals.notify(account_id = device.account_id)
 
 
 @router.get('/me')

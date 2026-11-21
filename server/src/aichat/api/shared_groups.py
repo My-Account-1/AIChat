@@ -24,6 +24,7 @@ class Invitation(BaseModel):
     """邀请回执关联一批好友。"""
 
     id: UUID
+    membership_id: UUID
     friend_ids: set[UUID] = Field(min_length = 1, max_length = 100)
 
 
@@ -42,6 +43,7 @@ class ManageMember(BaseModel):
     action: Literal['leave', 'remove', 'transfer']
     target_id: UUID
     membership_id: UUID
+    actor_membership_id: UUID
 
 
 class NewRoles(BaseModel):
@@ -99,6 +101,7 @@ async def invite(group_id: UUID, body: Invitation, account_id: CurrentAccount, s
     return await modify(
         service, service.shared_groups.invite, account_id = account_id, group_id = str(group_id),
         invitation_id = str(body.id), friend_ids = set(map(str, body.friend_ids)),
+        membership_id = str(body.membership_id),
     )
 
 
@@ -135,6 +138,7 @@ async def manage(group_id: UUID, body: ManageMember, account_id: CurrentAccount,
     return await modify(
         service, service.shared_groups.manage, account_id = account_id, group_id = str(group_id),
         action = body.action, target_id = str(body.target_id), membership_id = str(body.membership_id),
+        actor_membership_id = str(body.actor_membership_id),
     )
 
 

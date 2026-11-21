@@ -166,6 +166,7 @@ class HumanContacts:
             if action == 'delete' and not member.hidden:
                 member.hidden = True
                 contact.active = False
+                contact.pending_id = None
             elif action == 'stop' and contact.active and not member.stopped:
                 member.stopped = True
             elif action == 'resume' and member.stopped:

@@ -24,6 +24,13 @@ class ChatAccess:
     def exposes_media_notes(self) -> bool:
         return self.conversation.kind in (ConversationKind.PRIVATE, ConversationKind.GROUP)
 
+    def check_send_generation(self, *, membership_id: str | None) -> None:
+        """在确认旧回执后，校验新写入所属的关系代次。"""
+        if self.shared is not None and self.shared.membership_id != membership_id:
+            raise AccountError(message = '群成员关系已更新，请检查待发送的消息', status = 409)
+        if self.contact is not None and self.contact.accepted_id != membership_id:
+            raise AccountError(message = '好友关系已更新，请检查待发送的消息', status = 409)
+
     def records(self):
         scope = select(Message).where(Message.conversation_id == self.conversation.id)
         if self.shared is not None and self.shared.cutoff is not None:

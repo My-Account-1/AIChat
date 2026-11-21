@@ -333,8 +333,7 @@ class ChatStore:
                 )[0]
             if state == 'archived':
                 raise AccountError(message = '当前群聊为只读历史', status = 409)
-            if access.shared is not None and access.shared.membership_id != membership_id:
-                raise AccountError(message = '群成员关系已更新，请检查待发送的消息', status = 409)
+            access.check_send_generation(membership_id = membership_id)
             if state != 'active':
                 detail = '请重新添加好友后发送消息' if state == 'removed' else '当前会话已停用'
                 raise AccountError(message = detail, status = 409)

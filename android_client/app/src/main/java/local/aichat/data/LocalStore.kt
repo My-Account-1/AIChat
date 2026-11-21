@@ -13,7 +13,6 @@ private const val SchemaVersion = 1
 class LocalStore(context: Context, databaseName: String = "aichat.db") :
     SQLiteOpenHelper(context, databaseName, null, SchemaVersion) {
     private val preferences = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
-    private val vault = TokenVault()
 
     val deviceId: String =
         preferences.getString("device", null)
@@ -28,7 +27,9 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
-            "CREATE TABLE sessions(server_id TEXT, account_id TEXT, address TEXT NOT NULL, token TEXT NOT NULL, used_at INTEGER NOT NULL, PRIMARY KEY(server_id, account_id))"
+            """CREATE TABLE sessions(server_id TEXT, account_id TEXT, address TEXT NOT NULL,
+               session_id TEXT NOT NULL, key_alias TEXT NOT NULL, used_at INTEGER NOT NULL,
+               PRIMARY KEY(server_id, account_id))"""
         )
         db.execSQL(
             "CREATE TABLE accounts(server_id TEXT, account_id TEXT, profile TEXT, catalog TEXT, cursor INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(server_id, account_id))"
@@ -61,16 +62,17 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         clearActive()
     }
 
-    fun session(serverId: String? = null): Session? {
-        val where = if (serverId == null) null else "server_id = ?"
-        val args = serverId?.let { arrayOf(it) }
+    fun session(serverId: String, accountId: String? = null): Session? {
+        val where = if (accountId == null) "server_id = ?" else "server_id = ? AND account_id = ?"
+        val args = if (accountId == null) arrayOf(serverId) else arrayOf(serverId, accountId)
         readableDatabase.query("sessions", null, where, args, null, null, "used_at DESC", "1").use {
             if (!it.moveToFirst()) return null
             return Session(
                 serverId = it.getString(it.getColumnIndexOrThrow("server_id")),
                 accountId = it.getString(it.getColumnIndexOrThrow("account_id")),
                 address = it.getString(it.getColumnIndexOrThrow("address")),
-                token = vault.decrypt(it.getString(it.getColumnIndexOrThrow("token"))),
+                id = it.getString(it.getColumnIndexOrThrow("session_id")),
+                keyAlias = it.getString(it.getColumnIndexOrThrow("key_alias")),
             )
         }
     }
@@ -83,20 +85,27 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                 put("server_id", session.serverId)
                 put("account_id", session.accountId)
                 put("address", session.address)
-                put("token", vault.encrypt(session.token))
+                put("session_id", session.id)
+                put("key_alias", session.keyAlias)
                 put("used_at", System.currentTimeMillis())
             },
             SQLiteDatabase.CONFLICT_REPLACE,
         )
         address = session.address
-        preferences.edit().putString("active_server", session.serverId).commit()
+        preferences.edit()
+            .putString("active_server", session.serverId)
+            .putString("active_account", session.accountId)
+            .commit()
     }
 
-    fun activeSession(): Session? =
-        preferences.getString("active_server", null)?.let { session(it) }
+    fun activeSession(): Session? {
+        val server = preferences.getString("active_server", null) ?: return null
+        val account = preferences.getString("active_account", null) ?: return null
+        return session(server, account)
+    }
 
     fun clearActive() {
-        preferences.edit().remove("active_server").commit()
+        preferences.edit().remove("active_server").remove("active_account").commit()
     }
 
     /** 正式消息和待发送记录共享同一快照，发送确认前后各只显示一条。 */
@@ -115,10 +124,11 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
     fun forget(session: Session) {
         writableDatabase.delete(
             "sessions",
-            "server_id = ? AND account_id = ?",
-            arrayOf(session.serverId, session.accountId),
+            "server_id = ? AND account_id = ? AND session_id = ?",
+            arrayOf(session.serverId, session.accountId, session.id),
         )
         clearActive()
+        DeviceKeys.delete(session.keyAlias)
     }
 
     fun cache(session: Session): CachedAccount {

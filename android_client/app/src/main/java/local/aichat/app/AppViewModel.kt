@@ -256,6 +256,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             when (error) {
                 is ApiException -> error.message
                 is SessionChanged -> error.message
+                is ConnectionConfiguration -> error.message
                 is IllegalArgumentException -> error.message
                 is IOException -> "连接失败，请检查服务器地址和网络"
                 else -> throw error
@@ -278,6 +279,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         mutable.update { it.copy(busy = true, error = null) }
+        val expected = accounts.session
         viewModelScope.launch {
             if (connectionChange) {
                 connection?.cancelAndJoin()
@@ -287,11 +289,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 withContext(Dispatchers.IO) { block() }
                 refresh()
-                completed?.invoke()
+                if (connectionChange || accounts.session === expected) completed?.invoke()
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                failed(error)
+                if (connectionChange || accounts.session === expected) failed(error, expected = expected)
             } finally {
                 mutable.update { it.copy(busy = false) }
                 settled()
@@ -331,7 +333,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         saved: () -> Unit = {},
     ) = action(block = { chats.changeContact(contact, change, remark) }, completed = saved)
 
-    fun logout() = action(block = { accounts.logout() }, connectionChange = true)
+    fun logout() {
+        var revoke: (() -> Unit)? = null
+        action(
+            block = { revoke = accounts.logout() },
+            completed = {
+                revoke?.let { request -> viewModelScope.launch(Dispatchers.IO) {
+                    try {
+                        request()
+                    } catch (_: IOException) {
+                        // 本机会话已经结束，服务端登录时会替换同一设备的旧会话。
+                    }
+                } }
+            },
+            connectionChange = true,
+        )
+    }
 
     fun saveCharacter(
         config: JSONObject,
@@ -695,7 +712,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         action(block = { sharedGroups.create(id, title, friends, roles) }, completed = saved)
 
     fun inviteShared(group: SharedGroup, id: String, friends: Set<String>, saved: () -> Unit) =
-        action(block = { sharedGroups.invite(group.id, id, friends) }, completed = saved)
+        action(block = { sharedGroups.invite(group, id, friends) }, completed = saved)
 
     fun editShared(group: SharedGroup, field: String, value: Any, saved: () -> Unit = {}) =
         action(block = { sharedGroups.edit(group, field, value) }, completed = saved)
@@ -707,7 +724,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         action(block = { sharedGroups.editRole(groupId, member, field, value) })
 
     fun manageShared(group: SharedGroup, member: SharedGroupMember, operation: SharedMemberAction) =
-        action(block = { sharedGroups.manage(group.id, member, operation) })
+        action(block = { sharedGroups.manage(group, member, operation) })
 
     fun requestSharedDissolution(id: String, show: (JSONObject) -> Unit) {
         var response = JSONObject()

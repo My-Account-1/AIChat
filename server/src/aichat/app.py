@@ -16,6 +16,7 @@ from aichat.adapters.dashscope import DashScope
 from aichat.adapters.media import MediaGateway
 from aichat.api import accounts, characters, chats, contacts, groups, media, memory, moments, realtime, shared_groups
 from aichat.api.dependencies import Services
+from aichat.api.session_proof import SessionProof
 from aichat.config import Settings
 from aichat.modules.accounts import AccountError, Accounts
 from aichat.modules.activity.billing import ActivityBilling
@@ -162,12 +163,14 @@ def create_app(
         moments = moment_store,
         sync = SyncLog(database = database, page_size = actual.server.sync_page_size),
         signals = signals,
-        server_id = database.server_id,
+        proof = SessionProof(accounts = account_module, server_id = database.server_id),
     )
 
     @app.exception_handler(AccountError)
     async def account_error(request, error: AccountError):
-        return JSONResponse(status_code = error.status, content = {'detail': error.message})
+        return JSONResponse(
+            status_code = error.status, content = {'detail': error.message, 'code': error.code},
+        )
 
     @app.exception_handler(CredentialFailure)
     async def provider_credential_error(request, error: CredentialFailure):

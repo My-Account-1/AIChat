@@ -22,9 +22,10 @@ from aichat.storage.tables import Account, DeviceSession
 class AccountError(Exception):
     """对外可表达的业务操作失败。"""
 
-    def __init__(self, *, message: str, status: int = 400) -> None:
+    def __init__(self, *, message: str, status: int = 400, code: str | None = None) -> None:
         self.message = message
         self.status = status
+        self.code = code
 
 
 def store_avatar(*, session, avatar: str | None) -> str | None:
@@ -85,7 +86,7 @@ class Accounts:
             raise AccountError(message = '账号已存在') from error
         return account.id
 
-    def login(self, *, username: str, password: str, device_id: str) -> dict:
+    def login(self, *, username: str, password: str, device_id: str, public_key: str) -> dict:
         """每台设备持有独立会话，同设备重新登录替换旧会话。"""
         with self.database.session() as session:
             candidate = session.scalar(statement = select(Account).where(Account.username == username))
@@ -114,7 +115,7 @@ class Accounts:
                     account.login_failures = 0
                 failure = AccountError(message = '账号或密码错误', status = 401)
             else:
-                token = secrets.token_urlsafe(nbytes = 32)
+                session_id = str(uuid4())
                 account.login_failures = 0
                 account.locked_until = 0
                 session.execute(
@@ -124,33 +125,30 @@ class Accounts:
                 )
                 session.add(
                     instance = DeviceSession(
-                        token_hash = hashlib.sha256(token.encode()).hexdigest(),
+                        id = session_id,
+                        public_key = public_key,
                         account_id = account.id,
                         device_id = device_id,
                         expires_at = time.time() + self.options.session_days * 86400,
                     )
                 )
-                result = {'token': token, 'account': profile(account)}
+                result = {'session_id': session_id, 'account': profile(account)}
         if failure:
             raise failure
         return result
 
-    def authenticate(self, *, token: str) -> str:
+    def device_session(self, *, session_id: str) -> DeviceSession:
         """只按服务端会话归属确定当前账号。"""
         with self.database.session() as session:
-            value = session.get(
-                entity = DeviceSession, ident = hashlib.sha256(token.encode()).hexdigest()
-            )
+            value = session.get(entity = DeviceSession, ident = session_id)
             if value is None or value.expires_at <= time.time():
                 raise AccountError(message = '请重新登录', status = 401)
-            return value.account_id
+            return value
 
-    def logout(self, *, token: str) -> None:
+    def logout(self, *, session_id: str) -> None:
         with self.database.session(write = True) as session:
             session.execute(
-                statement = delete(DeviceSession).where(
-                    DeviceSession.token_hash == hashlib.sha256(token.encode()).hexdigest()
-                )
+                statement = delete(DeviceSession).where(DeviceSession.id == session_id)
             )
 
     def update(

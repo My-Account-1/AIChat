@@ -2,6 +2,8 @@ package local.aichat.data
 
 import java.io.IOException
 import java.io.InputStream
+import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -25,13 +27,14 @@ import okio.source
 import org.json.JSONException
 import org.json.JSONObject
 
-class ApiException(val status: Int, message: String) : IOException(message)
+class ApiException(val status: Int, message: String, val code: String? = null) : IOException(message)
 
 /** HTTP 传递权威投影，WebSocket 仅提示补收。 */
 class RemoteApi {
     private val client =
         OkHttpClient.Builder()
             .followRedirects(false)
+            .retryOnConnectionFailure(false)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .callTimeout(40, TimeUnit.SECONDS)
@@ -43,29 +46,38 @@ class RemoteApi {
             .pingInterval(20, TimeUnit.SECONDS)
             .build()
     private val mediaClient = client.newBuilder().callTimeout(180, TimeUnit.SECONDS).build()
+    private val logoutClient = client.newBuilder().callTimeout(3, TimeUnit.SECONDS).build()
 
-    fun request(
+    internal fun request(
         address: String,
         path: String,
-        token: String? = null,
         method: String = "GET",
         body: JSONObject? = null,
+        session: Session? = null,
+        server: ServerIdentity? = null,
     ): JSONObject {
         val builder = Request.Builder().url(serverAddress(address) + path)
-        if (token != null) builder.header("Authorization", "Bearer $token")
-        if (method != "GET")
+        val content = if (method == "GET") null else (body?.toString() ?: "{}").toByteArray()
+        if (content != null) {
             builder.method(
                 method,
-                (body?.toString() ?: "{}").toRequestBody("application/json".toMediaType()),
+                content.toRequestBody("application/json".toMediaType()),
             )
-        client.newCall(builder.build()).execute().use { response ->
+        }
+        val request = builder.build()
+        val encoded =
+            if (session == null) request
+            else signed(request, session, checkNotNull(server), content?.let { sha256().digest(it) })
+        client.newCall(encoded).execute().use { response ->
             val text = response.body.string()
             if (!response.isSuccessful) throw failure(response.code, text)
             return if (response.code == 204) JSONObject() else decode(text)
         }
     }
 
-    fun upload(session: Session, id: String, kind: String, input: MediaInput): JSONObject {
+    internal fun upload(
+        session: Session, server: ServerIdentity, id: String, kind: String, input: MediaInput,
+    ): JSONObject {
         val url =
             (serverAddress(session.address) + "/v1/assets/$id")
                 .toHttpUrl()
@@ -86,10 +98,18 @@ class RemoteApi {
         val request =
             Request.Builder()
                 .url(url)
-                .header("Authorization", "Bearer ${session.token}")
                 .put(body)
                 .build()
-        mediaClient.newCall(request).execute().use { response ->
+        val digest = sha256()
+        input.open().use { source ->
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (true) {
+                val count = source.read(buffer)
+                if (count == -1) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        mediaClient.newCall(signed(request, session, server, digest.digest())).execute().use { response ->
             val text = response.body.string()
             if (!response.isSuccessful) throw failure(response.code, text)
             return decode(text)
@@ -97,14 +117,15 @@ class RemoteApi {
     }
 
     /** 页面离开或换播时终止附件响应，减少无用的下载。 */
-    suspend fun download(session: Session, id: String, save: (InputStream) -> Unit) {
+    internal suspend fun download(
+        session: Session, server: ServerIdentity, id: String, save: (InputStream) -> Unit,
+    ) {
         val request =
             Request.Builder()
                 .url(serverAddress(session.address) + "/v1/assets/$id")
-                .header("Authorization", "Bearer ${session.token}")
                 .build()
         suspendCancellableCoroutine { continuation ->
-            val call = mediaClient.newCall(request)
+            val call = mediaClient.newCall(signed(request, session, server))
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(
                 object : Callback {
@@ -129,7 +150,8 @@ class RemoteApi {
     }
 
     private fun failure(code: Int, text: String): ApiException {
-        val detail = runCatching { JSONObject(text).opt("detail") as? String }.getOrNull()
+        val value = runCatching { JSONObject(text) }.getOrNull()
+        val detail = value?.opt("detail") as? String
         val message = detail?.takeIf(String::isNotBlank) ?: when (code) {
             401 -> "请重新登录"
             404 -> "未找到请求的内容"
@@ -138,17 +160,14 @@ class RemoteApi {
             in 500..599 -> "服务器暂时不可用，请稍后再试"
             else -> "提交内容有误"
         }
-        return ApiException(code, message)
+        return ApiException(code, message, value?.opt("code") as? String)
     }
 
-    fun changes(session: Session) = callbackFlow {
-        val address = serverAddress(session.address).replaceFirst("http", "ws")
+    internal fun changes(session: Session, server: ServerIdentity) = callbackFlow {
+        val request = Request.Builder().url(serverAddress(session.address) + "/v1/live").build()
         val socket =
             liveClient.newWebSocket(
-                Request.Builder()
-                    .url("$address/v1/live")
-                    .header("Authorization", "Bearer ${session.token}")
-                    .build(),
+                signed(request, session, server),
                 object : WebSocketListener() {
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         try {
@@ -176,8 +195,8 @@ class RemoteApi {
                         response: Response?,
                     ) {
                         close(
-                            if (response?.code == 403 || response?.code == 401)
-                                ApiException(401, "请重新登录")
+                            if (response != null)
+                                failure(response.code, response.peekBody(2048).string())
                             else t
                         )
                     }
@@ -186,6 +205,46 @@ class RemoteApi {
         awaitClose { socket.cancel() }
     }
         .conflate()
+
+    /** 构造证明以后可以立即移除本机私钥，注销联网部分只占用短连接。 */
+    internal fun revocation(session: Session, server: ServerIdentity): () -> Unit {
+        val content = "{}".toByteArray()
+        val request = Request.Builder()
+            .url(serverAddress(session.address) + "/v1/auth/logout")
+            .post(content.toRequestBody("application/json".toMediaType()))
+            .build()
+        val proof = signed(request, session, server, sha256().digest(content))
+        return { logoutClient.newCall(proof).execute().close() }
+    }
+
+    private fun sha256() = MessageDigest.getInstance("SHA-256")
+
+    private fun signed(
+        request: Request, session: Session, server: ServerIdentity, digest: ByteArray? = null,
+    ): Request {
+        val target = request.url.encodedPath + request.url.encodedQuery
+            ?.takeIf(String::isNotEmpty)?.let { "?$it" }.orEmpty()
+        val fields = linkedMapOf(
+            "@method" to request.method,
+            "@request-target" to target,
+            "x-aichat-server" to server.id,
+            "x-aichat-instance" to server.instance,
+            "x-aichat-session" to session.id,
+        )
+        val builder = request.newBuilder()
+        digest?.let { fields["content-digest"] = "sha-256=:${it.base64()}:" }
+        for ((name, value) in fields) {
+            if (!name.startsWith("@")) builder.header(name, value)
+        }
+        val fieldsPart = fields.keys.joinToString(" ") { "\"$it\"" }
+        val epoch = System.currentTimeMillis() / 1000
+        val params = "($fieldsPart);created=$epoch;nonce=\"${UUID.randomUUID()}\";alg=\"ecdsa-p256-sha256\""
+        fields["@signature-params"] = params
+        val message = fields.entries.joinToString("\n") { (name, value) -> "\"$name\": $value" }
+        return builder.header("Signature-Input", "sig1=$params")
+            .header("Signature", "sig1=:${DeviceKeys.sign(session.keyAlias, message)}:")
+            .build()
+    }
 
     private fun decode(text: String): JSONObject =
         try {

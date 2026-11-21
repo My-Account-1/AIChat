@@ -35,11 +35,12 @@ class Account(Base):
 
 
 class DeviceSession(Base):
-    """按设备独立撤销的会话摘要。"""
+    """按设备独立撤销的会话及验证公钥。"""
 
     __tablename__ = 'sessions'
     __table_args__ = (UniqueConstraint('account_id', 'device_id'),)
-    token_hash: Mapped[str] = mapped_column(primary_key = True)
+    id: Mapped[str] = mapped_column(primary_key = True)
+    public_key: Mapped[str]
     account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
     device_id: Mapped[str]
     expires_at: Mapped[float]
