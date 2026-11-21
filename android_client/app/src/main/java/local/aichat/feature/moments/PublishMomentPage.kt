@@ -27,6 +27,7 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.PeopleOutline
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,6 +49,7 @@ import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.data.Friend
 import local.aichat.data.MomentDraft
+import local.aichat.data.MomentPhoto
 import local.aichat.platform.mediaInput
 import local.aichat.ui.Avatar
 import local.aichat.ui.Header
@@ -63,7 +65,12 @@ internal fun PublishMomentPage(
     val previous = state.momentDraft
     var id by rememberSaveable { mutableStateOf(previous?.id ?: UUID.randomUUID().toString()) }
     var text by rememberSaveable { mutableStateOf(previous?.text.orEmpty()) }
-    var photos by rememberSaveable { mutableStateOf(previous?.photos.orEmpty()) }
+    var photos by rememberSaveable(
+        stateSaver = listSaver<List<MomentPhoto>, String>(
+            save = { selected -> selected.flatMap { listOf(it.id, it.location) } },
+            restore = { savedPhotos -> savedPhotos.chunked(2).map { (id, location) -> MomentPhoto(id, location) } },
+        ),
+    ) { mutableStateOf(previous?.photos.orEmpty()) }
     var choice by rememberSaveable { mutableStateOf(previous?.audience) }
     var showPeople by rememberSaveable { mutableStateOf(false) }
     var exit by rememberSaveable { mutableStateOf(false) }
@@ -71,18 +78,22 @@ internal fun PublishMomentPage(
     val resolver = LocalContext.current.contentResolver
     val friends = state.chat.friends.filter { it.state == "active" }
     val selected = choice?.intersect(friends.map(Friend::id).toSet())
-    fun changePhotos(values: List<String>) {
-        photos = values.toList()
+    fun changePhotos(values: List<MomentPhoto>) {
+        photos = values
         id = UUID.randomUUID().toString()
+    }
+    fun addPhotos(uris: List<Uri>) {
+        val added = uris.map { MomentPhoto(id = UUID.randomUUID().toString(), location = it.toString()) }
+        if (added.isNotEmpty()) changePhotos((photos + added).distinctBy(MomentPhoto::location).take(9))
     }
     val remaining = 9 - photos.size
     val picker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(remaining.coerceAtLeast(2))
     ) { uris ->
-        if (uris.isNotEmpty()) changePhotos((photos + uris.map(Uri::toString)).distinct().take(9))
+        addPhotos(uris)
     }
     val singlePhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) changePhotos((photos + uri.toString()).distinct().take(9))
+        if (uri != null) addPhotos(listOf(uri))
     }
     fun goBack() {
         if (state.busy || finishing) return
@@ -125,7 +136,7 @@ internal fun PublishMomentPage(
                 model.publishMoment(
                     id = id, text = text.trim(), audience = selected,
                     images = photos.map { value ->
-                        value to { mediaInput(resolver, value.toUri(), "图片.png") }
+                        value.id to { mediaInput(resolver, value.location.toUri(), "图片.png") }
                     },
                     saved = saved,
                 )
@@ -166,7 +177,7 @@ internal fun PublishMomentPage(
                     },
                 )
                 Spacer(Modifier.height(12.dp))
-                val cells = photos.map<String, String?> { it } + if (photos.size < 9) listOf(null) else emptyList()
+                val cells = if (photos.size < 9) photos + listOf(null) else photos
                 for (row in cells.chunked(3)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         row.forEach { value ->
@@ -184,7 +195,7 @@ internal fun PublishMomentPage(
                                 if (value == null) {
                                     Icon(Icons.Outlined.AddPhotoAlternate, "添加图片")
                                 } else {
-                                    PhotoThumbnail(value)
+                                    PhotoThumbnail(value.location)
                                     IconButton(
                                         onClick = { changePhotos(photos - value) },
                                         enabled = !state.busy,

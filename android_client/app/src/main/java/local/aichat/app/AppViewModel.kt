@@ -559,11 +559,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         })
 
     fun saveMomentDraft(draft: MomentDraft?, settled: (Boolean) -> Unit) {
-        val session = checkNotNull(accounts.session)
+        val session = accounts.session ?: return
         localWrites.trySend {
             try {
                 val omitted = withContext(Dispatchers.IO) { moments.saveDraft(session, draft) }
                 refresh()
+                if (accounts.session !== session) return@trySend
                 settled(true)
                 if (omitted > 0) showError("$omitted 张图片无法读取，已保留其余草稿")
             } catch (error: IOException) {
@@ -579,13 +580,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         audience: Set<String>?,
         images: List<Pair<String, () -> MediaInput>>,
         saved: () -> Unit,
-    ) = action(
-        block = {
-            moments.publish(id = id, text = text, audience = audience, images = images)
-            moments.clearPublishedDraft(checkNotNull(accounts.session))
-        },
-        completed = saved,
-    )
+    ) {
+        val session = accounts.session ?: return
+        action(
+            block = { moments.publish(session = session, id = id, text = text, audience = audience, images = images) },
+            completed = { if (accounts.session === session) saved() },
+        )
+    }
 
     fun momentLike(id: String, liked: Boolean) =
         action(block = { moments.like(postId = id, liked = liked) })

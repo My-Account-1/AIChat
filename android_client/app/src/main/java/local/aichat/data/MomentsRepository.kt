@@ -31,10 +31,12 @@ internal class MomentsRepository(
         val folder = File(draftFiles, path)
         val previous = draft(session)
         val staged = mutableListOf<File>()
-        val photos = draft?.photos.orEmpty().mapNotNull { location ->
-            val uri = Uri.parse(location)
-            if (uri.scheme == "file") location
-            else copyDraftPhoto(uri, folder)?.also(staged::add)?.let { Uri.fromFile(it).toString() }
+        val photos = draft?.photos.orEmpty().mapNotNull { photo ->
+            val uri = Uri.parse(photo.location)
+            if (uri.scheme == "file") photo
+            else copyDraftPhoto(uri, folder)?.also(staged::add)?.let {
+                photo.copy(location = Uri.fromFile(it).toString())
+            }
         }
         val editor = drafts.edit()
         if (draft == null) editor.remove(key) else editor.putString(key, draft.copy(photos = photos).encode())
@@ -42,8 +44,8 @@ internal class MomentsRepository(
             staged.forEach { it.delete() }
             throw IOException("草稿保存失败")
         }
-        for (location in previous?.photos.orEmpty() - photos.toSet()) {
-            val uri = Uri.parse(location)
+        for (photo in previous?.photos.orEmpty() - photos.toSet()) {
+            val uri = Uri.parse(photo.location)
             if (uri.scheme == "file") File(checkNotNull(uri.path)).delete()
         }
         return draft?.photos.orEmpty().size - photos.size
@@ -69,17 +71,18 @@ internal class MomentsRepository(
         }
     }
 
-    fun clearPublishedDraft(session: Session) {
-        saveDraft(session, null)
-    }
-
     private fun write(path: String, method: String, body: JSONObject, session: Session = accounts.current()) {
         accounts.command(session = session, path = path, method = method, body = body)
         accounts.pullAfterWrite(session)
     }
 
-    fun publish(id: String, text: String, audience: Set<String>?, images: List<Pair<String, () -> MediaInput>>) {
-        val session = accounts.current()
+    fun publish(
+        session: Session,
+        id: String,
+        text: String,
+        audience: Set<String>?,
+        images: List<Pair<String, () -> MediaInput>>,
+    ) {
         val attachments = images.map { (key, open) ->
             val assetId = UUID.nameUUIDFromBytes("$id:$key".toByteArray()).toString()
             media.upload(kind = "image", input = open(), id = assetId, uploader = session).id
@@ -94,6 +97,7 @@ internal class MomentsRepository(
                 .put("image_ids", JSONArray(attachments))
                 .put("audience", audience?.let { JSONArray(it.toList()) } ?: JSONObject.NULL),
         )
+        saveDraft(session, null)
     }
 
     fun like(postId: String, liked: Boolean) {
