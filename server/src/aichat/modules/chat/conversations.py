@@ -11,7 +11,7 @@ from aichat.modules.accounts import AccountError
 from aichat.modules.activity.schedule import cancel_wakes
 from aichat.modules.chat import history as chat_history
 from aichat.modules.chat.access import (
-    ChatAccess, direct_members, direct_state, message_audience, require_chat, shared_recipients, shared_roster,
+    ChatAccess, direct_members, direct_state, message_audience, require_chat, shared_roster,
     visible_records,
 )
 from aichat.storage.contacts import DirectContact, DirectMember
