@@ -341,7 +341,8 @@ internal fun HomePage(
             val useAlphabet = contactFilter != 2 && people.size >= 40
             val sections = if (useAlphabet) people.groupBy { person ->
                 alphabet.getBucket(alphabet.getBucketIndex(person.displayName))?.label ?: "#"
-            } else mapOf("" to people)
+            }.toSortedMap(compareBy({ it.length != 1 || !it[0].isLetter() }, { it }))
+            else mapOf("" to people)
             var jump by remember { mutableStateOf(false) }
             val scope = rememberCoroutineScope()
             Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
@@ -359,10 +360,15 @@ internal fun HomePage(
                     )
                 }
                 if (useAlphabet) {
-                    Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp), contentAlignment = Alignment.CenterEnd) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (contactFilter == 0) Text("真人好友", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.weight(1f))
                         TextButton(onClick = { jump = true }) { Text("按字母跳转") }
                         DropdownMenu(expanded = jump, onDismissRequest = { jump = false }) {
-                            var position = if (contactFilter == 0) 1 else 0
+                            var position = 0
                             for ((letter, members) in sections) {
                                 val row = position
                                 DropdownMenuItem(text = { Text(letter) }, onClick = {
@@ -376,7 +382,7 @@ internal fun HomePage(
                 }
                 LazyColumn(state = contactScroll[contactFilter], modifier = Modifier.fillMaxWidth().weight(1f)) {
                     if (contactFilter != 2) {
-                        if (contactFilter == 0 && people.isNotEmpty()) item { ContactSection("真人好友") }
+                        if (!useAlphabet && contactFilter == 0 && people.isNotEmpty()) item { ContactSection("真人好友") }
                         for ((letter, members) in sections) {
                             if (useAlphabet) item(key = "letter:$letter") { ContactSection(letter) }
                             items(members, key = { "human:" + it.id }) { person ->

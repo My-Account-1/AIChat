@@ -44,8 +44,7 @@ internal fun SharedRolesPage(
         items(roles, key = { it.id }) { member ->
             val canManage = member.id in group.roleSettings || group.ownerId == state.profile?.id
             PersonRow(
-                name = state.chat.friends.firstOrNull { it.id == member.id }?.remark.orEmpty()
-                    .ifBlank { member.displayName },
+                name = state.chat.displayName(member.id, member.displayName),
                 avatar = sharedAvatarData(group.id, member.avatarId, state.connected, model),
                 detail = people[member.creatorId]?.displayName,
                 open = if (canManage) ({ open(member.id) }) else null,
@@ -169,7 +168,7 @@ private fun RoleSwitch(label: String, checked: Boolean, enabled: Boolean, change
         label = label,
         checked = checked,
         enabled = enabled,
-        modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 18.dp),
+        modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 20.dp),
         change = change,
     )
 }

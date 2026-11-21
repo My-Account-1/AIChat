@@ -170,7 +170,7 @@ internal fun SharedGroupSettings(
                 label = "消息免打扰",
                 checked = group.id in state.alerts.muted,
                 enabled = true,
-                modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 18.dp),
+                modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 20.dp),
                 change = { model.setMuted(group.id, it) },
             )
             Spacer(Modifier.height(10.dp))
@@ -179,7 +179,7 @@ internal fun SharedGroupSettings(
                 label = "群内 AI 自主交流",
                 checked = group.allowAutonomy,
                 enabled = !state.busy,
-                modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 18.dp),
+                modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 20.dp),
                 change = { model.editShared(group, "allow_autonomy", it) },
             )
         }

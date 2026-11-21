@@ -4,6 +4,8 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -91,31 +93,33 @@ internal fun SettingsPage(
     stoppedContacts: () -> Unit,
 ) {
     Header(title = "设置", back = back)
-    SettingRow(title = "消息通知", click = notifications)
-    SwitchRow(
-        "消息预览",
-        checked = state.alerts.preview,
-        enabled = true,
-        modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 20.dp),
-        change = preview,
-    )
-    Spacer(Modifier.height(10.dp))
-    SettingRow(title = "新好友默认模型", click = defaults)
-    SettingRow(title = "自主活动额度", click = activity.takeIf { state.chat.activityLimits.has("private") })
-    SettingRow(title = "已停用的联系人", click = stoppedContacts)
-    Spacer(Modifier.height(10.dp))
-    SettingRow(
-        title = "服务器",
-        value = Uri.parse(state.address).authority.orEmpty(),
-        click = if (state.busy) null else server,
-    )
-    SettingRow(title = "连接状态", value = if (state.connected) "已连接" else "连接中")
-    Spacer(Modifier.height(20.dp))
-    TextButton(
-        onClick = logout,
-        enabled = !state.busy,
-        modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).height(56.dp),
-    ) {
-        Text("退出登录", color = MaterialTheme.colorScheme.onSurface)
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        SettingRow(title = "消息通知", click = notifications)
+        SwitchRow(
+            "消息预览",
+            checked = state.alerts.preview,
+            enabled = true,
+            modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 20.dp),
+            change = preview,
+        )
+        Spacer(Modifier.height(10.dp))
+        SettingRow(title = "新好友默认模型", click = defaults)
+        SettingRow(title = "自主活动额度", click = activity.takeIf { state.chat.activityLimits.has("private") })
+        SettingRow(title = "已停用的联系人", click = stoppedContacts)
+        Spacer(Modifier.height(10.dp))
+        SettingRow(
+            title = "服务器",
+            value = Uri.parse(state.address).authority.orEmpty(),
+            click = if (state.busy) null else server,
+        )
+        SettingRow(title = "连接状态", value = if (state.connected) "已连接" else "连接中")
+        Spacer(Modifier.height(20.dp))
+        TextButton(
+            onClick = logout,
+            enabled = !state.busy,
+            modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).height(56.dp),
+        ) {
+            Text("退出登录", color = MaterialTheme.colorScheme.onSurface)
+        }
     }
 }

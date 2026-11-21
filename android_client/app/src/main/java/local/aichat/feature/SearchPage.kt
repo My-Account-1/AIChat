@@ -52,12 +52,11 @@ import local.aichat.ui.SharedGroupAvatar
 import local.aichat.ui.messageTime
 
 /** 搜索和定位共用当前账号的会话投影。 */
-private class SearchIndex(chat: ChatData) {
+private class SearchIndex(private val chat: ChatData) {
     val friends = chat.friends.filter { it.state != "revoked" }
     val friendsById = friends.associateBy(Friend::id)
     val privateChats = friends.associateBy(Friend::conversationId)
     val humanChats = chat.contacts.filter { it.visible }.associateBy(HumanContact::conversationId)
-    val peopleById = chat.contacts.filter { it.visible }.associateBy(HumanContact::id)
     val groups = chat.groups.filter { it.state != "dissolved" }.associateBy(GroupInfo::id)
     val sharedGroups = chat.sharedGroups.associateBy { it.id }
     val messagesByConversation = chat.messagesByConversation
@@ -72,11 +71,8 @@ private class SearchIndex(chat: ChatData) {
         title(message.conversationId) != null && sharedGroups[message.conversationId]?.allows(message.seq) != false
 
     fun sender(message: ChatMessage): String {
-        val contact = peopleById[message.senderId]
-        val role = friendsById[message.senderId]
         val member = sharedGroups[message.conversationId]?.members?.firstOrNull { it.id == message.senderId }
-        return contact?.remark.orEmpty().ifBlank { role?.remark.orEmpty() }
-            .ifBlank { member?.displayName ?: message.senderName }
+        return chat.displayName(message.senderId, member?.displayName ?: message.senderName)
     }
 }
 
