@@ -2,7 +2,7 @@
 
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
@@ -55,7 +55,8 @@ router = APIRouter(prefix = '/v1')
 
 
 @router.get('/server')
-def server_info(request: Request, service: ApiServices):
+def server_info(request: Request, response: Response, service: ApiServices):
+    response.headers['Cache-Control'] = 'no-store'
     return {
         'server_id': service.server_id,
         'protocol_version': PROTOCOL_VERSION,
