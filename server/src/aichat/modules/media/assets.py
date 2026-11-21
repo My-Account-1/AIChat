@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from aichat.config import PARSED_FORMATS, PLAIN_FORMATS, MediaOptions
 from aichat.modules.accounts import AccountError
-from aichat.modules.chat.access import visible_conversation
+from aichat.modules.chat.access import visible_records
 from aichat.modules.sync import emit
 from aichat.storage.database import Database
 from aichat.storage.media import Asset, MediaCall, MediaNote, MessageAsset
@@ -249,7 +249,7 @@ class Assets:
                     .join(Conversation, Conversation.id == Message.conversation_id)
                     .where(
                         MessageAsset.asset_id == asset_id,
-                        visible_conversation(account_id = account_id, message_seq = Message.seq),
+                        visible_records(account_id = account_id, message_seq = Message.seq),
                     ).limit(1))
                 if shared is not None:
                     return asset

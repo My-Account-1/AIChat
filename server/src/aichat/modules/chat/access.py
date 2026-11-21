@@ -73,7 +73,7 @@ def visible_conversation(*, account_id: str, message_seq = None):
 
 
 def visible_records(*, account_id: str, message_seq):
-    """对全局搜索与同步重放应用当前入口和历史边界。"""
+    """全局搜索、附件与同步重放共用当前入口和历史边界。"""
     private_open = exists().where(Role.id == Conversation.role_id, Role.state != 'revoked')
     personal_open = exists().where(GroupRoom.id == Conversation.id, GroupRoom.state != 'dissolved')
     return (
