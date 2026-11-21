@@ -214,6 +214,15 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             arrayOf(session.serverId, session.accountId, kind, id),
         ).use { row -> if (row.moveToFirst()) row.getString(0)?.let(::JSONObject) else null }
 
+    internal fun historyWindows(session: Session, conversationId: String?): List<Pair<String, JSONObject>> =
+        readableDatabase.rawQuery(
+            """SELECT id, payload FROM entities WHERE server_id = ? AND account_id = ?
+               AND kind IN ('chat_head', 'chat_window') AND (? IS NULL OR id = ?)""",
+            arrayOf(session.serverId, session.accountId, conversationId, conversationId),
+        ).use { rows ->
+            buildList { while (rows.moveToNext()) add(rows.getString(0) to JSONObject(rows.getString(1))) }
+        }
+
     /** 写入回执可能先于较旧的同步页到达，采用服务端较新的投影。 */
     internal fun saveRevisionedEntity(session: Session, kind: String, value: JSONObject) {
         val db = writableDatabase
@@ -241,7 +250,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             .rawQuery(
                 """SELECT kind, id, payload FROM entities
                    WHERE server_id = ? AND account_id = ? AND revision > ? AND revision <= ?
-                     AND kind NOT IN ('message', 'chat_head', 'shared_avatar') ORDER BY revision""",
+                     AND kind NOT IN ('message', 'chat_head', 'chat_window', 'shared_avatar') ORDER BY revision""",
                 arrayOf(session.serverId, session.accountId, after.toString(), through.toString()),
             )
             .use {
@@ -268,10 +277,11 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         arrayOf(session.serverId, session.accountId, after.toString(), through.toString()),
     ).use { rows -> buildList { while (rows.moveToNext()) add(rows.getString(0)) } }
 
-    internal fun recentMessages(session: Session, conversation: String): List<ChatMessage> = readableDatabase.rawQuery(
+    internal fun recentMessages(session: Session, conversation: String, cutoff: Long? = null): List<ChatMessage> = readableDatabase.rawQuery(
         """SELECT payload FROM entities WHERE server_id = ? AND account_id = ? AND conversation_id = ?
+           AND message_seq <= ?
            ORDER BY message_seq DESC LIMIT 40""",
-        arrayOf(session.serverId, session.accountId, conversation),
+        arrayOf(session.serverId, session.accountId, conversation, (cutoff ?: Long.MAX_VALUE).toString()),
     ).use { rows ->
         buildList { while (rows.moveToNext()) add(ChatMessage.from(JSONObject(rows.getString(0)))) }.asReversed()
     }
@@ -479,7 +489,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         )
     }
 
-    fun applyPage(session: Session, page: JSONObject, replace: Boolean = false) {
+    internal fun applyPage(session: Session, page: SyncPage, replace: Boolean = false) {
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -491,56 +501,46 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                 db.execSQL("UPDATE accounts SET snapshot = snapshot + 1 WHERE server_id = ? AND account_id = ?", account)
             }
             val appliedThrough = if (replace) 0 else cursor(session)
-            val events = page.getJSONArray("events")
-            for (index in 0 until events.length()) {
-                val event = events.getJSONObject(index)
-                if (event.getLong("seq") <= appliedThrough) continue
-                when (event.getString("kind")) {
-                    "profile.upsert" ->
+            for (event in page.events) {
+                if (event.seq <= appliedThrough) continue
+                val kind = event.kind
+                when (kind) {
+                    SyncKind.Profile ->
                         db.update(
                             "accounts",
                             ContentValues().apply {
-                                put("profile", event.getJSONObject("payload").toString())
+                                put("profile", event.payload.toString())
                             },
                             "server_id = ? AND account_id = ?",
                             arrayOf(session.serverId, session.accountId),
                         )
-                    "preset.deleted", "moment.hidden", "conversation.hidden" ->
+                    SyncKind.PresetDeleted, SyncKind.MomentHidden, SyncKind.ConversationHidden ->
                         saveEntity(
                             session = session,
-                            kind = event.getString("kind").substringBefore('.'),
-                            id = event.getString("entity_id"),
+                            kind = kind.entity,
+                            id = event.id,
                             value = null,
                         )
-                    "contact.upsert", "shared_group.upsert" -> applyRevisionedEntity(
-                        session, event.getString("kind").substringBefore('.'), event.getJSONObject("payload"),
+                    SyncKind.Contact, SyncKind.SharedGroup -> applyRevisionedEntity(
+                        session, kind.entity, JSONObject(event.payload.toString()),
                     )
-                    "role.upsert",
-                    "conversation.upsert",
-                    "group.upsert",
-                    "sticker.upsert",
-                    "message.upsert",
-                    "preset.upsert",
-                    "moment.upsert",
-                    "memory.upsert",
-                    "activity_limits.upsert",
-                    "defaults.upsert" -> {
-                        val kind = event.getString("kind").substringBefore('.')
+                    SyncKind.Role, SyncKind.Conversation, SyncKind.Group, SyncKind.Sticker,
+                    SyncKind.Message, SyncKind.Preset, SyncKind.Moment, SyncKind.Memory,
+                    SyncKind.ActivityLimits, SyncKind.Defaults -> {
                         saveEntity(
                             session,
-                            kind,
-                            event.getString("entity_id"),
-                            event.getJSONObject("payload"),
+                            kind.entity,
+                            event.id,
+                            JSONObject(event.payload.toString()),
                         )
-                        if (kind == "message") clearOutbox(session, event.getString("entity_id"))
+                        if (kind == SyncKind.Message) clearOutbox(session, event.id)
                     }
-                    else -> error("Unsupported event type")
                 }
             }
             db.update(
                 "accounts",
                 ContentValues().apply {
-                    put("cursor", maxOf(appliedThrough, page.getLong("cursor")))
+                    put("cursor", maxOf(appliedThrough, page.cursor))
                 },
                 "server_id = ? AND account_id = ?",
                 arrayOf(session.serverId, session.accountId),

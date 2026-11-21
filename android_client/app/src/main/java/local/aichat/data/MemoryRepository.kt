@@ -6,7 +6,7 @@ import org.json.JSONObject
 
 /** 记忆页按需读取原文和命中，消息同步保持原有游标。 */
 internal class MemoryRepository(private val accounts: AccountRepository) {
-    fun page(
+    suspend fun page(
         roleId: String,
         query: String,
         before: Long?,
@@ -46,7 +46,7 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
         )
     }
 
-    fun nearby(roleId: String, messageId: String, conversationId: String?): List<MemoryRecord> =
+    suspend fun nearby(roleId: String, messageId: String, conversationId: String?): List<MemoryRecord> =
         records(
             accounts
                 .command(
@@ -57,7 +57,7 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
                 .getJSONArray("records")
         )
 
-    fun sources(roleId: String): List<MemorySource> {
+    suspend fun sources(roleId: String): List<MemorySource> {
         val values =
             accounts.command("/v1/roles/$roleId/memory/sources", "GET").getJSONArray("sources")
         return (0 until values.length()).map { index ->
@@ -72,7 +72,7 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
         }
     }
 
-    fun setAccess(roleId: String, sourceId: String, allowed: Boolean) {
+    suspend fun setAccess(roleId: String, sourceId: String, allowed: Boolean) {
         val session = accounts.current()
         accounts.command(
             session = session, path = "/v1/roles/$roleId/memory/sources/$sourceId", method = "PUT",
@@ -91,6 +91,8 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
                 text = value.getString("text"),
                 excerpt = if (value.has("excerpt")) value.getString("excerpt") else null,
                 revoked = value.optBoolean("sender_revoked"),
+                transcriptSource = value.optJSONObject("asset")?.optString("media_source")
+                    ?.takeIf { it.startsWith("stt:") }?.removePrefix("stt:"),
             )
         }
 }
@@ -103,6 +105,7 @@ data class MemoryRecord(
     val text: String,
     val excerpt: String?,
     val revoked: Boolean = false,
+    val transcriptSource: String? = null,
 )
 
 /** 已退出的群仍保留可查询的历史。 */

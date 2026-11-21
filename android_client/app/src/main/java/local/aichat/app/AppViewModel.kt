@@ -69,6 +69,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val localWrites = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     private val outboxWake = Channel<Unit>(Channel.CONFLATED)
     private val pendingDrafts = mutableMapOf<Pair<String, String>, ChatDraft>()
+    private val submissions = mutableMapOf<Pair<String, String>, Job>()
     private val mutable = MutableStateFlow(AppState())
     val state = mutable.asStateFlow()
     private var connection: Job? = null
@@ -245,6 +246,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun assetFile(asset: MediaAsset): File = withContext(Dispatchers.IO) { media.file(asset) }
 
+    private fun submitMessage(session: Session, conversationId: String, submit: suspend () -> Unit) {
+        val key = identity(session) to conversationId
+        val previous = submissions[key]
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            previous?.join()
+            submit()
+        }
+        submissions[key] = job
+        job.invokeOnCompletion {
+            viewModelScope.launch {
+                if (submissions[key] === job) submissions.remove(key)
+            }
+        }
+        job.start()
+    }
+
     fun queueMedia(
         conversationId: String,
         membershipId: String?,
@@ -257,11 +274,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             settled(false)
             return
         }
-        localWrites.trySend {
+        submitMessage(session, conversationId) {
             var saved = false
             try {
                 withContext(Dispatchers.IO) {
-                    outbox.enqueueMedia(session, conversationId, membershipId, kind, source())
+                    outbox.enqueueMedia(session, conversationId, membershipId, kind, source)
                 }
                 saved = true
                 refresh()
@@ -308,7 +325,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun action(
-        block: () -> Unit,
+        block: suspend () -> Unit,
         completed: (() -> Unit)? = null,
         connectionChange: Boolean = false,
         settled: () -> Unit = {},
@@ -356,8 +373,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun avatar(load: () -> String) =
         action(block = { accounts.update(JSONObject().put("avatar", load())) })
 
-    suspend fun findPerson(username: String): ContactLookup =
-        withContext(Dispatchers.IO) { chats.findPerson(username) }
+    suspend fun findPerson(username: String): ContactLookup {
+        val result = withContext(Dispatchers.IO) { chats.findPerson(username) }
+        refresh()
+        return result
+    }
 
     fun requestContact(peerId: String, requestId: String, saved: () -> Unit) =
         action(block = { chats.requestContact(peerId, requestId) }, completed = saved)
@@ -508,8 +528,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val session = accounts.session ?: return
         val id = UUID.randomUUID().toString()
-        localWrites.trySend {
-            val saved = try {
+        submitMessage(session, conversationId) {
+            val committed = CompletableDeferred<Boolean>()
+            localWrites.send {
+                val saved = try {
                 withContext(Dispatchers.IO) {
                     accounts.local.enqueue(
                         session = session, conversationId = conversationId, id = id, text = text,
@@ -517,11 +539,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         originalDraft = originalDraft,
                     )
                 }
-                true
-            } catch (_: SQLiteException) {
-                showError("消息未存入发件箱，请重试")
-                false
+                    true
+                } catch (_: SQLiteException) {
+                    showError("消息未存入发件箱，请重试")
+                    false
+                }
+                committed.complete(saved)
             }
+            val saved = committed.await()
             if (saved) refresh()
             if (accounts.session == session) enqueued(saved)
             if (saved) flushMessages()
@@ -614,7 +639,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 refresh()
             } catch (error: IOException) {
-                mutable.update { it.copy(connected = false) }
+                if (error is ApiException && error.status == 401 && accounts.session === expected) {
+                    failed(error, expected)
+                }
             }
         }
     }
@@ -784,8 +811,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun dissolveShared(id: String, confirmation: String) =
         action(block = { sharedGroups.dissolve(id, confirmation) })
 
-    suspend fun cachedChatHead(id: String, scope: String): MessageWindow? =
-        withContext(Dispatchers.IO) { history.cachedHead(id, scope) }
+    suspend fun cachedChatHead(id: String, scope: String, anchor: String?, cutoff: Long?): MessageWindow? =
+        withContext(Dispatchers.IO) { history.cachedHead(id, scope, anchor, cutoff) }
+
+    suspend fun cachedSearchMessages(id: String?, scopes: Map<String, String>): List<ChatMessage> =
+        withContext(Dispatchers.IO) { history.cachedSearch(id, scopes) }
 
     suspend fun chatHistory(
         id: String, scope: String, before: Long? = null, after: Long? = null, anchor: String? = null,
@@ -895,7 +925,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             if (accounts.session == null) failed(error, expected, connectionLost = true)
                             break
                         }
-                        if (error is ApiException && error.status in listOf(401, 409)) {
+                        if ((error is ApiException && error.status == 401) || error is ConnectionConfiguration) {
                             failed(error, expected, connectionLost = true)
                             break
                         }

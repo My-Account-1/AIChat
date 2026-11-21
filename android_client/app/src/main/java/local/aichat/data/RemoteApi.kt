@@ -47,7 +47,7 @@ class RemoteApi {
     private val mediaClient = client.newBuilder().callTimeout(180, TimeUnit.SECONDS).build()
     private val logoutClient = client.newBuilder().callTimeout(3, TimeUnit.SECONDS).build()
 
-    internal fun request(
+    internal suspend fun request(
         address: String,
         path: String,
         method: String = "GET",
@@ -67,14 +67,14 @@ class RemoteApi {
         val encoded =
             if (session == null) request
             else signed(request, session, checkNotNull(server), content?.let { sha256().digest(it) })
-        client.newCall(encoded).execute().use { response ->
+        return client.newCall(encoded).read { response ->
             val text = response.body.string()
             if (!response.isSuccessful) throw failure(response.code, text)
-            return if (response.code == 204) JSONObject() else decode(text)
+            if (response.code == 204) JSONObject() else decode(text)
         }
     }
 
-    internal fun upload(
+    internal suspend fun upload(
         session: Session, server: ServerIdentity, id: String, kind: String, input: MediaInput,
     ): JSONObject {
         val url =
@@ -108,10 +108,10 @@ class RemoteApi {
                 digest.update(buffer, 0, count)
             }
         }
-        mediaClient.newCall(signed(request, session, server, digest.digest())).execute().use { response ->
+        return mediaClient.newCall(signed(request, session, server, digest.digest())).read { response ->
             val text = response.body.string()
             if (!response.isSuccessful) throw failure(response.code, text)
-            return decode(text)
+            decode(text)
         }
     }
 
@@ -123,30 +123,29 @@ class RemoteApi {
             Request.Builder()
                 .url(serverAddress(session.address) + "/v1/assets/$id")
                 .build()
-        suspendCancellableCoroutine { continuation ->
-            val call = mediaClient.newCall(signed(request, session, server))
-            continuation.invokeOnCancellation { call.cancel() }
-            call.enqueue(
-                object : Callback {
-                    override fun onFailure(call: Call, e: IOException) {
-                        continuation.resumeWithException(e)
-                    }
-
-                    override fun onResponse(call: Call, response: Response) {
-                        try {
-                            response.use {
-                                if (!it.isSuccessful) throw failure(it.code, it.body.string())
-                                it.body.byteStream().use(save)
-                            }
-                            continuation.resume(Unit)
-                        } catch (error: IOException) {
-                            continuation.resumeWithException(error)
-                        }
-                    }
-                }
-            )
+        mediaClient.newCall(signed(request, session, server)).read { response ->
+            if (!response.isSuccessful) throw failure(response.code, response.body.string())
+            response.body.byteStream().use(save)
         }
     }
+
+    private suspend fun <T> Call.read(decode: (Response) -> T): T =
+        suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { cancel() }
+            enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    continuation.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        continuation.resume(response.use(decode))
+                    } catch (error: Exception) {
+                        continuation.resumeWithException(error)
+                    }
+                }
+            })
+        }
 
     private fun failure(code: Int, text: String): ApiException {
         val value = runCatching { JSONObject(text) }.getOrNull()

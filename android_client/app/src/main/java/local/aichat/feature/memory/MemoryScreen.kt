@@ -115,7 +115,7 @@ internal fun MemoryScreen(
             sourceLoading = false
         }
     }
-    LaunchedEffect(friend.id, conversationId, query, start, end, refresh, revision) { load(before = null) }
+    LaunchedEffect(friend.id, conversationId, query, start, end, refresh, revision, connected) { load(before = null) }
     if (anchorId != null) {
         BackHandler { select(null) }
         NearbyPage(
@@ -351,6 +351,10 @@ private fun RecordRow(
             maxLines = if (compact) 3 else Int.MAX_VALUE,
             overflow = TextOverflow.Ellipsis,
         )
+        record.transcriptSource?.let { source ->
+            Text("转写 · ${source}", style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
     HorizontalDivider(modifier = Modifier.padding(start = 16.dp), thickness = .5.dp)
 }

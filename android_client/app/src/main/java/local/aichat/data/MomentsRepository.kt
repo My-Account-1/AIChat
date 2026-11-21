@@ -71,12 +71,12 @@ internal class MomentsRepository(
         }
     }
 
-    private fun write(path: String, method: String, body: JSONObject, session: Session = accounts.current()) {
+    private suspend fun write(path: String, method: String, body: JSONObject, session: Session = accounts.current()) {
         accounts.command(session = session, path = path, method = method, body = body)
         accounts.pullAfterWrite(session)
     }
 
-    fun publish(
+    suspend fun publish(
         session: Session,
         id: String,
         text: String,
@@ -100,11 +100,11 @@ internal class MomentsRepository(
         saveDraft(session, null)
     }
 
-    fun like(postId: String, liked: Boolean) {
+    suspend fun like(postId: String, liked: Boolean) {
         write("/v1/moments/$postId/like", "PUT", JSONObject().put("liked", liked))
     }
 
-    fun comment(postId: String, id: String, text: String, replyTo: String?, mentions: Set<String>) {
+    suspend fun comment(postId: String, id: String, text: String, replyTo: String?, mentions: Set<String>) {
         write(
             path = "/v1/moments/$postId/comments",
             method = "POST",
@@ -116,7 +116,7 @@ internal class MomentsRepository(
         )
     }
 
-    fun mentionable(postId: String): Set<String> {
+    suspend fun mentionable(postId: String): Set<String> {
         val ids = accounts.command("/v1/moments/$postId/mentionable", "GET").getJSONArray("role_ids")
         return (0 until ids.length()).map(ids::getString).toSet()
     }

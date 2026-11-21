@@ -61,6 +61,11 @@ private class SearchIndex(chat: ChatData) {
     val groups = chat.groups.filter { it.state != "dissolved" }.associateBy(GroupInfo::id)
     val sharedGroups = chat.sharedGroups.associateBy { it.id }
     val messagesByConversation = chat.messagesByConversation
+    val historyScopes =
+        groups.mapValues { (_, group) -> group.state } +
+            privateChats.mapValues { (_, friend) -> friend.state } +
+            humanChats.mapNotNull { (id, person) -> id?.let { it to "${person.friendshipId}:${person.state}" } }.toMap() +
+            sharedGroups.mapValues { (_, group) -> "${group.membershipId}:${group.cutoff}" }
 
     fun title(id: String) = groups[id]?.title ?: sharedGroups[id]?.title ?: privateChats[id]?.displayName ?: humanChats[id]?.displayName
     fun allowed(message: ChatMessage) =
@@ -185,11 +190,12 @@ internal fun SearchPage(
             value = null
             val sources = if (conversationId == null) index.messagesByConversation.values
             else listOf(index.messagesByConversation[conversationId].orEmpty())
+            val cached = model.cachedSearchMessages(conversationId, index.historyScopes)
             value = withContext(Dispatchers.Default) {
-                sources.asSequence().flatten().filter { message ->
+                (sources.asSequence().flatten() + cached.asSequence()).filter { message ->
                     index.title(message.conversationId) != null &&
                         index.allowed(message) && message.matchesText(folded)
-                }.sortedByDescending(ChatMessage::seq).toList()
+                }.distinctBy(ChatMessage::id).sortedByDescending(ChatMessage::seq).toList()
             }
         }
     }

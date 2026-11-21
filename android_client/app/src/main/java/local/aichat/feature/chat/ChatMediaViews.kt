@@ -2,10 +2,7 @@ package local.aichat.feature.chat
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.graphics.drawable.Animatable
-import android.graphics.drawable.Drawable
 import android.media.MediaPlayer
-import android.widget.ImageView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -22,10 +19,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import coil3.compose.AsyncImage
+import coil3.request.CachePolicy
+import coil3.request.ImageRequest
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
@@ -46,7 +46,6 @@ import kotlinx.coroutines.withContext
 import local.aichat.app.AppViewModel
 import local.aichat.data.ApiException
 import local.aichat.data.MediaAsset
-import local.aichat.platform.mediaDrawable
 
 /** 每个会话只保留一条正在播放的录音。 */
 internal class VoicePlayback(private val scope: CoroutineScope) {
@@ -129,7 +128,11 @@ internal fun ChatAssetImage(
     fitPhoto: Boolean = false,
     crop: Boolean = false,
 ) {
-    var drawable by remember(asset.id, bound) { mutableStateOf<Drawable?>(null) }
+    val identity by remember(model) { model.state.map { it.identityKey }.distinctUntilChanged() }
+        .collectAsState(initial = "")
+    var source by remember(identity, asset.id, bound) { mutableStateOf<File?>(null) }
+    var ratio by remember(identity, asset.id) { mutableFloatStateOf(1f) }
+    val context = LocalContext.current
     var failed by remember(asset.id, bound) { mutableStateOf(false) }
     var retryable by remember(asset.id, bound) { mutableStateOf(false) }
     var attempt by remember(asset.id, bound) { mutableIntStateOf(0) }
@@ -138,45 +141,43 @@ internal fun ChatAssetImage(
     LaunchedEffect(connected) {
         if (connected && retryable) attempt++
     }
-    LaunchedEffect(asset.id, asset.status, bound, model, attempt) {
+    LaunchedEffect(identity, asset.id, asset.status, bound, model, attempt) {
+        if (identity.isEmpty()) return@LaunchedEffect
         failed = false
         retryable = false
         try {
-            val file = model.assetFile(asset)
-            drawable = withContext(Dispatchers.IO) { mediaDrawable(file, bound) }
-            failed = drawable == null
+            source = model.assetFile(asset)
         } catch (error: IOException) {
             failed = true
             retryable = error !is ApiException || error.status in 500..599 || error.status == 429
         }
     }
     val sizing = if (fitPhoto) {
-        val ratio = drawable?.let { it.intrinsicWidth.toFloat() / it.intrinsicHeight } ?: 1f
         val width = if (ratio >= 1f) 188.dp else (180 * ratio).coerceAtLeast(64f).dp
         val height = if (ratio >= 1f) (188 / ratio).coerceAtLeast(60f).dp else 180.dp
         Modifier.size(width, height)
     } else Modifier
     Box(sizing.then(modifier), contentAlignment = Alignment.Center) {
-        val loaded = drawable
-        if (loaded != null) {
-            AndroidView(
-                factory = { context ->
-                    ImageView(context).apply {
-                        scaleType = if (crop) ImageView.ScaleType.CENTER_CROP else ImageView.ScaleType.FIT_CENTER
-                    }
-                },
+        val file = source
+        if (file != null && !failed) {
+            val request = remember(context, file, bound) {
+                ImageRequest.Builder(context)
+                    .data(file)
+                    .size(bound)
+                    .diskCachePolicy(CachePolicy.DISABLED)
+                    .build()
+            }
+            AsyncImage(
+                model = request,
+                contentDescription = if (asset.kind == "sticker") asset.description.ifBlank { asset.name } else "图片",
                 modifier = Modifier.fillMaxSize(),
-                update = { view ->
-                    if (view.drawable !== loaded) {
-                        view.setImageDrawable(loaded)
-                        (loaded as? Animatable)?.start()
-                    }
-                    view.contentDescription =
-                        if (asset.kind == "sticker") asset.description.ifBlank { asset.name }
-                        else "图片"
+                contentScale = if (crop) ContentScale.Crop else ContentScale.Fit,
+                onSuccess = {
+                    val image = it.result.image
+                    ratio = image.width.toFloat() / image.height
                 },
+                onError = { failed = true },
             )
-            DisposableEffect(loaded) { onDispose { (loaded as? Animatable)?.stop() } }
         } else if (failed && retryable) {
             IconButton(onClick = { attempt++ }) {
                 Icon(Icons.Outlined.Refresh, contentDescription = "重新加载图片")

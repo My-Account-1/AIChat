@@ -1,15 +1,10 @@
 package local.aichat.feature.moments
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
-import android.os.Build
-import android.util.Size
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -33,8 +28,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import coil3.compose.AsyncImage
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -43,8 +38,6 @@ import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import java.io.IOException
 import java.util.UUID
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.data.Friend
@@ -98,7 +91,7 @@ internal fun PublishMomentPage(
     fun goBack() {
         if (state.busy || finishing) return
         if (showPeople) showPeople = false
-        else if (text.isNotBlank() || photos.isNotEmpty() || choice != null || previous != null) exit = true
+        else if (text != previous?.text.orEmpty() || photos != previous?.photos.orEmpty() || choice != previous?.audience) exit = true
         else back()
     }
     fun leave(keep: Boolean) {
@@ -220,7 +213,11 @@ internal fun PublishMomentPage(
                 SettingRow(
                     title = "谁可以看",
                     icon = if (selected == null) Icons.Outlined.PeopleOutline else Icons.Outlined.Lock,
-                    value = if (selected == null) "全部 AI 好友" else "指定 ${selected.size} 位 AI 好友",
+                    value = when {
+                        selected == null -> "全部 AI 好友"
+                        selected.isEmpty() -> "重新选择好友"
+                        else -> "指定 ${selected.size} 位 AI 好友"
+                    },
                     click = if (state.busy) null else ({ showPeople = true }),
                 )
                 HorizontalDivider()
@@ -239,28 +236,12 @@ internal fun PublishMomentPage(
 
 @Composable
 private fun PhotoThumbnail(location: String) {
-    val resolver = LocalContext.current.contentResolver
-    val bitmap by produceState<Bitmap?>(null, location) {
-        value = withContext(Dispatchers.IO) {
-            try {
-                val uri = location.toUri()
-                if (Build.VERSION.SDK_INT >= 29 && uri.scheme == "content") {
-                    resolver.loadThumbnail(uri, Size(420, 420), null)
-                } else {
-                    val info = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, info) }
-                    val ratio = maxOf(info.outWidth, info.outHeight) / 420
-                    val options = BitmapFactory.Options().apply { inSampleSize = Integer.highestOneBit(ratio).coerceAtLeast(1) }
-                    resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
-                }
-            } catch (_: IOException) {
-                null
-            } catch (_: SecurityException) {
-                null
-            }
-        }
-    }
-    bitmap?.let { Image(it.asImageBitmap(), "待发布图片", Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
+    AsyncImage(
+        model = location.toUri(),
+        contentDescription = "待发布图片",
+        modifier = Modifier.fillMaxSize(),
+        contentScale = ContentScale.Crop,
+    )
 }
 
 @Composable

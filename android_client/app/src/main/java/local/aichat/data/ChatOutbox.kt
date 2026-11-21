@@ -17,31 +17,38 @@ import org.json.JSONObject
 internal class ChatOutbox(private val accounts: AccountRepository, private val media: MediaRepository) {
     private val local = accounts.local
     private val staging = Any()
+    private val preparing = Semaphore(2)
+    private val stagingIds = mutableSetOf<String>()
     private data class Backoff(val failures: Int, val until: Long)
     private val backoff = ConcurrentHashMap<String, Backoff>()
     private var runningSession: Session? = null
 
-    fun enqueueMedia(
-        session: Session, conversation: String, membership: String?, kind: String, input: MediaInput,
-    ) = synchronized(staging) {
+    suspend fun enqueueMedia(
+        session: Session, conversation: String, membership: String?, kind: String, input: () -> MediaInput,
+    ) = preparing.withPermit {
         val id = UUID.randomUUID().toString()
-        val asset = media.stage(session, kind, id, input)
-        var enqueued = false
+        synchronized(staging) { stagingIds.add(id) }
         try {
-            local.enqueue(
-                session = session, conversationId = conversation, id = id, text = "",
-                links = MessageLinks(asset = asset), consumeDraft = false, membershipId = membership,
-            )
-            enqueued = true
+            val asset = media.stage(session, kind, id, input())
+            var enqueued = false
+            try {
+                local.enqueue(
+                    session = session, conversationId = conversation, id = id, text = "",
+                    links = MessageLinks(asset = asset), consumeDraft = false, membershipId = membership,
+                )
+                enqueued = true
+            } finally {
+                if (!enqueued) media.releaseStaged(session, asset)
+            }
         } finally {
-            if (!enqueued) media.releaseStaged(session, asset)
+            synchronized(staging) { stagingIds.remove(id) }
         }
     }
 
     suspend fun flush(session: Session): Long? = coroutineScope {
         val rows = synchronized(staging) {
             val queued = local.outbox(session)
-            media.cleanStaged(session, queued.mapNotNullTo(hashSetOf()) { it.links.asset?.id })
+            media.cleanStaged(session, queued.mapNotNullTo(stagingIds.toMutableSet()) { it.links.asset?.id })
             queued
         }
         if (runningSession !== session) {
@@ -53,18 +60,16 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
         val workers = Semaphore(3)
         for ((conversation, messages) in queues) {
             launch {
-                workers.withPermit {
-                    for (message in messages) {
-                        ensureActive()
-                        if (!send(session, conversation, message)) break
-                    }
+                for (message in messages) {
+                    ensureActive()
+                    if (!workers.withPermit { send(session, conversation, message) }) break
                 }
             }
         }
         // 子任务完成后再读取各会话的退避位置。
     }.let { backoff.values.minOfOrNull { (it.until - SystemClock.elapsedRealtime()).coerceAtLeast(1) } }
 
-    private fun send(session: Session, conversation: String, message: ChatMessage): Boolean {
+    private suspend fun send(session: Session, conversation: String, message: ChatMessage): Boolean {
         val previous = backoff[conversation]
         if (previous != null && previous.until > SystemClock.elapsedRealtime()) return false
         var links = message.links

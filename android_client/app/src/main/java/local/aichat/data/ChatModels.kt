@@ -134,6 +134,12 @@ data class ChatData(
     val sharedGroups: List<SharedGroup> = emptyList(),
     val memoryRevisions: Map<String, Long> = emptyMap(),
 ) {
+    private val remarks by lazy {
+        friends.associate { it.id to it.remark } + contacts.associate { it.id to it.remark }
+    }
+
+    fun displayName(id: String, fallback: String): String = remarks[id].orEmpty().ifBlank { fallback }
+
     val visibleConversations: List<ChatSummary>
         get() {
             val visibleHumanIds = contacts.filter { it.visible }.mapTo(hashSetOf()) { it.conversationId }

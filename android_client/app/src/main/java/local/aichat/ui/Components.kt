@@ -1,8 +1,6 @@
 package local.aichat.ui
 
-import android.graphics.BitmapFactory
 import android.util.Base64
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -19,7 +17,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -29,6 +26,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import local.aichat.data.Profile
 
 @Composable
@@ -123,6 +123,7 @@ internal fun SettingRow(
     icon: ImageVector? = null,
     iconTint: Color = MaterialTheme.colorScheme.onSurface,
     showChevron: Boolean = true,
+    trailing: @Composable (() -> Unit)? = null,
     click: (() -> Unit)? = null,
 ) {
     Row(
@@ -156,6 +157,10 @@ internal fun SettingRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        if (trailing != null) {
+            Spacer(Modifier.width(8.dp))
+            trailing()
+        }
         if (click != null && showChevron) {
             if (value.isNotEmpty()) Spacer(Modifier.width(4.dp))
             Icon(
@@ -168,37 +173,54 @@ internal fun SettingRow(
 }
 
 @Composable
+internal fun OptionSegments(labels: List<String>, selected: Int, select: (Int) -> Unit) {
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+        labels.forEachIndexed { index, label ->
+            SegmentedButton(
+                selected = selected == index,
+                onClick = { select(index) },
+                shape = SegmentedButtonDefaults.itemShape(index, labels.size),
+                modifier = Modifier.weight(1f),
+                icon = {},
+            ) {
+                Text(label, textAlign = TextAlign.Center)
+            }
+        }
+    }
+}
+
+@Composable
 internal fun Avatar(
     profile: Profile? = null,
     size: Int,
     imageData: String? = profile?.avatar,
     description: String? = "头像",
 ) {
-    val image =
-        remember(imageData) {
-            imageData?.let {
-                val bytes = Base64.decode(it, Base64.DEFAULT)
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-            }
+    val bytes = key(imageData) {
+        val result by produceState<ByteArray?>(null) {
+            value = withContext(Dispatchers.IO) { imageData?.let { Base64.decode(it, Base64.DEFAULT) } }
         }
+        result
+    }
     val modifier =
         Modifier.size(size.dp).clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.secondaryContainer)
-    if (image == null) {
-        Box(modifier = modifier, contentAlignment = Alignment.Center) {
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        if (bytes == null) {
             Icon(
                 Icons.Outlined.PersonOutline,
                 contentDescription = description,
                 tint = MaterialTheme.colorScheme.onSecondaryContainer,
                 modifier = Modifier.size((size * 0.65f).dp),
             )
+        } else {
+            AsyncImage(
+                model = bytes,
+                contentDescription = description,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop,
+            )
         }
-    } else
-        Image(
-            bitmap = image,
-            contentDescription = description,
-            modifier = modifier,
-            contentScale = ContentScale.Crop,
-        )
+    }
 }
 
 @Composable

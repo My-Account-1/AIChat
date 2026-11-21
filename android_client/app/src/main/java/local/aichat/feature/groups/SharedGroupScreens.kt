@@ -139,7 +139,7 @@ internal fun SharedGroupSettings(
                     ) {
                         Avatar(size = 40, imageData = sharedAvatarData(group.id, member.avatarId, state.connected, model))
                         Text(
-                            member.displayName, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                            state.chat.displayName(member.id, member.displayName), maxLines = 2, overflow = TextOverflow.Ellipsis,
                             textAlign = TextAlign.Center,
                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
                             style = MaterialTheme.typography.bodySmall,
@@ -158,13 +158,14 @@ internal fun SharedGroupSettings(
             }
             repeat(visible - group.members.size.coerceAtMost(visible)) { Spacer(Modifier.weight(1f)) }
         }
-        if (group.active) SettingRow(
-            title = "群内 AI", value = group.members.count { it.isRole }.toString(), click = roles,
-        )
         Spacer(Modifier.height(10.dp))
         SettingRow(title = "群聊名称", value = group.title, click = if (owner && group.active) ({ edit("title") }) else null)
         if (group.active) {
             SettingRow(title = "我在本群的昵称", value = me?.nickname.orEmpty(), click = { edit("nickname") })
+        }
+        Spacer(Modifier.height(10.dp))
+        SettingRow(title = "查找聊天记录", click = search)
+        if (group.active) {
             SwitchRow(
                 label = "消息免打扰",
                 checked = group.id in state.alerts.muted,
@@ -172,6 +173,8 @@ internal fun SharedGroupSettings(
                 modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 18.dp),
                 change = { model.setMuted(group.id, it) },
             )
+            Spacer(Modifier.height(10.dp))
+            SettingRow(title = "群内 AI", value = group.members.count { it.isRole }.toString(), click = roles)
             if (owner) SwitchRow(
                 label = "群内 AI 自主交流",
                 checked = group.allowAutonomy,
@@ -180,8 +183,6 @@ internal fun SharedGroupSettings(
                 change = { model.editShared(group, "allow_autonomy", it) },
             )
         }
-        Spacer(Modifier.height(10.dp))
-        SettingRow(title = "查找聊天记录", click = search)
         if (group.active && me != null) {
             Spacer(Modifier.height(10.dp))
             TextButton(
@@ -256,24 +257,23 @@ internal fun SharedRosterPage(
     var action by remember { mutableStateOf<SharedMemberAction?>(null) }
     val owner = group.active && group.ownerId == state.profile?.id
     Header(title = "群成员（${group.members.size}）", back = back)
-    val contacts = state.chat.contacts.associateBy { it.id }
     val term = query.trim()
-    val shown = remember(group.members, group.ownerId, state.profile?.id, contacts, term) {
+    val shown = remember(group.members, group.ownerId, state.profile?.id, state.chat.contacts, state.chat.friends, term) {
         group.members.filter { member ->
-            val remark = contacts[member.id]?.remark.orEmpty()
+            val remark = state.chat.displayName(member.id, member.displayName)
             listOf(member.displayName, member.person.nickname, member.person.username, remark)
                 .any { it.contains(term, ignoreCase = true) }
         }.sortedWith(
             compareBy(
                 { it.id != group.ownerId },
                 { it.id != state.profile?.id },
-                { contacts[it.id]?.remark.orEmpty().ifBlank { it.displayName } },
+                { state.chat.displayName(it.id, it.displayName) },
                 { it.id },
             )
         )
     }
     LazyColumn(Modifier.imePadding()) {
-        if (group.members.size >= 8) item {
+        if (group.members.size >= 8 || query.isNotEmpty()) item {
             Box(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                 Field(query, { query = it }, "搜索群成员", enabled = true)
             }
@@ -282,7 +282,7 @@ internal fun SharedRosterPage(
             Text("没有匹配的群成员", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         items(shown, key = { it.id }) { member ->
-            val name = contacts[member.id]?.remark.orEmpty().ifBlank { member.displayName }
+            val name = state.chat.displayName(member.id, member.displayName)
             val manageable = owner && member.id != group.ownerId && !member.isRole
             PersonRow(
                 name = name, avatar = sharedAvatarData(group.id, member.avatarId, state.connected, model),
@@ -305,7 +305,7 @@ internal fun SharedRosterPage(
         if (operation == null) {
             AlertDialog(
                 onDismissRequest = dismiss,
-                title = { Text(member.displayName) },
+                title = { Text(state.chat.displayName(member.id, member.displayName)) },
                 text = {
                     Column {
                         SettingRow(title = "转让群主", click = { action = SharedMemberAction.Transfer })
@@ -351,7 +351,7 @@ internal fun SharedPersonPage(
             Avatar(size = 64, imageData = sharedAvatarData(group.id, member?.avatarId, state.connected, model))
             Spacer(Modifier.width(16.dp))
             Column {
-                Text(member?.displayName ?: name, style = MaterialTheme.typography.titleLarge)
+                Text(state.chat.displayName(memberId, member?.displayName ?: name), style = MaterialTheme.typography.titleLarge)
                 Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }

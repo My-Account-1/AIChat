@@ -6,6 +6,10 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
@@ -25,7 +29,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
     private data class Verified(val session: Session, val generation: Long, val server: ServerIdentity)
     @Volatile
     private var verified: Verified? = null
-    private val eventsLock = Any()
+    private val eventsLock = Mutex()
     private val replaced = MutableSharedFlow<SessionChanged>(extraBufferCapacity = 1)
     internal val identityChanges = replaced.asSharedFlow()
 
@@ -33,20 +37,20 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         networkGeneration.incrementAndGet()
     }
 
-    @Synchronized
-    fun selectServer(input: String) {
+    suspend fun selectServer(input: String) {
         val address = serverAddress(input)
         val server = identify(address)
-        val previous = local.session(serverId = server.id)?.takeIf { it.address == address }
-        local.address = address
-        local.clearActive()
-        session = previous
-        previous?.let(local::saveSession)
-        verified = previous?.let { Verified(it, networkGeneration.get(), server) }
+        synchronized(this) {
+            val previous = local.session(serverId = server.id)?.takeIf { it.address == address }
+            local.address = address
+            local.clearActive()
+            session = previous
+            previous?.let(local::saveSession)
+            verified = previous?.let { Verified(it, networkGeneration.get(), server) }
+        }
     }
 
-    @Synchronized
-    fun login(username: String, password: String) {
+    suspend fun login(username: String, password: String) {
         val address = local.address
         val server = identify(address)
         val generation = networkGeneration.get()
@@ -77,18 +81,20 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
                 id = result.getString("session_id"),
                 keyAlias = alias,
             )
-            val previous = local.session(server.id, signedIn.accountId)
-            local.saveProfile(signedIn, account)
-            local.saveSession(signedIn)
-            session = signedIn
-            verified = Verified(signedIn, generation, server)
-            previous?.let { DeviceKeys.delete(it.keyAlias) }
+            synchronized(this) {
+                val previous = local.session(server.id, signedIn.accountId)
+                local.saveProfile(signedIn, account)
+                local.saveSession(signedIn)
+                session = signedIn
+                verified = Verified(signedIn, generation, server)
+                previous?.let { DeviceKeys.delete(it.keyAlias) }
+            }
         } finally {
             if (session?.keyAlias != alias) DeviceKeys.delete(alias)
         }
     }
 
-    private fun identify(address: String): ServerIdentity {
+    private suspend fun identify(address: String): ServerIdentity {
         val identity = remote.request(address = address, path = "/v1/server")
         val id = identity.optString("server_id")
         if (id.isBlank()) throw ConnectionConfiguration("该地址未返回 AIChat 服务器信息")
@@ -106,7 +112,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         return ServerIdentity(id, instance)
     }
 
-    internal fun authenticate(expected: Session, fresh: Boolean = false): ServerIdentity {
+    internal suspend fun authenticate(expected: Session, fresh: Boolean = false): ServerIdentity {
         requireCurrent(expected)
         val generation = networkGeneration.get()
         val cached = verified
@@ -126,7 +132,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         return found
     }
 
-    internal inline fun <T> authenticated(expected: Session, request: (ServerIdentity) -> T): T {
+    internal suspend inline fun <T> authenticated(expected: Session, request: (ServerIdentity) -> T): T {
         val reply = try {
             request(authenticate(expected))
         } catch (error: ApiException) {
@@ -144,7 +150,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
     internal fun current(): Session = session ?: throw SessionChanged("请重新登录")
 
     /** 每次建立连接时确认身份，并更新可选服务。 */
-    internal fun sync(current: Session) {
+    internal suspend fun sync(current: Session) {
         pullEvents(current)
         local.saveCatalog(
             current,
@@ -152,42 +158,42 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         )
     }
 
-    fun pullEvents(current: Session = current()) = synchronized(eventsLock) {
+    suspend fun pullEvents(current: Session = current()) = eventsLock.withLock {
         var cursor = local.cursor(current)
-        fun snapshot(): Long {
-            val page = command(session = current, path = "/v1/snapshot", method = "GET")
+        suspend fun snapshot(): Long {
+            val page = SyncPage.from(command(session = current, path = "/v1/snapshot", method = "GET"))
             applyPage(current, page, replace = true)
-            return page.getLong("cursor")
+            return page.cursor
         }
         if (cursor == 0L) {
             cursor = snapshot()
         }
         while (true) {
             val page = try {
-                command(
+                SyncPage.from(command(
                     session = current,
                     path = "/v1/sync?after=$cursor",
                     method = "GET",
-                )
+                ))
             } catch (error: ApiException) {
                 if (error.code != "snapshot_required") throw error
                 cursor = snapshot()
                 continue
             }
             applyPage(current, page)
-            cursor = page.getLong("cursor")
-            if (!page.getBoolean("has_more")) break
+            cursor = page.cursor
+            if (!page.hasMore) break
         }
     }
 
     @Synchronized
-    private fun applyPage(expected: Session, page: JSONObject, replace: Boolean = false) {
+    private fun applyPage(expected: Session, page: SyncPage, replace: Boolean = false) {
         requireCurrent(expected)
         local.applyPage(expected, page, replace)
     }
 
     /** 写操作已获确认，实时连接仍会补收暂时取不到的事件。 */
-    fun pullAfterWrite(expected: Session) {
+    suspend fun pullAfterWrite(expected: Session) {
         try {
             pullEvents(expected)
         } catch (_: IOException) {
@@ -195,7 +201,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         }
     }
 
-    internal fun update(changes: JSONObject, expected: Session = current()) {
+    internal suspend fun update(changes: JSONObject, expected: Session = current()) {
         command(session = expected, path = "/v1/me", method = "PATCH", body = changes)
         pullAfterWrite(expected)
     }
@@ -222,14 +228,21 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         return true
     }
 
-    suspend fun changes(expected: Session) = withContext(Dispatchers.IO) {
-        remote.changes(expected, authenticate(expected, fresh = true))
+    fun changes(expected: Session) = flow {
+        val server = withContext(Dispatchers.IO) { authenticate(expected, fresh = true) }
+        try {
+            emitAll(remote.changes(expected, server))
+        } catch (error: ApiException) {
+            if (error.code != "server_instance") throw error
+            val refreshed = withContext(Dispatchers.IO) { authenticate(expected, fresh = true) }
+            emitAll(remote.changes(expected, refreshed))
+        }
     }
 
-    fun command(path: String, method: String, body: JSONObject? = null): JSONObject =
+    suspend fun command(path: String, method: String, body: JSONObject? = null): JSONObject =
         command(session = current(), path = path, method = method, body = body)
 
-    internal fun command(session: Session, path: String, method: String, body: JSONObject? = null): JSONObject =
+    internal suspend fun command(session: Session, path: String, method: String, body: JSONObject? = null): JSONObject =
         authenticated(session) { server ->
             remote.request(
                 address = session.address, path = path, method = method, body = body,

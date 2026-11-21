@@ -122,9 +122,7 @@ internal fun GroupSettings(
     Header(title = "群聊信息", back = back)
     LazyColumn(Modifier.fillMaxSize().imePadding()) {
         item {
-            SettingRow("查找聊天记录", click = search)
-            SettingRow("管理成员", value = active.size.toString(), click = manage)
-            SettingRow("创建共享群", click = copyToShared)
+            SettingRow("群成员", value = active.size.toString(), click = manage)
             HorizontalDivider(thickness = .5.dp)
         }
         item {
@@ -150,33 +148,22 @@ internal fun GroupSettings(
                 },
             )
             HorizontalDivider(thickness = .5.dp)
+            Spacer(Modifier.height(10.dp))
+            SettingRow("查找聊天记录", click = search)
             SwitchRow(
                 "消息免打扰",
                 checked = group.id in state.alerts.muted,
                 enabled = true,
                 modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
             ) { model.setMuted(group.id, it) }
+            Spacer(Modifier.height(10.dp))
+            SettingRow("创建共享群", click = copyToShared)
             SwitchRow(
                 "允许 AI 自主交流",
                 checked = group.allowAutonomy,
                 enabled = !state.busy,
                 modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
             ) { model.groupAutonomy(group.id, enabled = it) }
-            Spacer(Modifier.height(12.dp))
-            SettingRow(
-                if (group.state == "inactive") "取消停用" else "停用群聊",
-                click = { model.groupActive(group.id, active = group.state == "inactive") },
-            )
-            Spacer(Modifier.height(12.dp))
-            TextButton(
-                modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).height(56.dp),
-                enabled = !state.busy,
-                onClick = {
-                    model.requestDissolution(group.id) { confirmation = it }
-                },
-            ) {
-                Text("解散群聊", color = MaterialTheme.colorScheme.error)
-            }
         }
         if (active.size >= 8 || memberSearch.isNotEmpty()) {
             item {
@@ -219,6 +206,23 @@ internal fun GroupSettings(
                 }
             }
             HorizontalDivider(Modifier.padding(start = 62.dp), thickness = .5.dp)
+        }
+        item {
+            Spacer(Modifier.height(12.dp))
+            SettingRow(
+                if (group.state == "inactive") "取消停用" else "停用群聊",
+                click = { model.groupActive(group.id, active = group.state == "inactive") },
+            )
+            Spacer(Modifier.height(12.dp))
+            TextButton(
+                modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).height(56.dp),
+                enabled = !state.busy,
+                onClick = {
+                    model.requestDissolution(group.id) { confirmation = it }
+                },
+            ) {
+                Text("解散群聊", color = MaterialTheme.colorScheme.error)
+            }
         }
     }
     edit?.let { field ->

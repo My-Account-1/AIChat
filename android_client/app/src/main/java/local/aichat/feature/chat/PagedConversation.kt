@@ -96,7 +96,7 @@ private fun ConversationWindow(
     }
 
     LaunchedEffect(Unit) {
-        if (restoreId == null) window = model.cachedChatHead(target.id, historyScope)
+        window = model.cachedChatHead(target.id, historyScope, restoreId, group?.cutoff)
         read(Load.Initial)
     }
     LaunchedEffect(state.connected) {
@@ -108,9 +108,9 @@ private fun ConversationWindow(
     val knownTail = maxOf(current?.latestSeq ?: 0, summary?.lastSeq ?: 0, live.lastOrNull()?.seq ?: 0)
     val loadedTail = current?.messages?.lastOrNull()?.seq ?: 0
     val newer = current?.newer == true || knownTail > loadedTail
-    LaunchedEffect(state.connected, loaded, loadedTail, knownTail, current?.newer) {
+    LaunchedEffect(state.connected, loaded, loadedTail, knownTail, current?.newer, loading) {
         if (state.connected && loaded && current?.newer == false && knownTail > loadedTail && !loading && error == null) {
-            read(Load.Newer)
+            scope.launch { read(Load.Newer) }
         }
     }
     val rows = remember(current, live, group?.cutoff) {
@@ -118,7 +118,7 @@ private fun ConversationWindow(
         current?.messages.orEmpty().filter { group?.allows(it.seq) != false }.map { changed[it.id] ?: it }
     }
     val readSeq = summary?.readSeq ?: 0
-    val canReadToTail = current != null && !newer && (
+    val canReadToTail = current?.confirmed == true && !newer && (
         !current.older || (rows.firstOrNull()?.seq ?: Long.MAX_VALUE) <= readSeq
     )
     ConversationPage(
@@ -134,7 +134,7 @@ private fun ConversationWindow(
         memberProfile = memberProfile,
         paging = ChatPaging(
             messages = rows,
-            older = current?.older == true,
+            older = state.connected && current?.older == true,
             newer = current != null && newer,
             canReadToTail = canReadToTail,
             loading = loading,

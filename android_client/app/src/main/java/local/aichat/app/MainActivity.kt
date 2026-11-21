@@ -15,6 +15,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.view.WindowCompat
 import androidx.compose.runtime.mutableStateOf
+import coil3.ImageLoader
+import coil3.SingletonImageLoader
+import coil3.gif.AnimatedImageDecoder
+import coil3.gif.GifDecoder
 import local.aichat.platform.MessageDestination
 
 /** Activity 只负责系统生命周期和页面入口。 */
@@ -26,6 +30,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        SingletonImageLoader.setSafe { context ->
+            ImageLoader.Builder(context).components {
+                if (Build.VERSION.SDK_INT >= 28) add(AnimatedImageDecoder.Factory())
+                else add(GifDecoder.Factory())
+            }.build()
+        }
         enableEdgeToEdge(
             statusBarStyle =
                 SystemBarStyle.auto(lightScrim = Color.TRANSPARENT, darkScrim = Color.TRANSPARENT),

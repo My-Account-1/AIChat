@@ -145,7 +145,7 @@ internal fun ConversationPage(
             return people[id]?.displayName ?: group?.userNickname.orEmpty().ifBlank { account.nickname }
         if (shared != null) {
             val display = people[id]?.displayName ?: fallback
-            return contacts[id]?.remark.orEmpty().ifBlank { friends[id]?.remark.orEmpty() }.ifBlank { display }
+            return state.chat.displayName(id, display)
         }
         if (human != null && id == human.id) return human.displayName
         val friend = friends[id] ?: return fallback
@@ -358,7 +358,7 @@ internal fun ConversationPage(
         back = back,
         subtitle =
             if (conversationId in state.typing && target.state == "active") "对方正在输入…" else null,
-        wideActions = search != null,
+        wideActions = search != null && group == null && shared == null,
         titleEnd = {
             if (group != null) {
                 Text("(${participants.size + 1})", style = MaterialTheme.typography.titleMedium)
@@ -374,7 +374,7 @@ internal fun ConversationPage(
             }
         },
         actions = {
-            if (search != null) {
+            if (search != null && group == null && shared == null) {
                 IconButton(onClick = search) {
                     Icon(Icons.Outlined.Search, contentDescription = "查找聊天记录")
                 }
@@ -649,6 +649,9 @@ internal fun ConversationPage(
                     showChevron = false,
                     click = {
                         edit(model.chatDraft(conversationId).copy(reference = message.id, referencePreview = ReferencePreview.from(message)))
+                        voiceMode = false
+                        mediaPanel = null
+                        focusComposer = true
                         actionMessage = null
                     },
                 )

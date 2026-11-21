@@ -1,5 +1,6 @@
 package local.aichat.feature
 
+import android.icu.text.AlphabeticIndex
 import java.time.Instant
 import java.time.OffsetDateTime
 
@@ -37,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
+import kotlinx.coroutines.launch
 import local.aichat.ui.*
 
 @Composable
@@ -333,34 +335,62 @@ internal fun HomePage(
             val collator = remember { java.text.Collator.getInstance(java.util.Locale.SIMPLIFIED_CHINESE) }
             val people = state.chat.contacts.filter { it.active && it.visible }
                 .sortedWith { a, b -> collator.compare(a.displayName, b.displayName) }
+            val alphabet = remember {
+                AlphabeticIndex<String>(java.util.Locale.SIMPLIFIED_CHINESE).buildImmutableIndex()
+            }
+            val useAlphabet = contactFilter != 2 && people.size >= 40
+            val sections = if (useAlphabet) people.groupBy { person ->
+                alphabet.getBucket(alphabet.getBucketIndex(person.displayName))?.label ?: "#"
+            } else mapOf("" to people)
+            var jump by remember { mutableStateOf(false) }
+            val scope = rememberCoroutineScope()
             Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
-                Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("全部", "真人好友", "AI 好友").forEachIndexed { index, label ->
-                        FilterChip(selected = contactFilter == index, onClick = { contactFilter = index }, label = { Text(label) })
+                SettingRow(
+                    title = "新的朋友",
+                    icon = Icons.Outlined.PersonAdd,
+                    value = if (incoming > 0) incoming.toString() else "",
+                    click = requests,
+                )
+                Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                    OptionSegments(
+                        labels = listOf("全部", "真人好友", "AI 好友"),
+                        selected = contactFilter,
+                        select = { contactFilter = it },
+                    )
+                }
+                if (useAlphabet) {
+                    Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp), contentAlignment = Alignment.CenterEnd) {
+                        TextButton(onClick = { jump = true }) { Text("按字母跳转") }
+                        DropdownMenu(expanded = jump, onDismissRequest = { jump = false }) {
+                            var position = if (contactFilter == 0) 1 else 0
+                            for ((letter, members) in sections) {
+                                val row = position
+                                DropdownMenuItem(text = { Text(letter) }, onClick = {
+                                    jump = false
+                                    scope.launch { contactScroll[contactFilter].scrollToItem(row) }
+                                })
+                                position += members.size + 1
+                            }
+                        }
                     }
                 }
                 LazyColumn(state = contactScroll[contactFilter], modifier = Modifier.fillMaxWidth().weight(1f)) {
-                    item {
-                        SettingRow(
-                            title = "新的朋友",
-                            icon = Icons.Outlined.PersonAdd,
-                            value = if (incoming > 0) incoming.toString() else "",
-                            click = requests,
-                        )
-                    }
                     if (contactFilter != 2) {
                         if (contactFilter == 0 && people.isNotEmpty()) item { ContactSection("真人好友") }
-                        items(people, key = { "human:" + it.id }) { person ->
-                            PersonRow(
-                                name = person.displayName,
-                                avatar = person.peer.avatar,
-                                open = { openHuman(person.id, false) },
-                            ) {
-                                if (person.stopped) Text(
-                                    "已停用",
-                                    fontSize = 13.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                        for ((letter, members) in sections) {
+                            if (useAlphabet) item(key = "letter:$letter") { ContactSection(letter) }
+                            items(members, key = { "human:" + it.id }) { person ->
+                                PersonRow(
+                                    name = person.displayName,
+                                    avatar = person.peer.avatar,
+                                    open = { openHuman(person.id, false) },
+                                ) {
+                                    if (person.stopped) Text(
+                                        "已停用",
+                                        fontSize = 13.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                         }
                     }

@@ -37,6 +37,7 @@ import local.aichat.data.Friend
 import local.aichat.data.optionalString
 import local.aichat.platform.compressedAvatar
 import local.aichat.ui.*
+import java.io.File
 import org.json.JSONObject
 
 internal enum class CharacterEditKind(val preset: Boolean) {
@@ -228,12 +229,21 @@ internal fun CharacterEditor(
     var quiet by rememberSaveable(mode, seed) { mutableStateOf(initialHours != null) }
     var quietStart by rememberSaveable(mode, seed) { mutableIntStateOf(initialHours?.getInt("start") ?: 1380) }
     var quietEnd by rememberSaveable(mode, seed) { mutableIntStateOf(initialHours?.getInt("end") ?: 480) }
-    var avatar by
-        remember(mode, seed) {
-            mutableStateOf(if (initial.isNull("avatar")) null else initial.optString("avatar"))
-        }
+    val originalAvatar = if (initial.isNull("avatar")) null else initial.optString("avatar")
+    var avatarPath by rememberSaveable(mode, seed) { mutableStateOf<String?>(null) }
+    var avatar by remember(mode, seed) { mutableStateOf(originalAvatar) }
+    var loadedAvatarPath by remember(mode, seed) { mutableStateOf<String?>(null) }
     var imageError by remember { mutableStateOf(false) }
     val context = LocalContext.current
+    LaunchedEffect(avatarPath) {
+        val path = avatarPath ?: return@LaunchedEffect
+        try {
+            avatar = withContext(Dispatchers.IO) { File(path).readText() }
+            loadedAvatarPath = path
+        } catch (_: java.io.IOException) {
+            imageError = true
+        }
+    }
     val scope = rememberCoroutineScope()
     val sttServices = services(state, "speech_to_text")
     val ttsServices = services(state, "text_to_speech")
@@ -254,10 +264,13 @@ internal fun CharacterEditor(
             if (uri != null)
                 scope.launch {
                     try {
-                        avatar =
-                            withContext(Dispatchers.IO) {
-                                compressedAvatar(context.contentResolver, uri)
-                            }
+                        val path = withContext(Dispatchers.IO) {
+                            val image = compressedAvatar(context.contentResolver, uri)
+                            File.createTempFile("role-avatar-", ".cache", context.cacheDir)
+                                .apply { writeText(image) }.path
+                        }
+                        avatarPath?.let { File(it).delete() }
+                        avatarPath = path
                         imageError = false
                     } catch (error: java.io.IOException) {
                         imageError = true
@@ -273,6 +286,49 @@ internal fun CharacterEditor(
             (0 until array.length()).map { array.getString(it) }
         } ?: emptyList()
     val preset = mode.preset
+    val canSave = nickname.isNotBlank() && persona.isNotBlank() &&
+        (!quiet || quietStart != quietEnd) &&
+        available.any { it.getString("id") == prepare } &&
+        available.any { it.getString("id") == reply } &&
+        avatarPath == loadedAvatarPath && !state.busy
+    fun submit() {
+    save(
+        JSONObject()
+            .put("nickname", nickname.trim())
+            .put("persona", persona.trim())
+            .put("avatar", avatar ?: JSONObject.NULL)
+            .put("prepare_model", prepare)
+            .put("reply_model", reply)
+            .put("search_enabled", search && "search" in capabilities)
+            .put("read_url_enabled", readUrl && "read_url" in capabilities)
+            .put("file_reading", fileReading && "files" in capabilities)
+            .put(
+                "stt_service",
+                stt.takeIf { id -> sttServices.any { it.getString("id") == id } }
+                    ?: JSONObject.NULL,
+            )
+            .put(
+                "tts_service",
+                if (voices.any { it.getString("id") == voice }) tts else JSONObject.NULL,
+            )
+            .put(
+                "tts_voice",
+                voice.takeIf { id -> voices.any { it.getString("id") == id } }
+                    ?: JSONObject.NULL,
+            )
+            .put("memory_budget", budget.toIntOrNull() ?: JSONObject.NULL)
+            .put("proactive_private", proactive)
+            .put("unanswered_followup", followup)
+            .put("browse_moments", browseMoments)
+            .put("publish_moments", publishMoments)
+            .put(
+                "quiet_hours",
+                if (quiet) JSONObject().put("start", quietStart).put("end", quietEnd)
+                else JSONObject.NULL,
+            ),
+        remark.trim(),
+    )
+    }
     Header(
         title =
             when (mode) {
@@ -282,7 +338,11 @@ internal fun CharacterEditor(
                 CharacterEditKind.EditPreset -> "编辑预设"
             },
         back = back,
-    )
+    ) {
+        TextButton(onClick = ::submit, enabled = canSave) {
+            Text(if (mode == CharacterEditKind.NewRole) "添加" else "保存")
+        }
+    }
     Column(
         modifier =
             Modifier.fillMaxSize()
@@ -314,6 +374,7 @@ internal fun CharacterEditor(
             minLines = 4,
             modifier = Modifier.fillMaxWidth(),
         )
+        CharacterSection("模型与工具")
         ModelPicker("准备模型", prepare, available, !state.busy) {
             if (prepare != it) {
                 prepare = it
@@ -327,6 +388,7 @@ internal fun CharacterEditor(
         if ("read_url" in capabilities) SwitchRow("网址阅读", readUrl, !state.busy) { readUrl = it }
         if ("files" in capabilities)
             SwitchRow("文件解析", fileReading, !state.busy) { fileReading = it }
+        if (sttServices.isNotEmpty() || ttsServices.isNotEmpty()) CharacterSection("语音")
         if (sttServices.isNotEmpty()) {
             ModelPicker("语音识别", stt, listOf(disabledService) + sttServices, !state.busy) {
                 stt = it
@@ -344,6 +406,7 @@ internal fun CharacterEditor(
             }
             if (voices.isNotEmpty()) ModelPicker("声音", voice, voices, !state.busy) { voice = it }
         }
+        CharacterSection("记忆")
         OutlinedTextField(
             value = budget,
             onValueChange = { value ->
@@ -357,6 +420,7 @@ internal fun CharacterEditor(
             modifier = Modifier.fillMaxWidth(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
         )
+        CharacterSection("主动行为")
         Column {
             SwitchRow("主动私聊", proactive, !state.busy) { proactive = it }
             SwitchRow("未回应时追问", followup, !state.busy) { followup = it }
@@ -371,55 +435,13 @@ internal fun CharacterEditor(
                 }
             }
         }
-        PrimaryButton(
-            text = if (mode == CharacterEditKind.NewRole) "添加好友" else "保存",
-            busy = state.busy,
-            enabled =
-                nickname.isNotBlank() &&
-                    persona.isNotBlank() &&
-                    (!quiet || quietStart != quietEnd) &&
-                    available.any { it.getString("id") == prepare } &&
-                    available.any { it.getString("id") == reply },
-            click = {
-                save(
-                    JSONObject()
-                        .put("nickname", nickname.trim())
-                        .put("persona", persona.trim())
-                        .put("avatar", avatar ?: JSONObject.NULL)
-                        .put("prepare_model", prepare)
-                        .put("reply_model", reply)
-                        .put("search_enabled", search && "search" in capabilities)
-                        .put("read_url_enabled", readUrl && "read_url" in capabilities)
-                        .put("file_reading", fileReading && "files" in capabilities)
-                        .put(
-                            "stt_service",
-                            stt.takeIf { id -> sttServices.any { it.getString("id") == id } }
-                                ?: JSONObject.NULL,
-                        )
-                        .put(
-                            "tts_service",
-                            if (voices.any { it.getString("id") == voice }) tts else JSONObject.NULL,
-                        )
-                        .put(
-                            "tts_voice",
-                            voice.takeIf { id -> voices.any { it.getString("id") == id } }
-                                ?: JSONObject.NULL,
-                        )
-                        .put("memory_budget", budget.toIntOrNull() ?: JSONObject.NULL)
-                        .put("proactive_private", proactive)
-                        .put("unanswered_followup", followup)
-                        .put("browse_moments", browseMoments)
-                        .put("publish_moments", publishMoments)
-                        .put(
-                            "quiet_hours",
-                            if (quiet) JSONObject().put("start", quietStart).put("end", quietEnd)
-                            else JSONObject.NULL,
-                        ),
-                    remark.trim(),
-                )
-            },
-        )
+
     }
+}
+
+@Composable
+private fun CharacterSection(title: String) {
+    Text(title, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @Composable

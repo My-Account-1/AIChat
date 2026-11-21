@@ -1,0 +1,55 @@
+package local.aichat.data
+
+import java.io.IOException
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import org.json.JSONObject
+
+internal val wireJson = Json { ignoreUnknownKeys = true }
+
+/** 实时游标和当前实体投影在本地事务中一起应用。 */
+@Serializable
+internal data class SyncPage(
+    val events: List<SyncItem>,
+    val cursor: Long,
+    @SerialName("has_more") val hasMore: Boolean,
+) {
+    companion object {
+        fun from(value: JSONObject): SyncPage = try {
+            wireJson.decodeFromString(value.toString())
+        } catch (error: SerializationException) {
+            throw IOException("同步响应格式不正确", error)
+        }
+    }
+}
+
+@Serializable
+internal data class SyncItem(
+    val seq: Long,
+    val kind: SyncKind,
+    @SerialName("entity_id") val id: String,
+    val payload: JsonObject,
+)
+
+@Serializable
+internal enum class SyncKind(val entity: String) {
+    @SerialName("profile.upsert") Profile("profile"),
+    @SerialName("preset.deleted") PresetDeleted("preset"),
+    @SerialName("moment.hidden") MomentHidden("moment"),
+    @SerialName("conversation.hidden") ConversationHidden("conversation"),
+    @SerialName("contact.upsert") Contact("contact"),
+    @SerialName("shared_group.upsert") SharedGroup("shared_group"),
+    @SerialName("role.upsert") Role("role"),
+    @SerialName("conversation.upsert") Conversation("conversation"),
+    @SerialName("group.upsert") Group("group"),
+    @SerialName("sticker.upsert") Sticker("sticker"),
+    @SerialName("message.upsert") Message("message"),
+    @SerialName("preset.upsert") Preset("preset"),
+    @SerialName("moment.upsert") Moment("moment"),
+    @SerialName("memory.upsert") Memory("memory"),
+    @SerialName("activity_limits.upsert") ActivityLimits("activity_limits"),
+    @SerialName("defaults.upsert") Defaults("defaults"),
+}

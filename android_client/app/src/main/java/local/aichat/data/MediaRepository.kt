@@ -109,7 +109,7 @@ class MediaRepository(
             status = "staged", processing = "", mediaText = "", public = false,
         )
         val destination = path(pendingDirectory, session, asset)
-        val partial = File.createTempFile("staging-", ".part", destination.parentFile)
+        val partial = File(destination.parentFile, "$id.part")
         try {
             FileOutputStream(partial).use { output ->
                 val written = input.open().use { source -> source.copyTo(output) }
@@ -139,7 +139,7 @@ class MediaRepository(
         }
     }
 
-    fun upload(
+    suspend fun upload(
         kind: String, input: MediaInput, id: String = UUID.randomUUID().toString(),
         uploader: Session = accounts.current(),
     ): MediaAsset {
@@ -151,7 +151,7 @@ class MediaRepository(
         return asset
     }
 
-    fun stickers(): List<MediaAsset> =
+    suspend fun stickers(): List<MediaAsset> =
         MediaAsset.list(accounts.command("/v1/stickers", "GET").getJSONArray("stickers"))
 
     private fun folder(parent: File, session: Session): File {

@@ -15,7 +15,6 @@ import local.aichat.feature.SearchPage
 import local.aichat.feature.TabBar
 import local.aichat.feature.accounts.*
 import local.aichat.feature.characters.*
-import local.aichat.feature.chat.ConversationPage
 import local.aichat.feature.chat.ConversationTarget
 import local.aichat.feature.chat.PagedConversation
 import local.aichat.feature.contacts.*
@@ -222,7 +221,7 @@ internal fun AppNavigation(
             val memory = item.page
             if (memory is Page.Memory && memory.source != null &&
                 memory.source != "moments" &&
-                !state.chat.groups.any { it.id == memory.source && it.state != "dissolved" } &&
+                !state.chat.groups.any { it.id == memory.source } &&
                 !state.chat.sharedGroups.any { it.id == memory.source }
             ) item.copy(page = memory.copy(source = null, anchor = null)) else item
         }

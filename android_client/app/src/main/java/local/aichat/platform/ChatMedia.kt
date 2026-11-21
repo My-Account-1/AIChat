@@ -2,10 +2,6 @@ package local.aichat.platform
 
 import android.annotation.SuppressLint
 import android.content.ContentResolver
-import android.graphics.BitmapFactory
-import android.graphics.ImageDecoder
-import android.graphics.drawable.BitmapDrawable
-import android.graphics.drawable.Drawable
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -121,25 +117,4 @@ internal suspend fun recordVoice(file: File, stop: Deferred<Unit>, maxSeconds: I
             if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) recorder.stop()
             recorder.release()
         }
-    }
-
-/** 尺寸限制按显示场景应用，Android 9 以上可解码动图。 */
-internal fun mediaDrawable(file: File, bound: Int): Drawable? =
-    if (Build.VERSION.SDK_INT >= 28) {
-        ImageDecoder.decodeDrawable(ImageDecoder.createSource(file)) { decoder, info, _ ->
-            val maxSide = max(info.size.width, info.size.height)
-            if (maxSide > bound) {
-                decoder.setTargetSize(
-                    max(1, info.size.width * bound / maxSide),
-                    max(1, info.size.height * bound / maxSide),
-                )
-            }
-        }
-    } else {
-        val meta = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.path, meta)
-        var sample = 1
-        while (max(meta.outWidth, meta.outHeight) / sample > bound) sample *= 2
-        val options = BitmapFactory.Options().apply { inSampleSize = sample }
-        BitmapFactory.decodeFile(file.path, options)?.let { BitmapDrawable(null, it) }
     }

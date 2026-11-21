@@ -91,9 +91,6 @@ internal fun SettingsPage(
     stoppedContacts: () -> Unit,
 ) {
     Header(title = "设置", back = back)
-    SettingRow(title = "新好友默认模型", click = defaults)
-    SettingRow(title = "自主活动额度", click = activity.takeIf { state.chat.activityLimits.has("private") })
-    SettingRow(title = "已停用的联系人", click = stoppedContacts)
     SettingRow(title = "消息通知", click = notifications)
     SwitchRow(
         "消息预览",
@@ -102,6 +99,11 @@ internal fun SettingsPage(
         modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 20.dp),
         change = preview,
     )
+    Spacer(Modifier.height(10.dp))
+    SettingRow(title = "新好友默认模型", click = defaults)
+    SettingRow(title = "自主活动额度", click = activity.takeIf { state.chat.activityLimits.has("private") })
+    SettingRow(title = "已停用的联系人", click = stoppedContacts)
+    Spacer(Modifier.height(10.dp))
     SettingRow(
         title = "服务器",
         value = Uri.parse(state.address).authority.orEmpty(),

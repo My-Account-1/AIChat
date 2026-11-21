@@ -64,7 +64,7 @@ internal fun SelectSharedRoles(
     state: AppState, group: SharedGroup, back: () -> Unit, save: (Set<String>) -> Unit,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
-    var selected by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    var selected by rememberSaveable(group.membershipId) { mutableStateOf(arrayListOf<String>()) }
     val members = group.members.mapTo(hashSetOf()) { it.id }
     val roles = state.chat.friends.filter { it.state != "revoked" && it.id !in members }
         .sortedBy { it.displayName }
@@ -72,15 +72,18 @@ internal fun SelectSharedRoles(
     val shown = roles.filter { it.matchesName(query.trim()) }
     Header(title = "添加 AI 角色", back = back) {
         TextButton(
-            enabled = !state.busy && selectedIds.isNotEmpty(),
+            enabled = !state.busy && selectedIds.isNotEmpty() && selectedIds.size <= group.remainingRoles,
             onClick = { save(selectedIds) },
         ) { Text(if (selectedIds.isEmpty()) "添加" else "添加（${selectedIds.size}）") }
     }
     LazyColumn(Modifier.fillMaxSize().imePadding()) {
-        if (roles.size >= 8) item {
+        if (roles.size >= 8 || query.isNotEmpty()) item {
             Box(Modifier.padding(16.dp)) {
                 Field(query, { query = it }, "搜索角色", enabled = !state.busy)
             }
+        }
+        if (roles.size > group.remainingRoles) item {
+            MemberSection("还可添加 ${group.remainingRoles} 位")
         }
         if (shown.isEmpty()) item {
             MemberSection(if (query.isBlank()) "暂无可添加的角色" else "没有匹配的角色")
@@ -88,12 +91,12 @@ internal fun SelectSharedRoles(
         items(shown, key = { it.id }) { role ->
             val checked = role.id in selectedIds
             val toggle = {
-                if (!state.busy) {
-                    selected = ArrayList(if (checked) selected - role.id else (selected + role.id).take(100))
-                }
+                if (checked) selected = ArrayList(selected - role.id)
+                else if (selectedIds.size < group.remainingRoles) selected = ArrayList(selected + role.id)
             }
-            PersonRow(name = role.displayName, avatar = role.avatar, open = toggle) {
-                Checkbox(checked = checked, enabled = !state.busy, onCheckedChange = { toggle() })
+            val enabled = !state.busy && (checked || selectedIds.size < group.remainingRoles)
+            PersonRow(name = role.displayName, avatar = role.avatar, open = toggle.takeIf { enabled }) {
+                Checkbox(checked = checked, enabled = enabled, onCheckedChange = { toggle() })
             }
         }
     }
@@ -104,12 +107,13 @@ internal fun SharedRolePage(
     state: AppState, group: SharedGroup, member: SharedGroupMember, model: AppViewModel, back: () -> Unit,
 ) {
     val settings = group.roleSettings[member.id]
-    var confirm by rememberSaveable { mutableStateOf(false) }
-    var editNickname by rememberSaveable { mutableStateOf(false) }
-    var nickname by rememberSaveable(member.membershipId) { mutableStateOf(member.nickname) }
+    var confirm by remember(member.membershipId, group.membershipId) { mutableStateOf(false) }
+    var editNickname by remember(member.membershipId, group.membershipId) { mutableStateOf(false) }
+    var nickname by remember(member.membershipId, group.membershipId) { mutableStateOf(member.nickname) }
+    val display = state.chat.displayName(member.id, member.displayName)
     Header(title = "群内角色设置", back = back)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        PersonRow(name = member.displayName, avatar = sharedAvatarData(group.id, member.avatarId, state.connected, model))
+        PersonRow(name = display, avatar = sharedAvatarData(group.id, member.avatarId, state.connected, model))
         if (settings != null) {
             Spacer(Modifier.height(10.dp))
             SettingRow(title = "群昵称", value = member.nickname, click = {
@@ -148,7 +152,7 @@ internal fun SharedRolePage(
     if (confirm) AlertDialog(
         onDismissRequest = { confirm = false },
         title = { Text("移出群聊") },
-        text = { Text("将${member.displayName}移出群聊？") },
+        text = { Text("将${display}移出群聊？") },
         confirmButton = {
             TextButton(onClick = {
                 confirm = false
