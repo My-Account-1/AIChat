@@ -492,7 +492,8 @@ class MediaProcessor:
         except (*PROVIDER_ERRORS, AccountError):
             return None
 
-    async def serve(self) -> None:
+    def recover(self) -> None:
+        """启动时标记上一进程中断的媒体处理。"""
         with self.database.session(write = True) as session:
             session.execute(
                 statement = update(MediaCall)
@@ -511,9 +512,9 @@ class MediaProcessor:
                 accounts.update(self._changed(session = session, asset_id = asset_id, index = False))
         for account_id in accounts:
             self.signals.notify(account_id = account_id)
-        model = self.annotation_model
-        if model is None:
-            return
+
+    async def serve(self, *, model: ModelService) -> None:
+        """轮询已经启用的表情标注工作。"""
         candidates = select(Asset).where(Asset.kind == 'sticker', Asset.status.in_(('pending', 'unavailable')))
         if self.public_sticker_account is None:
             candidates = candidates.where(Asset.owner_id.is_not(None))

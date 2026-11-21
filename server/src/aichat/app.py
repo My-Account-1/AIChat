@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from functools import partial
 from importlib.metadata import version
 
 import httpx
@@ -109,13 +110,15 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app):
+        processing.recover()
         loops = (
-            ('media', processing.serve, True),
             ('replies', worker.serve, True),
             ('index', index.serve, True),
             ('moment_index', memories.moments.serve, True),
             ('assets', assets.serve, False),
         )
+        if processing.annotation_model is not None:
+            loops += (('sticker_label', partial(processing.serve, model = processing.annotation_model), True),)
         tasks = [
             asyncio.create_task(coro = background.supervise(name = name, serve = serve, core = core))
             for name, serve, core in loops

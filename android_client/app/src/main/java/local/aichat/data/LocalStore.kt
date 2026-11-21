@@ -199,27 +199,38 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
 
     /** 写入回执可能先于较旧的同步页到达，采用服务端较新的投影。 */
     internal fun saveRevisionedEntity(session: Session, kind: String, value: JSONObject) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            applyRevisionedEntity(session, kind, value)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun applyRevisionedEntity(session: Session, kind: String, value: JSONObject) {
         val id = value.getString("id")
         val current = entity(session, kind, id)?.getLong("revision") ?: 0L
         if (value.getLong("revision") > current) saveEntity(session, kind, id, value)
     }
 
     /** 隐藏标记占用同一个实体位置，内存投影也能按版本应用删除。 */
-    internal data class EntityChange(val revision: Long, val kind: String, val id: String, val value: JSONObject?)
+    internal data class EntityChange(val kind: String, val id: String, val value: JSONObject?)
 
-    internal fun changes(session: Session, after: Long): List<EntityChange> {
+    internal fun changes(session: Session, after: Long, through: Long): List<EntityChange> {
         val result = mutableListOf<EntityChange>()
         readableDatabase
             .rawQuery(
-                """SELECT revision, kind, id, payload FROM entities
-                   WHERE server_id = ? AND account_id = ? AND revision > ?
+                """SELECT kind, id, payload FROM entities
+                   WHERE server_id = ? AND account_id = ? AND revision > ? AND revision <= ?
                      AND kind NOT IN ('message', 'chat_head', 'shared_avatar') ORDER BY revision""",
-                arrayOf(session.serverId, session.accountId, after.toString()),
+                arrayOf(session.serverId, session.accountId, after.toString(), through.toString()),
             )
             .use {
                 while (it.moveToNext()) {
                     result.add(
-                        EntityChange(it.getLong(0), it.getString(1), it.getString(2), it.getString(3)?.let(::JSONObject))
+                        EntityChange(it.getString(0), it.getString(1), it.getString(2)?.let(::JSONObject))
                     )
                 }
             }
@@ -234,10 +245,10 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         row.getLong(0)
     }
 
-    internal fun changedTimelines(session: Session, after: Long): List<String> = readableDatabase.rawQuery(
+    internal fun changedTimelines(session: Session, after: Long, through: Long): List<String> = readableDatabase.rawQuery(
         """SELECT DISTINCT conversation_id FROM entities
-           WHERE server_id = ? AND account_id = ? AND kind = 'message' AND revision > ?""",
-        arrayOf(session.serverId, session.accountId, after.toString()),
+           WHERE server_id = ? AND account_id = ? AND kind = 'message' AND revision > ? AND revision <= ?""",
+        arrayOf(session.serverId, session.accountId, after.toString(), through.toString()),
     ).use { rows -> buildList { while (rows.moveToNext()) add(rows.getString(0)) } }
 
     internal fun recentMessages(session: Session, conversation: String): List<ChatMessage> = readableDatabase.rawQuery(
@@ -421,7 +432,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         db.beginTransaction()
         try {
             val id = message.getString("id")
-            saveEntity(session, "message", id, message)
+            if (entity(session, "message", id) == null) saveEntity(session, "message", id, message)
             clearOutbox(session, id)
             db.setTransactionSuccessful()
         } finally {
@@ -464,7 +475,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                             id = event.getString("entity_id"),
                             value = null,
                         )
-                    "contact.upsert", "shared_group.upsert" -> saveRevisionedEntity(
+                    "contact.upsert", "shared_group.upsert" -> applyRevisionedEntity(
                         session, event.getString("kind").substringBefore('.'), event.getJSONObject("payload"),
                     )
                     "role.upsert",

@@ -23,10 +23,11 @@ internal class ChatProjection(private val store: LocalStore) {
         }
         if (session == null) return chat
 
-        val changes = store.changes(session, revision)
+        val through = store.lastRevision(session)
+        val changes = store.changes(session, after = revision, through = through)
         val byKind = changes.groupBy { it.kind }
         fun delta(kind: String) = byKind[kind].orEmpty()
-        val timelines = store.changedTimelines(session, revision)
+        val timelines = store.changedTimelines(session, after = revision, through = through)
         chat = chat.copy(
             friends = merge(chat.friends, delta("role"), Friend::id, Friend::from),
             contacts = merge(chat.contacts, delta("contact"), HumanContact::id, HumanContact::from),
@@ -51,7 +52,7 @@ internal class ChatProjection(private val store: LocalStore) {
                 chat.moments
             },
         )
-        revision = store.lastRevision(session)
+        revision = through
         return chat
     }
 
