@@ -122,7 +122,7 @@ internal fun SharedRolePage(
             RoleSwitch("允许自主发言", settings.autonomy, !state.busy) {
                 model.editSharedRole(group.id, member, "allow_autonomy", it)
             }
-            RoleSwitch("允许读取个人会话记忆", settings.personalMemory, !state.busy) {
+            RoleSwitch("允许此角色在本群使用个人会话记忆", settings.personalMemory, !state.busy) {
                 model.editSharedRole(group.id, member, "allow_personal_memory", it)
             }
         }

@@ -62,16 +62,22 @@ internal fun Header(
     centerTitle: Boolean = back != null,
     titleEnd: (@Composable () -> Unit)? = null,
     containerColor: Color = MaterialTheme.colorScheme.background,
+    backLabel: String? = null,
     actions: (@Composable () -> Unit)? = null,
 ) {
     val side = if (wideActions) 96.dp else 76.dp
     Box(
         modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).background(containerColor),
     ) {
-        if (back != null)
-            IconButton(onClick = back, modifier = Modifier.align(Alignment.CenterStart)) {
-                Icon(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, contentDescription = "返回")
+        if (back != null) {
+            if (backLabel != null) {
+                TextButton(onClick = back, modifier = Modifier.align(Alignment.CenterStart)) { Text(backLabel) }
+            } else {
+                IconButton(onClick = back, modifier = Modifier.align(Alignment.CenterStart)) {
+                    Icon(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, contentDescription = "返回")
+                }
             }
+        }
         Column(
             Modifier.align(Alignment.Center).fillMaxWidth().padding(
                 start = if (centerTitle) side else 18.dp,

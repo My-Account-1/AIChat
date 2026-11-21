@@ -125,7 +125,7 @@ internal fun PublishMomentPage(
         )
         return
     }
-    Header(title = "发布动态", back = ::goBack, containerColor = MaterialTheme.colorScheme.surface) {
+    Header(title = "发布动态", back = ::goBack, containerColor = MaterialTheme.colorScheme.surface, backLabel = "取消") {
         Button(
             enabled = !state.busy && (selected == null || selected.isNotEmpty()) &&
                 (text.isNotBlank() || photos.isNotEmpty()),

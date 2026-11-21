@@ -15,6 +15,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlin.math.ceil
@@ -133,12 +134,13 @@ internal fun SharedGroupSettings(
             preview.take(visible).forEach { member ->
                 key(member.id) {
                     Column(
-                        Modifier.weight(1f).clickable { profile(member) }.padding(vertical = 4.dp),
+                        Modifier.weight(1f).heightIn(min = 84.dp).clickable { profile(member) }.padding(vertical = 4.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Avatar(size = 40, imageData = sharedAvatarData(group.id, member.avatarId, state.connected, model))
                         Text(
-                            member.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            member.displayName, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center,
                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
                             style = MaterialTheme.typography.bodySmall,
                         )
@@ -146,7 +148,7 @@ internal fun SharedGroupSettings(
                 }
             }
             if (group.active) Column(
-                Modifier.weight(1f).clickable(onClick = invite).padding(vertical = 4.dp),
+                Modifier.weight(1f).heightIn(min = 84.dp).clickable(onClick = invite).padding(vertical = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
@@ -171,7 +173,7 @@ internal fun SharedGroupSettings(
                 change = { model.setMuted(group.id, it) },
             )
             if (owner) SwitchRow(
-                label = "允许 AI 自主交流",
+                label = "群内 AI 自主交流",
                 checked = group.allowAutonomy,
                 enabled = !state.busy,
                 modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 18.dp),

@@ -112,6 +112,7 @@ internal fun HomePage(
     var menu by remember { mutableStateOf(false) }
     var contactFilter by rememberSaveable { mutableIntStateOf(0) }
     val messageScroll = rememberLazyListState()
+    var visibleHead by remember(state.identityKey) { mutableStateOf<String?>(null) }
     val contactScroll = List(3) { index -> key(index) { rememberLazyListState() } }
     Header(
         title = titles[tab],
@@ -186,6 +187,17 @@ internal fun HomePage(
                             it.id in state.chat.drafts || it.id in pendingConversations
                     }
                     .sortedByDescending { activity(it.id, it.lastAt, it.state == "active") }
+            val head = conversations.firstOrNull()?.id
+            LaunchedEffect(head) {
+                val previous = visibleHead
+                val leading = messageScroll.layoutInfo.visibleItemsInfo.firstOrNull()
+                if (head != null && previous != null && previous != head &&
+                    leading?.key == previous && messageScroll.firstVisibleItemScrollOffset == 0
+                ) {
+                    messageScroll.scrollToItem(0)
+                }
+                visibleHead = head
+            }
             val direct = state.chat.contacts.filter { it.visible }.associateBy { it.conversationId }
             if (conversations.isEmpty()) EmptyFriends(add = add)
             else
@@ -279,9 +291,7 @@ internal fun HomePage(
                                                     withStyle(SpanStyle(color = colors.error)) { append("[草稿] ") }
                                                     append(draftText)
                                                 }
-                                                failed -> withStyle(SpanStyle(color = colors.error)) {
-                                                    append("[发送失败]")
-                                                }
+                                                failed -> append("发送失败")
                                                 pending -> append("[待发送]")
                                                 else -> append(preview)
                                             }
@@ -292,6 +302,14 @@ internal fun HomePage(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    if (failed && conversation.state == "active") {
+                                        Icon(
+                                            Icons.Outlined.ErrorOutline,
+                                            contentDescription = "发送失败",
+                                            modifier = Modifier.padding(start = 8.dp).size(16.dp),
+                                            tint = colors.error,
+                                        )
+                                    }
                                     if (muted) {
                                         Icon(
                                             Icons.Outlined.NotificationsOff,
@@ -312,7 +330,9 @@ internal fun HomePage(
         }
         1 -> {
             val incoming = state.chat.contacts.count { it.incoming }
-            val people = state.chat.contacts.filter { it.active && it.visible }.sortedBy { it.displayName }
+            val collator = remember { java.text.Collator.getInstance(java.util.Locale.SIMPLIFIED_CHINESE) }
+            val people = state.chat.contacts.filter { it.active && it.visible }
+                .sortedWith { a, b -> collator.compare(a.displayName, b.displayName) }
             Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
                 Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf("全部", "真人好友", "AI 好友").forEachIndexed { index, label ->
@@ -320,15 +340,15 @@ internal fun HomePage(
                     }
                 }
                 LazyColumn(state = contactScroll[contactFilter], modifier = Modifier.fillMaxWidth().weight(1f)) {
+                    item {
+                        SettingRow(
+                            title = "新的朋友",
+                            icon = Icons.Outlined.PersonAdd,
+                            value = if (incoming > 0) incoming.toString() else "",
+                            click = requests,
+                        )
+                    }
                     if (contactFilter != 2) {
-                        item {
-                            SettingRow(
-                                title = "新的朋友",
-                                icon = Icons.Outlined.PersonAdd,
-                                value = if (incoming > 0) incoming.toString() else "",
-                                click = requests,
-                            )
-                        }
                         if (contactFilter == 0 && people.isNotEmpty()) item { ContactSection("真人好友") }
                         items(people, key = { "human:" + it.id }) { person ->
                             PersonRow(
@@ -346,7 +366,8 @@ internal fun HomePage(
                     }
                     if (contactFilter != 1) {
                         if (contactFilter == 0 && friends.isNotEmpty()) item { ContactSection("AI 好友") }
-                        items(friends.values.sortedBy { it.displayName }, key = { it.id }) { friend ->
+                        items(friends.values.sortedWith { a, b -> collator.compare(a.displayName, b.displayName) },
+                              key = { it.id }) { friend ->
                             PersonRow(
                                 name = friend.displayName,
                                 avatar = friend.avatar,
