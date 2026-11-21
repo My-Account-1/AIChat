@@ -47,11 +47,12 @@ class DeviceSession(Base):
 
 
 class SyncEvent(Base):
-    """完整投影与业务写入在同一事务中提交。"""
+    """账号收件流保留有限时段，聊天消息只记录原文标识。"""
 
     __tablename__ = 'events'
     __table_args__ = (
         Index('events_account_seq', 'account_id', 'seq'),
+        Index('events_created_at', 'created_at', 'seq'),
         {'sqlite_autoincrement': True},
     )
     seq: Mapped[int] = mapped_column(primary_key = True, autoincrement = True)
@@ -61,6 +62,28 @@ class SyncEvent(Base):
     entity_id: Mapped[str]
     payload: Mapped[dict] = mapped_column(JSON)
     created_at: Mapped[str]
+
+
+class SyncProjection(Base):
+    """保存账号各项资料的最新投影，独立于增量保留时长。"""
+
+    __tablename__ = 'sync_projections'
+    account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'), primary_key = True)
+    family: Mapped[str] = mapped_column(primary_key = True)
+    entity_id: Mapped[str] = mapped_column(primary_key = True)
+    seq: Mapped[int]
+    id: Mapped[str]
+    kind: Mapped[str]
+    payload: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[str]
+
+
+class SyncFloor(Base):
+    """最旧可继续增量的账号游标。"""
+
+    __tablename__ = 'sync_floors'
+    account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'), primary_key = True)
+    seq: Mapped[int]
 
 
 class RolePreset(Base):

@@ -39,9 +39,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import local.aichat.app.AppViewModel
+import local.aichat.data.ApiException
 import local.aichat.data.MediaAsset
 import local.aichat.platform.mediaDrawable
 
@@ -128,13 +131,23 @@ internal fun ChatAssetImage(
 ) {
     var drawable by remember(asset.id, bound) { mutableStateOf<Drawable?>(null) }
     var failed by remember(asset.id, bound) { mutableStateOf(false) }
-    LaunchedEffect(asset.id, bound, model) {
+    var retryable by remember(asset.id, bound) { mutableStateOf(false) }
+    var attempt by remember(asset.id, bound) { mutableIntStateOf(0) }
+    val connected by remember(model) { model.state.map { it.connected }.distinctUntilChanged() }
+        .collectAsState(initial = false)
+    LaunchedEffect(connected) {
+        if (connected && retryable) attempt++
+    }
+    LaunchedEffect(asset.id, asset.status, bound, model, attempt) {
+        failed = false
+        retryable = false
         try {
             val file = model.assetFile(asset)
             drawable = withContext(Dispatchers.IO) { mediaDrawable(file, bound) }
             failed = drawable == null
-        } catch (_: IOException) {
+        } catch (error: IOException) {
             failed = true
+            retryable = error !is ApiException || error.status in 500..599 || error.status == 429
         }
     }
     val sizing = if (fitPhoto) {
@@ -164,6 +177,10 @@ internal fun ChatAssetImage(
                 },
             )
             DisposableEffect(loaded) { onDispose { (loaded as? Animatable)?.stop() } }
+        } else if (failed && retryable) {
+            IconButton(onClick = { attempt++ }) {
+                Icon(Icons.Outlined.Refresh, contentDescription = "重新加载图片")
+            }
         } else {
             Icon(
                 if (failed) Icons.Outlined.BrokenImage else Icons.Outlined.Image,

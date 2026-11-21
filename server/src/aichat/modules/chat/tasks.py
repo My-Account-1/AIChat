@@ -8,8 +8,7 @@ from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from aichat.adapters.request_scope import ReplyScopeChanged
-from aichat.config import ActivityOptions, ChatOptions, GroupOptions
-from aichat.modules.activity.billing import ActivityBilling
+from aichat.config import ChatOptions
 from aichat.modules.activity.schedule import ActivitySchedule
 from aichat.modules.chat.conversations import (
     ChatStore,
@@ -49,21 +48,12 @@ class ReplyStore:
     """管理已入队任务与实际发布，复用会话投影与输入规则。"""
 
     def __init__(
-        self, *, chat: ChatStore, options: ChatOptions, groups: GroupRouter | None = None,
-        activity: ActivitySchedule | None = None,
+        self, *, chat: ChatStore, options: ChatOptions, groups: GroupRouter, activity: ActivitySchedule,
     ) -> None:
         self.chat = chat
         self.database = chat.database
         self.options = options
-        self.groups = groups or GroupRouter(database = self.database, options = GroupOptions())
-        if activity is None:
-            defaults = ActivityOptions()
-            activity = ActivitySchedule(
-                database = self.database,
-                options = defaults,
-                billing = ActivityBilling(database = self.database, options = defaults),
-                participation_seconds = self.groups.options.participation_seconds,
-            )
+        self.groups = groups
         self.activity = activity
 
     def recover(self) -> None:

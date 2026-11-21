@@ -8,7 +8,8 @@ from sqlalchemy.orm import Session, load_only
 from aichat.modules.accounts import AccountError
 from aichat.storage.contacts import DirectContact, DirectMember
 from aichat.storage.shared_groups import SharedMember
-from aichat.storage.tables import Account, Conversation, ConversationKind, Message
+from aichat.storage.groups import GroupRoom
+from aichat.storage.tables import Account, Conversation, ConversationKind, Message, Role
 
 
 @dataclass(frozen = True)
@@ -68,6 +69,17 @@ def visible_conversation(*, account_id: str, message_seq = None):
         | ((Conversation.kind == ConversationKind.SHARED) & group_member)
         | (Conversation.kind.in_((ConversationKind.PRIVATE, ConversationKind.GROUP))
            & (Conversation.account_id == account_id))
+    )
+
+
+def visible_records(*, account_id: str, message_seq):
+    """对全局搜索与同步重放应用当前入口和历史边界。"""
+    private_open = exists().where(Role.id == Conversation.role_id, Role.state != 'revoked')
+    personal_open = exists().where(GroupRoom.id == Conversation.id, GroupRoom.state != 'dissolved')
+    return (
+        visible_conversation(account_id = account_id, message_seq = message_seq)
+        & ((Conversation.kind != ConversationKind.PRIVATE) | private_open)
+        & ((Conversation.kind != ConversationKind.GROUP) | personal_open)
     )
 
 

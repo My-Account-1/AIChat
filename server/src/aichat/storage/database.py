@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from pathlib import Path
+from unicodedata import normalize
 from uuid import uuid4
 
 import sqlite_vec
@@ -31,6 +32,10 @@ class Database:
         @event.listens_for(target = self.engine, identifier = 'connect')
         def configure_connection(connection, record):
             connection.isolation_level = None
+            connection.create_function(
+                'search_fold', 1, lambda value: normalize('NFKC', value).casefold() if value else '',
+                deterministic = True,
+            )
             connection.enable_load_extension(True)
             try:
                 sqlite_vec.load(conn = connection)

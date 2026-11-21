@@ -4,11 +4,10 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from aichat.modules.accounts import AccountError
-from aichat.modules.chat.access import ChatAccess, visible_conversation
+from aichat.modules.chat.access import ChatAccess, visible_records
 from aichat.modules.chat.messages import message_payloads
 from aichat.storage.media import Asset, MessageAsset
-from aichat.storage.groups import GroupRoom
-from aichat.storage.tables import Conversation, ConversationKind, Message, Role
+from aichat.storage.tables import Conversation, Message
 
 
 def page(
@@ -61,13 +60,7 @@ def search_visible(*, session: Session, account_id: str, query: str, before: int
     """全局搜索沿用当前可见会话与各自的历史截止位置。"""
     scope = (
         select(Message).join(Conversation, Conversation.id == Message.conversation_id)
-        .outerjoin(GroupRoom, GroupRoom.id == Conversation.id)
-        .outerjoin(Role, Role.id == Conversation.role_id)
-        .where(
-            visible_conversation(account_id = account_id, message_seq = Message.seq),
-            or_(Conversation.kind != ConversationKind.GROUP, GroupRoom.state != 'dissolved'),
-            or_(Conversation.kind != ConversationKind.PRIVATE, Role.state != 'revoked'),
-        )
+        .where(visible_records(account_id = account_id, message_seq = Message.seq))
     )
     return _matches(
         session = session, scope = scope, query = query, before = before, limit = limit, include_notes = False,
@@ -75,12 +68,12 @@ def search_visible(*, session: Session, account_id: str, query: str, before: int
 
 
 def _matches(*, session: Session, scope, query: str, before: int | None, limit: int, include_notes: bool) -> dict:
-    term = func.lower(query)
+    term = func.search_fold(query)
     scope = scope.outerjoin(MessageAsset, MessageAsset.message_id == Message.id).outerjoin(
         Asset, Asset.id == MessageAsset.asset_id,
     ).where(or_(
-        func.instr(func.lower(Message.text), term) > 0,
-        func.instr(func.lower(Asset.name), term) > 0,
+        func.instr(func.search_fold(Message.text), term) > 0,
+        func.instr(func.search_fold(Asset.name), term) > 0,
     ))
     if before is not None:
         scope = scope.where(Message.seq < before)

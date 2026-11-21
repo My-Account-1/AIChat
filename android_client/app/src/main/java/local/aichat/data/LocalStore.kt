@@ -32,7 +32,8 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                PRIMARY KEY(server_id, account_id))"""
         )
         db.execSQL(
-            "CREATE TABLE accounts(server_id TEXT, account_id TEXT, profile TEXT, catalog TEXT, cursor INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(server_id, account_id))"
+            """CREATE TABLE accounts(server_id TEXT, account_id TEXT, profile TEXT, catalog TEXT,
+               cursor INTEGER NOT NULL DEFAULT 0, snapshot INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(server_id, account_id))"""
         )
         db.execSQL(
             """CREATE TABLE entities(revision INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -154,6 +155,12 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                 arrayOf(session.serverId, session.accountId),
             )
             .use { if (it.moveToFirst()) it.getLong(0) else 0L }
+
+    internal fun snapshotVersion(session: Session): Long =
+        readableDatabase.rawQuery(
+            "SELECT snapshot FROM accounts WHERE server_id = ? AND account_id = ?",
+            arrayOf(session.serverId, session.accountId),
+        ).use { if (it.moveToFirst()) it.getLong(0) else 0L }
 
     fun saveCatalog(session: Session, catalog: JSONObject) {
         ensureAccount(session)
@@ -352,11 +359,9 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                 },
             )
             if (consumeDraft) {
-                val version = readableDatabase.rawQuery(
-                    "SELECT links FROM drafts WHERE server_id = ? AND account_id = ? AND conversation_id = ?",
-                    arrayOf(session.serverId, session.accountId, conversationId),
-                ).use { row -> if (row.moveToFirst()) JSONObject(row.getString(0)).getLong("updated_at") else null }
-                if (version == originalDraft?.updatedAt) writeDraft(session, conversationId, ChatDraft())
+                if (draftVersion(session, conversationId) == originalDraft?.updatedAt) {
+                    writeDraft(session, conversationId, ChatDraft())
+                }
             }
             db.setTransactionSuccessful()
         } finally {
@@ -369,7 +374,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         readableDatabase
             .rawQuery(
                 """SELECT id, conversation_id, text, created_at, status, links, membership_id FROM outbox
-                   WHERE server_id = ? AND account_id = ? ORDER BY created_at""",
+                   WHERE server_id = ? AND account_id = ? ORDER BY rowid""",
                 arrayOf(session.serverId, session.accountId),
             )
             .use {
@@ -416,12 +421,28 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         )
     }
 
+    internal fun confirmUpload(session: Session, id: String, links: MessageLinks) {
+        writableDatabase.update(
+            "outbox",
+            ContentValues().apply { put("links", links.cached().toString()) },
+            "server_id = ? AND account_id = ? AND id = ? AND status = 'pending'",
+            arrayOf(session.serverId, session.accountId, id),
+        )
+    }
+
+    private fun draftVersion(session: Session, conversationId: String): Long? =
+        readableDatabase.rawQuery(
+            "SELECT links FROM drafts WHERE server_id = ? AND account_id = ? AND conversation_id = ?",
+            arrayOf(session.serverId, session.accountId, conversationId),
+        ).use { row -> if (row.moveToFirst()) JSONObject(row.getString(0)).getLong("updated_at") else null }
+
     /** 草稿和待发条目在同一次提交中交换位置。 */
-    fun restoreDraft(session: Session, message: ChatMessage): ChatDraft? {
-        val draft = checkNotNull(message.originalDraft).touched()
+    fun restoreDraft(session: Session, message: ChatMessage, expectedVersion: Long?): ChatDraft? {
+        val draft = checkNotNull(message.originalDraft).touched(after = expectedVersion ?: 0)
         val db = writableDatabase
         db.beginTransaction()
         try {
+            if (draftVersion(session, message.conversationId) != expectedVersion) return null
             val removed = db.delete(
                 "outbox",
                 "server_id = ? AND account_id = ? AND id = ? AND status = 'failed'",
@@ -458,12 +479,18 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         )
     }
 
-    fun applyPage(session: Session, page: JSONObject) {
+    fun applyPage(session: Session, page: JSONObject, replace: Boolean = false) {
         val db = writableDatabase
         db.beginTransaction()
         try {
             ensureAccount(session)
-            val appliedThrough = cursor(session)
+            val account = arrayOf(session.serverId, session.accountId)
+            if (replace) {
+                db.delete("entities", """server_id = ? AND account_id = ?
+                    AND kind NOT IN ('defaults', 'activity_limits')""", account)
+                db.execSQL("UPDATE accounts SET snapshot = snapshot + 1 WHERE server_id = ? AND account_id = ?", account)
+            }
+            val appliedThrough = if (replace) 0 else cursor(session)
             val events = page.getJSONArray("events")
             for (index in 0 until events.length()) {
                 val event = events.getJSONObject(index)

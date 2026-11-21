@@ -12,12 +12,15 @@ internal fun mergeMessageRows(first: List<ChatMessage>, second: List<ChatMessage
 internal class ChatProjection(private val store: LocalStore) {
     private var identity: Pair<String, String>? = null
     private var revision = 0L
+    private var snapshot = 0L
     private var chat = ChatData()
 
     fun read(session: Session?): ChatData {
         val account = session?.let { it.serverId to it.accountId }
-        if (identity != account) {
+        val currentSnapshot = session?.let(store::snapshotVersion) ?: 0L
+        if (identity != account || snapshot != currentSnapshot) {
             identity = account
+            snapshot = currentSnapshot
             revision = 0
             chat = ChatData()
         }

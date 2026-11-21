@@ -23,6 +23,7 @@ class ServerOptions(BaseModel):
     data_dir: Path = Path('data')
     session_days: int = Field(default = 30, ge = 1)
     sync_page_size: int = Field(default = 100, ge = 1, le = 1000)
+    sync_retention_days: int = Field(default = 14, ge = 1)
     heartbeat_seconds: int = Field(default = 20, ge = 1)
     login_attempts: int = Field(default = 5, ge = 1)
     login_cooldown_seconds: int = Field(default = 60, ge = 1)

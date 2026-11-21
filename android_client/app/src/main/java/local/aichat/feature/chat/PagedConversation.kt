@@ -15,6 +15,7 @@ internal data class ChatPaging(
     val messages: List<ChatMessage>,
     val older: Boolean,
     val newer: Boolean,
+    val canReadToTail: Boolean,
     val loading: Boolean,
     val error: String?,
     val loadOlder: () -> Unit,
@@ -35,8 +36,11 @@ internal fun PagedConversation(
     latest: () -> Unit, memberProfile: (String, String, Boolean) -> Unit = { _, _, _ -> },
 ) {
     val group = (target as? ConversationTarget.Shared)?.group
-    val historyScope = group?.let { "${it.membershipId}:${it.cutoff}" } ?: target.state
-    key(target.id, historyScope, anchor) {
+    val human = (target as? ConversationTarget.Human)?.contact
+    val historyScope = group?.let { "${it.membershipId}:${it.cutoff}" }
+        ?: human?.let { "${it.friendshipId}:${target.state}" }
+        ?: target.state
+    key(state.identityKey, target.id, historyScope, anchor) {
         ConversationWindow(state, target, model, anchor, back, info, search, locate, latest, memberProfile, historyScope)
     }
 }
@@ -59,6 +63,7 @@ private fun ConversationWindow(
     var error by remember { mutableStateOf<String?>(null) }
     var failed by remember { mutableStateOf(Load.Initial) }
     val scope = rememberCoroutineScope()
+    val summary = state.chat.conversations.firstOrNull { it.id == target.id }
 
     suspend fun read(direction: Load) {
         if (loading) return
@@ -69,7 +74,7 @@ private fun ConversationWindow(
             val result = model.chatHistory(
                 id = target.id, scope = historyScope,
                 before = if (direction == Load.Older) current?.messages?.firstOrNull()?.seq else null,
-                after = if (direction == Load.Newer) current?.messages?.lastOrNull()?.seq else null,
+                after = if (direction == Load.Newer) current?.messages?.lastOrNull()?.seq ?: 0 else null,
                 anchor = if (direction == Load.Initial) restoreId else null,
             )
             window = when {
@@ -95,25 +100,27 @@ private fun ConversationWindow(
         read(Load.Initial)
     }
     LaunchedEffect(state.connected) {
-        if (state.connected && (!loaded && error != null || loaded && restoreId == null && savedId == null)) {
-            read(Load.Initial)
-        }
+        if (state.connected && !loaded && error != null) read(Load.Initial)
     }
 
     val current = window
-    val live = state.chat.messagesByConversation[target.id].orEmpty()
-    val rows = remember(current, live, group?.cutoff) {
-        val messages = when {
-            current == null -> live.filter { it.seq > (group?.joinedSeq ?: 0) }.takeLast(40)
-            else -> {
-                val shown = current.messages.mapTo(hashSetOf(), ChatMessage::id)
-                mergeMessageRows(current.messages, live.filter {
-                    it.id in shown || (!current.newer && it.seq > current.latestSeq)
-                })
-            }
+    val live = state.chat.messagesByConversation[target.id].orEmpty().filter { group?.allows(it.seq) != false }
+    val knownTail = maxOf(current?.latestSeq ?: 0, summary?.lastSeq ?: 0, live.lastOrNull()?.seq ?: 0)
+    val loadedTail = current?.messages?.lastOrNull()?.seq ?: 0
+    val newer = current?.newer == true || knownTail > loadedTail
+    LaunchedEffect(state.connected, loaded, loadedTail, knownTail, current?.newer) {
+        if (state.connected && loaded && current?.newer == false && knownTail > loadedTail && !loading && error == null) {
+            read(Load.Newer)
         }
-        messages.filter { group?.allows(it.seq) != false }
     }
+    val rows = remember(current, live, group?.cutoff) {
+        val changed = live.associateBy(ChatMessage::id)
+        current?.messages.orEmpty().filter { group?.allows(it.seq) != false }.map { changed[it.id] ?: it }
+    }
+    val readSeq = summary?.readSeq ?: 0
+    val canReadToTail = current != null && !newer && (
+        !current.older || (rows.firstOrNull()?.seq ?: Long.MAX_VALUE) <= readSeq
+    )
     ConversationPage(
         state = state,
         target = target,
@@ -128,7 +135,8 @@ private fun ConversationWindow(
         paging = ChatPaging(
             messages = rows,
             older = current?.older == true,
-            newer = current?.newer == true,
+            newer = current != null && newer,
+            canReadToTail = canReadToTail,
             loading = loading,
             error = error,
             loadOlder = { scope.launch { read(Load.Older) } },

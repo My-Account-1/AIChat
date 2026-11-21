@@ -1,6 +1,8 @@
 package local.aichat.data
 
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -77,12 +79,10 @@ data class MediaInput(val name: String, val size: Long, val open: () -> InputStr
 class MediaRepository(
     private val accounts: AccountRepository,
     private val directory: File,
+    private val pendingDirectory: File,
     private val remote: RemoteApi,
 ) {
-    fun upload(
-        kind: String, input: MediaInput, id: String = UUID.randomUUID().toString(),
-        uploader: Session = accounts.current(),
-    ): MediaAsset {
+    private fun validate(kind: String, input: MediaInput, uploader: Session) {
         accounts.local.cache(uploader).catalog?.optJSONObject("media_limits")?.let { limits ->
             val limit =
                 limits.optLong(
@@ -98,6 +98,52 @@ class MediaRepository(
                 }
             }
         }
+    }
+
+    /** 先持久化系统选择器或录音的内容，稍后按相同编号上传。 */
+    internal fun stage(session: Session, kind: String, id: String, input: MediaInput): MediaAsset {
+        validate(kind, input, session)
+        val asset = MediaAsset(
+            id = id, kind = kind, name = input.name, mime = "application/octet-stream",
+            size = input.size, durationMs = 0, animated = false, description = "",
+            status = "staged", processing = "", mediaText = "", public = false,
+        )
+        val destination = path(pendingDirectory, session, asset)
+        val partial = File.createTempFile("staging-", ".part", destination.parentFile)
+        try {
+            FileOutputStream(partial).use { output ->
+                val written = input.open().use { source -> source.copyTo(output) }
+                if (written != input.size) throw IOException("附件内容已变化")
+                output.fd.sync()
+            }
+            Files.move(partial.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE)
+        } finally {
+            partial.delete()
+        }
+        return asset
+    }
+
+    internal fun stagedInput(session: Session, asset: MediaAsset): MediaInput {
+        val source = path(pendingDirectory, session, asset)
+        if (!source.isFile) throw ApiException(410, "本机待发附件已不存在")
+        return MediaInput(name = asset.name, size = asset.size, open = source::inputStream)
+    }
+
+    internal fun releaseStaged(session: Session, asset: MediaAsset) {
+        path(pendingDirectory, session, asset).delete()
+    }
+
+    internal fun cleanStaged(session: Session, keep: Set<String>) {
+        folder(pendingDirectory, session).listFiles()?.forEach { file ->
+            if (file.nameWithoutExtension !in keep) file.delete()
+        }
+    }
+
+    fun upload(
+        kind: String, input: MediaInput, id: String = UUID.randomUUID().toString(),
+        uploader: Session = accounts.current(),
+    ): MediaAsset {
+        validate(kind, input, uploader)
         val asset = accounts.authenticated(uploader) { server ->
             MediaAsset.from(remote.upload(uploader, server, id, kind, input))
         }
@@ -108,20 +154,32 @@ class MediaRepository(
     fun stickers(): List<MediaAsset> =
         MediaAsset.list(accounts.command("/v1/stickers", "GET").getJSONArray("stickers"))
 
-    suspend fun file(asset: MediaAsset): File {
-        val session = accounts.session ?: throw ApiException(401, "请重新登录")
+    private fun folder(parent: File, session: Session): File {
         val partition =
             MessageDigest.getInstance("SHA-256")
                 .digest("${session.serverId}:${session.accountId}".toByteArray())
                 .toHexString()
-        val folder = File(directory, partition).apply { mkdirs() }
+        return File(parent, partition).apply { mkdirs() }
+    }
+
+    private fun path(parent: File, session: Session, asset: MediaAsset): File {
         // 系统阅读器也会从 FileProvider 查询类型，文件缓存保留服务器确认的后缀。
-        val suffix = if (asset.kind == "file") "." + asset.name.substringAfterLast('.').lowercase() else ""
-        val destination = File(folder, UUID.fromString(asset.id).toString() + suffix)
-        if (destination.length() == asset.size) return destination
+        val suffix = asset.name.substringAfterLast('.', "").lowercase()
+            .takeIf { it.matches(Regex("[a-z0-9]{1,12}")) } ?: "bin"
+        return File(folder(parent, session), "${UUID.fromString(asset.id)}.$suffix")
+    }
+
+    suspend fun file(asset: MediaAsset): File {
+        val session = accounts.session ?: throw ApiException(401, "请重新登录")
+        if (asset.status == "staged") {
+            stagedInput(session, asset)
+            return path(pendingDirectory, session, asset)
+        }
+        val destination = path(directory, session, asset)
+        if (destination.isFile && destination.length() == asset.size) return destination
         accounts.authenticated(session) { server ->
             remote.download(session, server, asset.id) { source ->
-                val partial = File.createTempFile("download-", ".part", folder)
+                val partial = File.createTempFile("download-", ".part", destination.parentFile)
                 try {
                     partial.outputStream().use { source.copyTo(it) }
                     if (partial.length() != asset.size) throw java.io.IOException("附件下载不完整")

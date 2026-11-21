@@ -108,7 +108,7 @@ internal fun ConversationPage(
     initialScrollOffset: Int = 0,
     highlightedMessageId: String? = null,
     memberProfile: (String, String, Boolean) -> Unit = { _, _, _ -> },
-    paging: ChatPaging? = null,
+    paging: ChatPaging,
 ) {
     val conversationId = target.id
     val group = (target as? ConversationTarget.Group)?.group
@@ -160,6 +160,7 @@ internal fun ConversationPage(
     var actionMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var failedMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var submitting by remember { mutableStateOf(false) }
+    var restoringDraft by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val fieldFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
@@ -171,7 +172,7 @@ internal fun ConversationPage(
             mutableStateOf(TextFieldValue(draft.text, TextRange(draft.text.length)))
         }
     fun edit(value: ChatDraft) {
-        model.draft(conversationId, value)
+        if (!restoringDraft) model.draft(conversationId, value)
     }
 
     LaunchedEffect(draft.text) {
@@ -180,6 +181,7 @@ internal fun ConversationPage(
     }
 
     fun mention(person: MentionOption) {
+        if (restoringDraft) return
         voiceMode = false
         mediaPanel = null
         val current = model.chatDraft(conversationId)
@@ -209,10 +211,10 @@ internal fun ConversationPage(
             focusComposer = false
         }
     }
-    val messages = paging?.messages ?: state.chat.messagesByConversation[conversationId].orEmpty()
+    val messages = paging.messages
     val outbox =
-        remember(state.chat.outbox, conversationId, shared?.active, paging?.newer) {
-            if (shared?.active == false || paging?.newer == true) emptyList()
+        remember(state.chat.outbox, conversationId, shared?.active, paging.newer) {
+            if (shared?.active == false || paging.newer) emptyList()
             else state.chat.outbox.filter { it.conversationId == conversationId }
         }
     val displayed = remember(messages, outbox) { (messages + outbox).asReversed() }
@@ -235,13 +237,13 @@ internal fun ConversationPage(
             displayed.isNotEmpty() && list.layoutInfo.visibleItemsInfo.any { it.index >= displayed.lastIndex - 2 }
         }
     }
-    LaunchedEffect(nearOlder, messages.firstOrNull()?.seq, paging?.older, paging?.loading, paging?.error) {
-        if (paging != null && nearOlder && paging.older && !paging.loading && paging.error == null)
+    LaunchedEffect(nearOlder, messages.firstOrNull()?.seq, paging.older, paging.loading, paging.error) {
+        if (nearOlder && paging.older && !paging.loading && paging.error == null)
             paging.loadOlder()
     }
     val summary = state.chat.conversations.firstOrNull { it.id == conversationId }
     val latest = messages.lastOrNull()?.seq ?: 0L
-    val following = paging?.newer != true && !pendingAnchor && !list.canScrollBackward
+    val following = paging.canReadToTail && !pendingAnchor && bottomVisible
     SideEffect { model.followConversation(conversationId, following) }
     DisposableEffect(conversationId) {
         onDispose { model.followConversation(conversationId, false) }
@@ -250,11 +252,11 @@ internal fun ConversationPage(
     fun locateReference(id: String) {
         val position = messageIndex[id]
         if (position != null) scope.launch { list.scrollToItem(position) }
-        else paging?.locate?.invoke(id)
+        else paging.locate(id)
     }
     val latestPaging by rememberUpdatedState(paging)
-    val publishedIds by rememberUpdatedState(remember(paging?.messages) {
-        paging?.messages.orEmpty().mapTo(hashSetOf(), ChatMessage::id)
+    val publishedIds by rememberUpdatedState(remember(paging.messages) {
+        paging.messages.mapTo(hashSetOf(), ChatMessage::id)
     })
     fun send(asset: MediaAsset? = null) {
         val consumeDraft = asset == null
@@ -276,14 +278,18 @@ internal fun ConversationPage(
                 if (consumeDraft) submitting = false
                 if (saved) {
                     followSentMessage = true
-                    latestPaging?.takeIf { it.newer }?.latest?.invoke()
+                    latestPaging.takeIf { it.newer }?.latest?.invoke()
                 }
             },
         )
     }
     fun upload(kind: String, source: () -> MediaInput, settled: (Boolean) -> Unit = {}) {
-        model.uploadMedia(kind, source, settled = settled) { asset ->
-            send(asset)
+        model.queueMedia(conversationId, membershipId, kind, source) { saved ->
+            settled(saved)
+            if (saved) {
+                followSentMessage = true
+                latestPaging.takeIf { it.newer }?.latest?.invoke()
+            }
         }
     }
     fun togglePanel(next: ComposerPanel) {
@@ -304,8 +310,8 @@ internal fun ConversationPage(
         }
     }
     LaunchedEffect(list, pendingAnchor) {
-        if (!pendingAnchor && paging != null) snapshotFlow {
-            val atLatest = latestPaging?.newer == false && !list.canScrollBackward
+        if (!pendingAnchor) snapshotFlow {
+            val atLatest = !latestPaging.newer && !list.canScrollBackward
             val position = list.layoutInfo.visibleItemsInfo.filter { it.key in publishedIds }
                 .minByOrNull { kotlin.math.abs(it.index - list.firstVisibleItemIndex) }
             when {
@@ -315,7 +321,7 @@ internal fun ConversationPage(
                 else -> position.key as String to 0
             }
         }.collect { position ->
-            if (position != null) latestPaging?.capturePosition?.invoke(position.first, position.second)
+            if (position != null) latestPaging.capturePosition(position.first, position.second)
         }
     }
     var highlight by remember(highlightedMessageId) { mutableStateOf(highlightedMessageId) }
@@ -343,8 +349,8 @@ internal fun ConversationPage(
         }
         latestId = next
     }
-    LaunchedEffect(latest, bottomVisible, pendingAnchor, summary?.readSeq, state.connected, paging?.newer) {
-        if (state.connected && paging?.newer != true && bottomVisible && !pendingAnchor && latest > (summary?.readSeq ?: 0))
+    LaunchedEffect(latest, bottomVisible, pendingAnchor, summary?.readSeq, state.connected, paging.canReadToTail) {
+        if (state.connected && paging.canReadToTail && bottomVisible && !pendingAnchor && latest > (summary?.readSeq ?: 0))
             model.markRead(conversationId, latest)
     }
     Header(
@@ -415,14 +421,19 @@ internal fun ConversationPage(
                 }
             }
         }
-        if (paging?.loading == true) LinearProgressIndicator(Modifier.fillMaxWidth())
-        paging?.error?.let { SettingRow(it, value = "重试", click = paging.retry) }
-        if (paging?.newer == true) Row(
+        if (paging.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        paging.error?.let { SettingRow(it, value = "重试", click = paging.retry) }
+        if (paging.newer) Row(
             Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface),
             horizontalArrangement = Arrangement.End,
         ) {
             TextButton(enabled = !paging.loading, onClick = paging.loadNewer) { Text("较新记录") }
             TextButton(enabled = !paging.loading, onClick = paging.latest) { Text("回到最新") }
+        }
+        if (state.connected && !paging.newer && !paging.canReadToTail && (summary?.unread ?: 0) > 0 &&
+            latest > (summary?.readSeq ?: 0) && bottomVisible && !pendingAnchor
+        ) {
+            TextButton(onClick = { model.markRead(conversationId, latest) }) { Text("标为已读") }
         }
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -467,8 +478,7 @@ internal fun ConversationPage(
                         nudgeName =
                             message.links.nudge?.let { name(it, message.text.removePrefix("拍了拍")) },
                         reference = preview?.let(::quoteText),
-                        onReference = message.links.reference?.takeIf { reference != null || paging != null }
-                            ?.let { id -> ({ locateReference(id) }) },
+                        onReference = message.links.reference?.let { id -> ({ locateReference(id) }) },
                         actions =
                             if (message.status == "sent" && target.state == "active")
                                 ({ actionMessage = message })
@@ -501,7 +511,7 @@ internal fun ConversationPage(
                     )
                 }
             }
-            if (paging?.older == true) item {
+            if (paging.older) item {
                 TextButton(onClick = paging.loadOlder, enabled = !paging.loading) { Text("加载更早消息") }
             }
         }
@@ -512,16 +522,13 @@ internal fun ConversationPage(
             draft.reference?.let { id ->
                 val preview = messageIndex[id]?.let { ReferencePreview.from(displayed[it]) } ?: draft.referencePreview
                 if (preview != null) {
-                    val canLocate = id in messageIndex || paging != null
                     Row(
                         Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer).padding(start = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
                             quoteText(preview),
-                            Modifier.weight(1f).then(
-                                if (canLocate) Modifier.clickable { locateReference(id) } else Modifier
-                            ),
+                            Modifier.weight(1f).clickable { locateReference(id) },
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.bodySmall,
@@ -533,7 +540,7 @@ internal fun ConversationPage(
                 }
             }
             MessageComposer(
-                busy = state.busy,
+                busy = state.busy || restoringDraft,
                 toggleVoice = {
                     keyboard?.hide()
                     focusManager.clearFocus()
@@ -560,7 +567,7 @@ internal fun ConversationPage(
                         }),
                 value = editor,
                 change = { value ->
-                    if (value.text.length <= MessageLimit) {
+                    if (!restoringDraft && value.text.length <= MessageLimit) {
                         editor = value
                         val current = model.chatDraft(conversationId)
                         if (value.text != current.text) {
@@ -615,11 +622,15 @@ internal fun ConversationPage(
             },
             restore = {
                 failedMessage = null
+                restoringDraft = true
                 model.restoreMessageDraft(message) { restored ->
-                    editor = TextFieldValue(restored.text, TextRange(restored.text.length))
-                    voiceMode = false
-                    mediaPanel = null
-                    focusComposer = true
+                    restoringDraft = false
+                    if (restored != null) {
+                        editor = TextFieldValue(restored.text, TextRange(restored.text.length))
+                        voiceMode = false
+                        mediaPanel = null
+                        focusComposer = true
+                    }
                 }
             },
         )

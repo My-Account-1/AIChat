@@ -51,7 +51,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val sharedGroups = SharedGroupRepository(accounts = accounts)
     private val history = ChatHistory(accounts)
     private val memory = MemoryRepository(accounts = accounts)
-    private val media = MediaRepository(accounts, File(application.cacheDir, "attachments"), remote)
+    private val media = MediaRepository(
+        accounts = accounts,
+        directory = File(application.cacheDir, "attachments"),
+        pendingDirectory = File(application.filesDir, "outbox-media"),
+        remote = remote,
+    )
+    private val outbox = ChatOutbox(accounts = accounts, media = media)
     private val moments = MomentsRepository(
         accounts = accounts,
         media = media,
@@ -238,6 +244,39 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun stickerCatalog(): List<MediaAsset> = withContext(Dispatchers.IO) { media.stickers() }
 
     suspend fun assetFile(asset: MediaAsset): File = withContext(Dispatchers.IO) { media.file(asset) }
+
+    fun queueMedia(
+        conversationId: String,
+        membershipId: String?,
+        kind: String,
+        source: () -> MediaInput,
+        settled: (Boolean) -> Unit,
+    ) {
+        val session = accounts.session
+        if (session == null) {
+            settled(false)
+            return
+        }
+        localWrites.trySend {
+            var saved = false
+            try {
+                withContext(Dispatchers.IO) {
+                    outbox.enqueueMedia(session, conversationId, membershipId, kind, source())
+                }
+                saved = true
+                refresh()
+            } catch (error: IllegalArgumentException) {
+                if (accounts.session === session) showError(error.message ?: "无法读取附件")
+            } catch (_: IOException) {
+                if (accounts.session === session) showError("附件未存入发件箱，请重试")
+            } catch (_: SQLiteException) {
+                if (accounts.session === session) showError("附件未存入发件箱，请重试")
+            } finally {
+                settled(saved)
+            }
+            if (saved) flushMessages()
+        }
+    }
 
     private suspend fun failed(
         error: Exception,
@@ -498,17 +537,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun restoreMessageDraft(message: ChatMessage, restored: (ChatDraft) -> Unit) {
-        val session = accounts.session ?: return
+    fun restoreMessageDraft(message: ChatMessage, restored: (ChatDraft?) -> Unit) {
+        val session = accounts.session
+        if (session == null) {
+            restored(null)
+            return
+        }
         val expected = chatDraft(message.conversationId)
         localWrites.trySend {
             if (chatDraft(message.conversationId) != expected) {
                 showError("草稿已更改，请重新选择恢复")
+                restored(null)
                 return@trySend
             }
-            val draft = withContext(Dispatchers.IO) { accounts.local.restoreDraft(session, message) }
-            refresh()
-            if (draft != null && accounts.session === session && chatDraft(message.conversationId) == draft) restored(draft)
+            var draft: ChatDraft? = null
+            try {
+                draft = withContext(Dispatchers.IO) {
+                    accounts.local.restoreDraft(session, message, expected.updatedAt.takeUnless { expected.isEmpty })
+                }
+                refresh()
+            } finally {
+                restored(draft?.takeIf { accounts.session === session && chatDraft(message.conversationId) == it })
+            }
         }
     }
 
@@ -525,7 +575,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 try {
                     while (foreground && accounts.session === session) {
                         try {
-                            val wait = withContext(Dispatchers.IO) { chats.flushOutbox(session) }
+                            val wait = withContext(Dispatchers.IO) { outbox.flush(session) }
                             refresh()
                             if (wait == null) break
                             withTimeoutOrNull(wait) { outboxWake.receive() }

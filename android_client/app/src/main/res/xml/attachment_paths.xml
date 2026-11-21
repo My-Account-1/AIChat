@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="attachments" path="attachments/" />
+    <files-path name="pending_attachments" path="outbox-media/" />
     <cache-path name="captures" path="captures/" />
 </paths>

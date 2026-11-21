@@ -154,27 +154,36 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
 
     fun pullEvents(current: Session = current()) = synchronized(eventsLock) {
         var cursor = local.cursor(current)
-        if (cursor == 0L) {
-            val snapshot = command(session = current, path = "/v1/snapshot", method = "GET")
-            applyPage(current, snapshot)
-            cursor = snapshot.getLong("cursor")
+        fun snapshot(): Long {
+            val page = command(session = current, path = "/v1/snapshot", method = "GET")
+            applyPage(current, page, replace = true)
+            return page.getLong("cursor")
         }
-        do {
-            val page =
+        if (cursor == 0L) {
+            cursor = snapshot()
+        }
+        while (true) {
+            val page = try {
                 command(
                     session = current,
                     path = "/v1/sync?after=$cursor",
                     method = "GET",
                 )
+            } catch (error: ApiException) {
+                if (error.code != "snapshot_required") throw error
+                cursor = snapshot()
+                continue
+            }
             applyPage(current, page)
             cursor = page.getLong("cursor")
-        } while (page.getBoolean("has_more"))
+            if (!page.getBoolean("has_more")) break
+        }
     }
 
     @Synchronized
-    private fun applyPage(expected: Session, page: JSONObject) {
+    private fun applyPage(expected: Session, page: JSONObject, replace: Boolean = false) {
         requireCurrent(expected)
-        local.applyPage(expected, page)
+        local.applyPage(expected, page, replace)
     }
 
     /** 写操作已获确认，实时连接仍会补收暂时取不到的事件。 */

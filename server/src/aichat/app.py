@@ -76,6 +76,8 @@ def create_app(
         activity = activity,
     )
     signals = LiveSignals()
+    sync = SyncLog(database = database, page_size = actual.server.sync_page_size,
+                  retention_days = actual.server.sync_retention_days)
     client = completion_client or httpx.AsyncClient(timeout = actual.chat.request_timeout_seconds)
     media_http = media_client or httpx.AsyncClient(timeout = 180)
     retrieval_http = retrieval_client or httpx.AsyncClient()
@@ -117,6 +119,7 @@ def create_app(
             ('index', index.serve, True),
             ('moment_index', memories.moments.serve, True),
             ('assets', assets.serve, False),
+            ('sync_retention', sync.serve, False),
         )
         if processing.annotation_model is not None:
             loops += (('sticker_label', partial(processing.serve, model = processing.annotation_model), True),)
@@ -162,7 +165,7 @@ def create_app(
         assets = assets,
         memory = memories,
         moments = moment_store,
-        sync = SyncLog(database = database, page_size = actual.server.sync_page_size),
+        sync = sync,
         signals = signals,
         proof = SessionProof(accounts = account_module, server_id = database.server_id),
     )

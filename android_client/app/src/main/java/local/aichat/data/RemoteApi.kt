@@ -34,7 +34,6 @@ class RemoteApi {
     private val client =
         OkHttpClient.Builder()
             .followRedirects(false)
-            .retryOnConnectionFailure(false)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .callTimeout(40, TimeUnit.SECONDS)
