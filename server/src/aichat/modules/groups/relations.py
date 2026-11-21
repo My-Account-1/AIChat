@@ -12,7 +12,7 @@ from aichat.config import Settings
 from aichat.modules.accounts import AccountError
 from aichat.modules.memory.scope import invalidate_memory
 from aichat.modules.moments.access import freeze_on_loss
-from aichat.modules.activity.schedule import cancel_wakes
+from aichat.modules.activity.schedule import ActivitySchedule, cancel_wakes
 from aichat.modules.sync import emit
 from aichat.storage.groups import GroupBoundary, GroupInput, GroupMember, GroupName, GroupRoom
 from aichat.storage.shared_groups import SharedMember
@@ -193,10 +193,11 @@ def remove_revoked(*, session: Session, role: Role) -> None:
 class Groups:
     """只有拥有会话的用户可以调整群资料与成员。"""
 
-    def __init__(self, *, chat: 'ChatStore', settings: Settings):
+    def __init__(self, *, chat: 'ChatStore', settings: Settings, activity: ActivitySchedule):
         self.chat = chat
         self.database = chat.database
         self.settings = settings
+        self.activity = activity
 
     def _room(self, *, session: Session, account_id: str, group_id: str) -> GroupRoom:
         room = session.scalar(
@@ -273,14 +274,11 @@ class Groups:
                 self._name(
                     session = session, group_id = group_id, person = account_id, name = user_nickname
                 )
-            if allow_autonomy is not None:
+            if allow_autonomy is not None and room.allow_autonomy != allow_autonomy:
                 room.allow_autonomy = allow_autonomy
-                if not allow_autonomy:
-                    cancel_wakes(session = session, conversation_id = room.id, group_default = True)
-                else:
-                    session.execute(statement = update(ReplyTask).where(
-                        ReplyTask.conversation_id == room.id, ReplyTask.status == 'queued',
-                    ).values(claim_after = 0))
+                self.activity.group_autonomy_changed(
+                    session = session, group_id = room.id, enabled = allow_autonomy,
+                )
             return emit_group(session = session, room = room, account_id = account_id)
 
     def set_members(self, *, account_id: str, group_id: str, role_ids: set[str]) -> dict:

@@ -9,14 +9,14 @@ from datetime import datetime, timezone
 from threading import BoundedSemaphore
 from uuid import uuid4
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 
 from aichat.storage.shared_groups import SharedAvatar
 from aichat.config import ServerOptions
 from aichat.storage.database import Database
 from aichat.modules.sync import emit
-from aichat.storage.tables import Account, DeviceSession
+from aichat.storage.tables import Account, DeviceSession, ReplyTask
 
 
 class AccountError(Exception):
@@ -157,6 +157,12 @@ class Accounts:
         """只写入此次提交字段，保留其他设备修改的字段。"""
         with self.database.session(write = True) as session:
             account = session.get(entity = Account, ident = account_id)
+            if changes.get('timezone', account.timezone) != account.timezone:
+                session.execute(statement = update(ReplyTask).where(
+                    ReplyTask.account_id == account_id,
+                    ReplyTask.status == 'queued',
+                    ReplyTask.quiet_gate.is_not(None),
+                ).values(claim_after = 0))
             for name, value in changes.items():
                 setattr(account, name, value)
             if 'avatar' in changes:

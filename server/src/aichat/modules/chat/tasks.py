@@ -87,6 +87,7 @@ class ReplyStore:
             self.activity.recover(session = session, now = time.time())
 
     def ready(self) -> list[ReplyTask]:
+        now = time.time()
         priority = (
             select(func.min(GroupInput.priority))
             .where(
@@ -123,8 +124,10 @@ class ReplyStore:
             return list(
                 session.scalars(
                     statement = select(ReplyTask)
-                    .where(ReplyTask.status == 'queued', or_(
-                        ReplyTask.claim_after <= time.time(), ReplyTask.manual_retry.is_(True),
+                    .where(ReplyTask.status == 'queued',
+                        or_(ReplyTask.scene.is_(None), ReplyTask.scene != 'moments', ReplyTask.activity_after <= now),
+                        or_(
+                        ReplyTask.claim_after <= now, ReplyTask.manual_retry.is_(True),
                         private_input, group_input, moment_input,
                     ))
                     .order_by(

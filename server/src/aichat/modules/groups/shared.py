@@ -9,7 +9,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from aichat.modules.accounts import AccountError
-from aichat.modules.activity.schedule import cancel_wakes
+from aichat.modules.activity.schedule import ActivitySchedule, cancel_wakes
 from aichat.modules.chat.access import shared_roster
 from aichat.modules.chat.conversations import ChatStore, now_text
 from aichat.modules.groups.relations import enter, last_sequence, leave, members
@@ -25,11 +25,14 @@ from aichat.storage.tables import Conversation, ConversationKind, Role
 class SharedGroups:
     """一次写事务完成群状态、成员授权、归档和相应账号投影。"""
 
-    def __init__(self, *, chat: ChatStore, confirmation_seconds: float, max_roles: int) -> None:
+    def __init__(
+        self, *, chat: ChatStore, confirmation_seconds: float, max_roles: int, activity: ActivitySchedule,
+    ) -> None:
         self.chat = chat
         self.database = chat.database
         self.confirmation_seconds = confirmation_seconds
         self.max_roles = max_roles
+        self.activity = activity
 
     def _access(self, *, session: Session, group_id: str, account_id: str) -> tuple[SharedRoom, SharedMember]:
         member = session.get(entity = SharedMember, ident = (group_id, account_id))
@@ -250,10 +253,11 @@ class SharedGroups:
                     if row.allow_personal_memory != allow_personal_memory:
                         invalidate_memory(session = session, role = role)
                     row.allow_personal_memory = allow_personal_memory
-                if allow_autonomy is not None:
+                if allow_autonomy is not None and row.allow_autonomy != allow_autonomy:
                     row.allow_autonomy = allow_autonomy
-                    if not allow_autonomy:
-                        cancel_wakes(session = session, conversation_id = group_id, role_id = role_id)
+                    self.activity.group_autonomy_changed(
+                        session = session, group_id = group_id, role_id = role_id, enabled = allow_autonomy,
+                    )
             recipients = self._publish(
                 session = session, room = room, summaries = remove,
                 only = actor if not remove and nickname is None else None,
@@ -348,9 +352,11 @@ class SharedGroups:
                 self._record_name(session = session, room = room, identity = account_id, nickname = nickname)
             if allow_autonomy is not None:
                 self._owner(room = room, member = member)
-                room.group.allow_autonomy = allow_autonomy
-                if not allow_autonomy:
-                    cancel_wakes(session = session, conversation_id = group_id, group_default = True)
+                if room.group.allow_autonomy != allow_autonomy:
+                    room.group.allow_autonomy = allow_autonomy
+                    self.activity.group_autonomy_changed(
+                        session = session, group_id = group_id, enabled = allow_autonomy,
+                    )
             recipients = self._publish(session = session, room = room)
             return self._current(session = session, room = room, member = member), recipients
 

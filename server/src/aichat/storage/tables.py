@@ -171,7 +171,7 @@ class ReplyTask(Base):
     conversation_id: Mapped[str | None] = mapped_column(ForeignKey('conversations.id'))
     status: Mapped[str]
     created_at: Mapped[float]
-    config_snapshot: Mapped[dict | None] = mapped_column(JSON)
+    config_snapshot: Mapped[dict | None] = mapped_column(JSON(none_as_null = True))
     generation: Mapped[int] = mapped_column(default = 0)
     input_until: Mapped[int] = mapped_column(default = 0)
     observed_until: Mapped[int] = mapped_column(default = 0)

@@ -5,6 +5,7 @@ import json
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from math import isfinite
 from typing import Literal
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -169,6 +170,7 @@ class MomentActivity:
                     elif opened.activity_kind != kind:
                         opened.activity_kind = kind
                         opened.quiet_gate = None
+                        opened.claim_after = 0
                 elif kind is not None:
                     session.add(instance = ReplyTask(
                         id = str(uuid4()),
@@ -212,11 +214,14 @@ class MomentActivity:
                         task.status = 'paused'
                         return False
                     direct = False
-                if not direct and self.schedule.eligibility_at(
-                    session = session, task = task, role_config = role.config,
-                    preferred_at = now, continuing = kind == 'event' or bool(clock and clock.explicit), now = now,
-                ) > now:
-                    return False
+                if not direct:
+                    eligible_at = self.schedule.eligibility_at(
+                        session = session, task = task, role_config = role.config,
+                        preferred_at = now, continuing = kind == 'event' or bool(clock and clock.explicit), now = now,
+                    )
+                    if eligible_at > now:
+                        task.claim_after = eligible_at if isfinite(eligible_at) else None
+                        return False
                 user = session.get(entity = Account, ident = task.account_id)
                 task.autonomous = not direct
                 task.config_snapshot = {
@@ -226,6 +231,7 @@ class MomentActivity:
                     'focus_ids': clock.focus_ids if clock is not None else [],
                 }
             task.status = 'preparing'
+            task.claim_after = 0
             return True
 
     def _context(self, *, task: ReplyTask) -> MomentInput:

@@ -83,6 +83,22 @@ class ActivitySchedule:
             self.options.resume_max_seconds - self.options.resume_min_seconds
         )
 
+    def group_autonomy_changed(
+        self, *, session: Session, group_id: str, enabled: bool, role_id: str | None = None,
+    ) -> None:
+        """取消尚未启动的预约，待处理的新输入仍按当前规则认领。"""
+        queued = select(ReplyTask).where(
+            ReplyTask.conversation_id == group_id,
+            ReplyTask.status == 'queued', ReplyTask.config_snapshot.is_(None),
+        )
+        if role_id is not None:
+            queued = queued.where(ReplyTask.role_id == role_id)
+        if not enabled:
+            cancel_wakes(session = session, conversation_id = group_id, role_id = role_id)
+        now = time.time()
+        for task in session.scalars(statement = queued):
+            task.claim_after = now + self.spread(key = task.id) if enabled else 0
+
     def _last_user(self, *, session: Session, conversation_id: str) -> Message | None:
         return session.scalar(
             statement = select(Message)
@@ -343,6 +359,9 @@ class ActivitySchedule:
             task.autonomous = False if task.autonomous is None else task.autonomous
             task.scene = scene
             return True
+        if task.config_snapshot is not None:
+            task.claim_after = task.activity_after
+            return task.activity_after <= now
         if wake and wake.status != 'scheduled':
             task.wake_id = None
             wake = None
@@ -351,13 +370,14 @@ class ActivitySchedule:
             return False
         if room:
             member = session.get(entity = GroupMember, ident = (room.id, role.id))
-            if not (room.allow_autonomy and member.allow_autonomy) and task.config_snapshot is None:
-                if room.shared:
-                    task.status = 'paused'
-                    if wake and wake.role_id is None and wake.status == 'scheduled':
-                        self._advance_probe(wake = wake, now = now, spoke = False)
-                else:
+            if not (room.allow_autonomy and member.allow_autonomy):
+                if wake and wake.role_id is None:
+                    self._advance_probe(wake = wake, now = now, spoke = False)
+                    task.wake_id = None
+                if inputs:
                     task.claim_after = None
+                else:
+                    task.status = 'paused'
                 return False
         kind = wake.decision['kind'] if wake else ''
         if wake and room and kind == 'group_default':
@@ -387,8 +407,7 @@ class ActivitySchedule:
                 task.claim_after = due
             return False
         continued = (
-            task.config_snapshot is not None
-            or kind in ('continue', 'wait')
+            kind in ('continue', 'wait')
             or any(priority == 1 for _, priority in inputs)
         )
         task.scene = scene
@@ -476,12 +495,17 @@ class ActivitySchedule:
         if scene == 'group':
             room = session.get(entity = GroupRoom, ident = task.conversation_id)
             member = session.get(entity = GroupMember, ident = (room.id, task.role_id))
-            if room.shared and not (room.allow_autonomy and member.allow_autonomy):
+            if not (room.allow_autonomy and member.allow_autonomy):
                 return
         kind = decision['kind']
-        when = now + decision['delay_seconds'] if kind != 'end' and decision.get('delay_seconds') else None
-        if scene == 'private' and kind == 'end' and task.config_snapshot['role'].get('proactive_private'):
+        if scene == 'private' and not (kind == 'wait' and decision.get('delay_seconds') is None):
+            role = session.get(entity = Role, ident = task.role_id)
             unanswered = self._unanswered(session = session, conversation_id = task.conversation_id)
+            setting = 'unanswered_followup' if unanswered and kind in ('continue', 'wait') else 'proactive_private'
+            if not role.config.get(setting):
+                return
+        when = now + decision['delay_seconds'] if kind != 'end' and decision.get('delay_seconds') else None
+        if scene == 'private' and kind == 'end':
             when = now + self.interval(scene = scene, unanswered = unanswered)
             decision = {'kind': 'private_default'}
         if scene == 'private' or when is not None:

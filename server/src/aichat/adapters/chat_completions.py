@@ -57,6 +57,43 @@ def estimate_cost(*, model: ModelService, usage: dict) -> Decimal:
     )
 
 
+def _cost(model: ModelService, usage: object) -> str | None:
+    """用量缺失或格式异常时保留未知估价。"""
+    if not isinstance(usage, dict) or not usage:
+        return None
+    try:
+        cost = estimate_cost(model = model, usage = usage)
+    except (TypeError, ValueError, AttributeError, ArithmeticError):
+        return None
+    return str(cost) if cost.is_finite() and cost >= 0 else None
+
+
+def _message(payload: dict) -> dict:
+    """在适配器内核对 Chat Completions 的成功响应。"""
+    choices = payload.get('choices')
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ModelFailure('模型未返回完整内容')
+    choice = choices[0]
+    message = choice.get('message')
+    if not isinstance(message, dict) or choice.get('finish_reason') in ('length', 'content_filter'):
+        raise ModelFailure('模型未返回完整内容')
+    calls = message.get('tool_calls')
+    content = message.get('content')
+    if calls is not None and not isinstance(calls, list):
+        raise ModelFailure('模型返回的工具调用格式无效')
+    if (content is not None and not isinstance(content, str)) or (content is None and not calls):
+        raise ModelFailure('模型未返回完整内容')
+    if calls and any(
+        not isinstance(call, dict) or not isinstance(call.get('id'), str)
+        or not isinstance(call.get('function'), dict)
+        or not isinstance(call['function'].get('name'), str)
+        or not isinstance(call['function'].get('arguments'), str)
+        for call in calls
+    ):
+        raise ModelFailure('模型返回的工具调用格式无效')
+    return message | {'tool_calls': calls or []}
+
+
 class CompletionGateway:
     """完整保存原始消息与用量，密钥仅用于 HTTP 请求头。"""
 
@@ -126,6 +163,8 @@ class CompletionGateway:
             )
             await check_response(response = response)
             payload = response.json()
+            if not isinstance(payload, dict):
+                raise ValueError('模型响应需要 JSON 对象')
         except (httpx.HTTPError, ValueError, CredentialFailure) as error:
             with self.database.session(write = True) as session:
                 call = session.get(entity = type(record), ident = call_id)
@@ -134,15 +173,22 @@ class CompletionGateway:
             if isinstance(error, CredentialFailure):
                 raise
             raise ModelFailure('模型服务暂未完成请求') from error
-        usage = payload.get('usage')
+        error = None
+        try:
+            message = _message(payload)
+        except ModelFailure as failure:
+            error = failure
+        raw_usage = payload.get('usage')
+        usage = raw_usage if isinstance(raw_usage, dict) else None
+        cost = _cost(model, usage)
         with self.database.session(write = True) as session:
             call = session.get(entity = type(record), ident = call_id)
             if isinstance(call, ModelCall):
                 call.response = payload
             call.usage = usage
-            call.status = 'completed'
-            call.estimated_cost = str(estimate_cost(model = model, usage = usage)) if usage else None
-        choices = payload.get('choices', [])
-        if not choices or choices[0].get('finish_reason') in ('length', 'content_filter'):
-            raise ModelFailure('模型未返回完整内容')
-        return choices[0]['message']
+            call.status = 'failed' if error else 'completed'
+            call.error = 'invalid_response' if error else None
+            call.estimated_cost = cost
+        if error:
+            raise error
+        return message

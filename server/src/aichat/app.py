@@ -137,6 +137,7 @@ def create_app(
 
     shared = SharedGroups(
         chat = chat, confirmation_seconds = actual.chat.revocation_wait_seconds, max_roles = actual.groups.max_members,
+        activity = activity,
     )
     app = FastAPI(title = 'AIChat', version = version('aichat-server'), lifespan = lifespan)
 
@@ -155,7 +156,7 @@ def create_app(
             database = database, settings = actual, credentials = credentials, chat = chat, shared_groups = shared,
         ),
         chat = chat,
-        groups = Groups(chat = chat, settings = actual),
+        groups = Groups(chat = chat, settings = actual, activity = activity),
         shared_groups = shared,
         contacts = HumanContacts(chat = chat),
         assets = assets,

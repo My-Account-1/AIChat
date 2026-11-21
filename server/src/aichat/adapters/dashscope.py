@@ -69,8 +69,10 @@ class DashScope:
             )
             await check_response(response = response)
             payload = response.json()
+            if not isinstance(payload, dict) or not isinstance(payload.get('output'), dict):
+                raise ValueError('语义响应缺少输出对象')
             output = payload['output']
-        except (httpx.HTTPError, ValueError, KeyError, CredentialFailure) as error:
+        except (httpx.HTTPError, ValueError, CredentialFailure) as error:
             with self.database.session(write = True) as session:
                 call = session.get(entity = RetrievalCall, ident = call_id)
                 call.status = 'uncertain' if isinstance(error, httpx.TransportError) else 'failed'
@@ -80,9 +82,12 @@ class DashScope:
         with self.database.session(write = True) as session:
             call = session.get(entity = RetrievalCall, ident = call_id)
             call.status = 'completed'
-            call.usage = payload.get('usage')
-            if call.usage and 'total_tokens' in call.usage:
-                call.estimated_cost = str(Decimal(call.usage['total_tokens']) * unit_price / 1000000)
+            usage = payload.get('usage')
+            if isinstance(usage, dict):
+                call.usage = usage
+                tokens = usage.get('total_tokens')
+                if type(tokens) is int and tokens >= 0:
+                    call.estimated_cost = str(Decimal(tokens) * unit_price / 1000000)
         return output
 
     async def embed(
