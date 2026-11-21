@@ -53,7 +53,6 @@ async def publish(body: NewPost, account_id: CurrentAccount, service: ApiService
         text = body.text, images = list(dict.fromkeys(map(str, body.image_ids))),
         audience = sorted(map(str, body.audience)) if body.audience is not None else None,
     )
-    service.signals.notify(account_id = account_id)
     return value
 
 
@@ -61,7 +60,6 @@ async def publish(body: NewPost, account_id: CurrentAccount, service: ApiService
 async def like(post_id: UUID, body: Like, account_id: CurrentAccount, service: ApiServices):
     value = await run_in_threadpool(service.moments.user_like,
         account_id = account_id, post_id = str(post_id), liked = body.liked)
-    service.signals.notify(account_id = account_id)
     return value
 
 
@@ -77,5 +75,4 @@ async def comment(post_id: UUID, body: NewComment, account_id: CurrentAccount, s
         comment_id = str(body.id), reply_to = str(body.reply_to_comment_id) if body.reply_to_comment_id else None,
         mentions = sorted(map(str, body.mentioned_ids)),
     )
-    service.signals.notify(account_id = account_id)
     return value

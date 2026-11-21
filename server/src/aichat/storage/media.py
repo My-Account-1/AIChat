@@ -18,6 +18,7 @@ class Asset(Base):
     size: Mapped[int]
     digest: Mapped[str]
     duration_ms: Mapped[int | None]
+    transcript_source: Mapped[str | None]
     animated: Mapped[bool] = mapped_column(default = False)
     description: Mapped[str] = mapped_column(default = '')
     tags: Mapped[list] = mapped_column(JSON, default = list)

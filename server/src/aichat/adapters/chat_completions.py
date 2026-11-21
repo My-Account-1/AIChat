@@ -38,22 +38,35 @@ def preparation_tools(
     return local_tools
 
 
+def _counter(value: object) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError('供应商计数必须为非负整数')
+    return value
+
+
 def estimate_cost(*, model: ModelService, usage: dict) -> Decimal:
     """使用计费次数，不把搜索结果块数当作搜索费用。"""
-    cached = usage.get('prompt_cache_hit_tokens')
-    if cached is None:
-        cached = (usage.get('prompt_tokens_details') or {}).get('cached_tokens') or 0
-    missed = usage.get('prompt_cache_miss_tokens')
-    if missed is None:
-        missed = (usage.get('prompt_tokens') or 0) - cached
-    tools = usage.get('server_tool_use') or {}
+    details = usage.get('prompt_tokens_details', {})
+    cached = _counter(usage.get('prompt_cache_hit_tokens', details.get('cached_tokens', 0)))
+    if 'prompt_cache_miss_tokens' in usage:
+        if 'prompt_cache_hit_tokens' not in usage and 'cached_tokens' not in details and 'prompt_tokens' not in usage:
+            raise ValueError('供应商未返回完整输入用量')
+        missed = _counter(usage['prompt_cache_miss_tokens'])
+        if 'prompt_tokens' in usage and _counter(usage['prompt_tokens']) != missed + cached:
+            raise ValueError('供应商输入用量不一致')
+    else:
+        missed = _counter(_counter(usage['prompt_tokens']) - cached)
+    output = _counter(usage['completion_tokens'])
+    if 'total_tokens' in usage:
+        _counter(usage['total_tokens'])
+    tools = usage.get('server_tool_use', {})
     return (
         Decimal(missed) * model.price.input_per_million / 1000000
         + Decimal(cached) * model.price.cached_input_per_million / 1000000
-        + Decimal(usage.get('completion_tokens') or 0) * model.price.output_per_million / 1000000
-        + Decimal((tools.get('tool_search') or 0) + (tools.get('tool_image_search') or 0))
+        + Decimal(output) * model.price.output_per_million / 1000000
+        + Decimal(_counter(tools.get('tool_search', 0)) + _counter(tools.get('tool_image_search', 0)))
         * model.price.search_per_request
-        + Decimal(tools.get('tool_fetch') or 0) * model.price.fetch_per_request
+        + Decimal(_counter(tools.get('tool_fetch', 0))) * model.price.fetch_per_request
     )
 
 
@@ -63,7 +76,7 @@ def _cost(model: ModelService, usage: object) -> str | None:
         return None
     try:
         cost = estimate_cost(model = model, usage = usage)
-    except (TypeError, ValueError, AttributeError, ArithmeticError):
+    except (TypeError, ValueError, KeyError, AttributeError, ArithmeticError):
         return None
     return str(cost) if cost.is_finite() and cost >= 0 else None
 

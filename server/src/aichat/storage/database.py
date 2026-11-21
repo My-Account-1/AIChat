@@ -1,5 +1,6 @@
 """SQLAlchemy 会话、SQLite 事务及服务器身份。"""
 
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from unicodedata import normalize
@@ -24,6 +25,7 @@ class Database:
     def __init__(self, *, directory: Path) -> None:
         directory.mkdir(parents = True, exist_ok = True)
         self.path = directory / 'aichat.db'
+        self.on_sync_commit: Callable[[set[str]], None] | None = None
         self.engine = create_engine(
             url = 'sqlite:///' + self.path.as_posix(),
             connect_args = {'check_same_thread': False, 'timeout': 10},
@@ -103,3 +105,6 @@ class Database:
             with session.begin():
                 session.connection(execution_options = {'sqlite_write': write})
                 yield session
+            recipients = session.info.get('sync_recipients')
+            if recipients and self.on_sync_commit is not None:
+                self.on_sync_commit(recipients)

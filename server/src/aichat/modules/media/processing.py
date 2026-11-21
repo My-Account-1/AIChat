@@ -27,7 +27,7 @@ from aichat.modules.chat.access import message_audience
 from aichat.modules.chat.messages import message_payloads
 from aichat.modules.media.assets import Assets, sticker_event
 from aichat.modules.memory.text import HAN, terms
-from aichat.modules.sync import LiveSignals, emit
+from aichat.modules.sync import emit
 from aichat.storage.media import Asset, IndexDirty, MediaCall, MediaNote, MessageAsset
 from aichat.storage.tables import Conversation, ConversationKind, Message
 
@@ -71,7 +71,6 @@ class MediaProcessor:
         gateway: MediaGateway,
         credentials: Credentials,
         completions: CompletionGateway,
-        signals: LiveSignals,
     ):
         self.assets = assets
         self.database = assets.database
@@ -82,7 +81,6 @@ class MediaProcessor:
         self.gateway = gateway
         self.credentials = credentials
         self.completions = completions
-        self.signals = signals
         self.stt = {service.id: service for service in self.options.speech_to_text}
         self.tts = {service.id: service for service in self.options.text_to_speech}
         self.locks = [asyncio.Lock() for _ in range(32)]
@@ -131,7 +129,7 @@ class MediaProcessor:
                 call.usage = result['usage']
                 call.estimated_cost = str(result['cost']) if result['cost'] is not None else None
 
-    def _changed(self, *, session, asset_id: str, index: bool) -> set[str]:
+    def _changed(self, *, session, asset_id: str, index: bool) -> None:
         rows = list(
             session.scalars(
                 statement = select(Message)
@@ -166,15 +164,12 @@ class MediaProcessor:
         payloads = message_payloads(session = session, rows = personal) + message_payloads(
             session = session, rows = stickers, include_notes = False,
         )
-        accounts = set()
         for row, payload in zip(personal + stickers, payloads, strict = True):
             for account_id in message_audience(session = session, message = row):
-                accounts.add(account_id)
                 emit(
                     session = session, account_id = account_id, kind = 'message.upsert',
                     entity_id = row.id, payload = payload,
                 )
-        return accounts
 
     def note(self, *, asset_id: str, source: str, status: str, text: str = '') -> None:
         with self.database.session(write = True) as session:
@@ -191,12 +186,16 @@ class MediaProcessor:
                     updated_at = time.time(),
                 )
             )
+            if source.startswith('stt:'):
+                asset = session.get(entity = Asset, ident = asset_id)
+                if asset.transcript_source is None and status == 'ready' and text:
+                    asset.transcript_source = source
+                if asset.transcript_source not in (None, source):
+                    return
             session.flush()
-            accounts = self._changed(
+            self._changed(
                 session = session, asset_id = asset_id, index = status == 'ready' and bool(text)
             )
-        for account_id in accounts:
-            self.signals.notify(account_id = account_id)
 
     async def transcript(
         self, *, task_id: str, account_id: str, asset: dict, service_id: str, requested: bool
@@ -507,11 +506,8 @@ class MediaProcessor:
                 note.status = 'failed'
                 note.updated_at = time.time()
             session.flush()
-            accounts = set()
             for asset_id in {note.asset_id for note in pending}:
-                accounts.update(self._changed(session = session, asset_id = asset_id, index = False))
-        for account_id in accounts:
-            self.signals.notify(account_id = account_id)
+                self._changed(session = session, asset_id = asset_id, index = False)
 
     async def serve(self, *, model: ModelService) -> None:
         """轮询已经启用的表情标注工作。"""
@@ -571,8 +567,4 @@ class MediaProcessor:
             stored = session.get(entity = Asset, ident = asset.id)
             stored.description, stored.tags, stored.status = description, tags, status
             sticker_event(session = session, asset = stored)
-            accounts = self._changed(session = session, asset_id = asset.id, index = status == 'ready')
-        if asset.owner_id is not None:
-            accounts.add(asset.owner_id)
-        for account_id in accounts:
-            self.signals.notify(account_id = account_id)
+            self._changed(session = session, asset_id = asset.id, index = status == 'ready')

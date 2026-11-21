@@ -120,6 +120,7 @@ class ActivitySchedule:
     def _new_wake(
         self, *, session: Session, conversation_id: str, account_id: str, decision: dict,
         when: float | None, role_id: str | None = None, source_task: str | None = None,
+        intent_revision: int | None = None,
     ) -> None:
         session.add(
             instance = Appointment(
@@ -129,6 +130,7 @@ class ActivitySchedule:
                 role_id = role_id,
                 task_id = source_task,
                 decision = decision,
+                intent_revision = intent_revision,
                 due_at = when,
                 status = 'scheduled' if when is not None else 'waiting' if decision['kind'] == 'wait' else 'done',
             ),
@@ -149,6 +151,7 @@ class ActivitySchedule:
                 session = session, conversation_id = conversation_id, account_id = task.account_id,
                 decision = {'kind': 'moment_chat', 'intent': intent},
                 when = time.time(), role_id = role.id, source_task = task.id,
+                intent_revision = role.memory_revision,
             )
 
     def recover(self, *, session: Session, now: float) -> None:
@@ -241,11 +244,12 @@ class ActivitySchedule:
                 when = now + self.interval(scene = 'group') + self.spread(key = room.id),
             )
 
-    def pump(self, *, now: float) -> None:
+    def pump(self, *, now: float, busy_roles: set[str] | None = None) -> None:
         """群检查一次只将一个候选交给执行器。"""
         if now < self.next_scan:
             return
         self.next_scan = now + self.options.scan_seconds
+        unavailable = set(busy_roles or ())
         with self.database.session(write = True) as session:
             self._seed_defaults(session = session, now = now)
             due = list(session.scalars(
@@ -256,9 +260,29 @@ class ActivitySchedule:
             ))
             for wake in due:
                 active = self._active(conversation_id = wake.conversation_id)
-                if session.scalar(statement = active.where(ReplyTask.wake_id == wake.id).limit(1)):
-                    continue
-                role_id = wake.role_id if wake.role_id else self._probe(session = session, wake = wake, now = now)
+                pending = session.scalar(statement = select(ReplyTask).where(
+                    ReplyTask.conversation_id == wake.conversation_id,
+                    ReplyTask.wake_id == wake.id,
+                    ReplyTask.status.in_(OPEN_REPLY_STATES),
+                ).limit(1))
+                if pending is not None:
+                    if (
+                        wake.role_id is not None or pending.status != 'queued'
+                        or pending.config_snapshot is not None or pending.role_id not in unavailable
+                    ):
+                        continue
+                    group_input = session.scalar(statement = select(GroupInput.message_id).where(
+                        GroupInput.group_id == wake.conversation_id, GroupInput.role_id == pending.role_id,
+                        GroupInput.handled_by.is_(None),
+                    ).limit(1))
+                    pending.wake_id = None
+                    if group_input is not None:
+                        continue
+                    pending.status = 'paused'
+                    session.flush()
+                role_id = wake.role_id if wake.role_id else self._probe(
+                    session = session, wake = wake, now = now, unavailable = unavailable,
+                )
                 if role_id is None or session.scalar(statement = active.where(ReplyTask.role_id == role_id).limit(1)):
                     continue
                 session.add(
@@ -270,8 +294,10 @@ class ActivitySchedule:
                     ),
                 )
                 session.flush()
+                if wake.role_id is None:
+                    unavailable.add(role_id)
 
-    def _probe(self, *, session: Session, wake: Appointment, now: float) -> str | None:
+    def _probe(self, *, session: Session, wake: Appointment, now: float, unavailable: set[str]) -> str | None:
         room = session.get(entity = GroupRoom, ident = wake.conversation_id)
         if room.state != 'active' or not room.allow_autonomy:
             wake.status = 'cancelled'
@@ -295,14 +321,21 @@ class ActivitySchedule:
                 ).order_by(Role.id))
                 if self.billing.limits(session = session, account_id = owner).group
             ]
-            candidates = random.sample(population = roles, k = min(len(roles), self.options.group_candidates))
+            random.shuffle(roles)
+            candidates = sorted(roles, key = lambda role_id: role_id in unavailable)[:self.options.group_candidates]
+        busy = []
         while candidates:
             member = session.get(entity = GroupMember, ident = (room.id, candidates[0]))
             pending = session.scalar(statement = active.where(ReplyTask.role_id == member.role_id).limit(1))
             if member.active and member.allow_autonomy and not pending:
-                wake.decision = wake.decision | {'after': seq, 'candidates': candidates}
-                return candidates[0]
+                if member.role_id not in unavailable:
+                    wake.decision = wake.decision | {'after': seq, 'candidates': candidates + busy}
+                    return member.role_id
+                busy.append(member.role_id)
             candidates = candidates[1:]
+        if busy:
+            wake.decision = wake.decision | {'after': seq, 'candidates': busy}
+            return None
         self._reset_group(wake = wake, now = now)
         return None
 
@@ -351,7 +384,6 @@ class ActivitySchedule:
         else:
             direct = user is not None and user.handled_by is None
         if task.manual_retry or direct or (inputs and user is not None and now - user.received_at <= self.participation_seconds):
-            task.manual_retry = False
             task.claim_after = 0
             if wake and wake.status == 'scheduled':
                 wake.status = 'cancelled'
@@ -429,22 +461,28 @@ class ActivitySchedule:
         task.claim_after = 0
         return True
 
-    def input_context(self, *, session: Session, task: ReplyTask) -> dict | None:
-        """模型只得到唤醒原因和意图。"""
-        if task.wake_id is None:
-            return None
-        wake = session.get(entity = Appointment, ident = task.wake_id)
-        if wake.role_id is None:
-            if wake.decision.get('opened_by'):
+    def input_context(self, *, session: Session, task: ReplyTask, memory_revision: int) -> dict | None:
+        """预约的自由文本和产生它的记忆授权一同失效。"""
+        trigger = task.trigger if task.manual_retry else None
+        if task.wake_id is not None:
+            wake = session.get(entity = Appointment, ident = task.wake_id)
+            if wake.role_id is None:
+                seq, _ = self._group_last(session = session, group_id = task.conversation_id)
+                if wake.decision.get('opened_by') or seq != wake.decision['after']:
+                    return None
+            elif wake.status != 'scheduled':
                 return None
-            seq, _ = self._group_last(session = session, group_id = task.conversation_id)
-            if seq != wake.decision['after']:
-                return None
-        elif wake.status != 'scheduled':
+            trigger = {
+                'kind': wake.decision['kind'],
+                'intent': wake.decision.get('intent', ''),
+                'intent_revision': wake.intent_revision,
+            }
+        if trigger is None:
             return None
         return {
-            'kind': wake.decision['kind'],
-            'intent': wake.decision.get('intent', ''),
+            'kind': trigger['kind'],
+            'intent': trigger['intent'] if trigger['intent_revision'] == memory_revision else '',
+            'intent_revision': trigger['intent_revision'],
             'followup': task.config_snapshot['role'].get('unanswered_followup', False),
         }
 
@@ -478,6 +516,7 @@ class ActivitySchedule:
 
     def finish(
         self, *, session: Session, task: ReplyTask, decision: dict | None, spoke: bool, pending: bool,
+        memory_revision: int | None = None,
     ) -> None:
         """批次提交后推进群候选，或保存当前角色的新预约。"""
         now = time.time()
@@ -512,4 +551,5 @@ class ActivitySchedule:
             self._new_wake(
                 session = session, conversation_id = task.conversation_id, account_id = task.account_id,
                 role_id = task.role_id, source_task = task.id, decision = decision, when = when,
+                intent_revision = memory_revision,
             )

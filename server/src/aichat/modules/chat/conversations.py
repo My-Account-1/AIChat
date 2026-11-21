@@ -12,6 +12,7 @@ from aichat.modules.activity.schedule import cancel_wakes
 from aichat.modules.chat import history as chat_history
 from aichat.modules.chat.access import (
     ChatAccess, direct_members, direct_state, message_audience, require_chat, shared_recipients, shared_roster,
+    visible_records,
 )
 from aichat.storage.contacts import DirectContact, DirectMember
 from aichat.storage.database import Database
@@ -130,6 +131,19 @@ class ChatStore:
                     session = session, room = room, member = member, details = (latest, failures),
                 )
             return
+        visible = session.scalar(statement = select(Conversation.id).where(
+            Conversation.id == conversation_id,
+            visible_records(account_id = conversation.account_id),
+        ))
+        if visible is None:
+            emit(
+                session = session,
+                account_id = conversation.account_id,
+                kind = 'conversation.hidden',
+                entity_id = conversation_id,
+                payload = {},
+            )
+            return
         value = self._summary(session = session, conversation = conversation)
         emit(
             session = session,
@@ -226,14 +240,6 @@ class ChatStore:
             )
         return value
 
-    def recipients(self, *, account_id: str, conversation_id: str) -> tuple[str, ...]:
-        """提交后唤醒接收端，实际补收仍由账号事件权限决定。"""
-        with self.database.session() as session:
-            if session.get(entity = SharedRoom, ident = conversation_id) is not None:
-                return shared_recipients(session = session, group_id = conversation_id)
-            contact = session.get(entity = DirectContact, ident = conversation_id)
-            return (account_id, contact.other(account_id = account_id)) if contact else (account_id,)
-
     def ensure_task(self, *, session: Session, conversation: Conversation) -> None:
         active = session.scalar(
             statement = select(ReplyTask.id).where(
@@ -309,8 +315,6 @@ class ChatStore:
             )
             conversation = access.conversation
             state = self.interaction_state(session = session, access = access)
-            if state in ('revoked', 'dissolved'):
-                raise AccountError(message = '会话已关闭', status = 410)
             existing = session.scalar(statement = select(Message).where(Message.id == message_id))
             if existing is not None:
                 attachment = session.get(entity = MessageAsset, ident = existing.id)
@@ -436,12 +440,6 @@ class ChatStore:
             )
         return value
 
-    def _readable(self, *, session: Session, account_id: str, conversation_id: str) -> ChatAccess:
-        access = require_chat(session = session, conversation_id = conversation_id, account_id = account_id)
-        if self.interaction_state(session = session, access = access) in ('revoked', 'dissolved'):
-            raise AccountError(message = '会话已关闭', status = 410)
-        return access
-
     def history(
         self, *, account_id: str, conversation_id: str, before: int | None = None,
         after: int | None = None, anchor_id: str | None = None, limit: int = 100,
@@ -449,7 +447,7 @@ class ChatStore:
         if sum(value is not None for value in (before, after, anchor_id)) > 1:
             raise AccountError(message = '请选择一个历史定位方式', status = 422)
         with self.database.session() as session:
-            access = self._readable(session = session, account_id = account_id, conversation_id = conversation_id)
+            access = require_chat(session = session, account_id = account_id, conversation_id = conversation_id)
             return chat_history.page(
                 session = session, access = access, limit = limit,
                 before = before, after = after, anchor_id = anchor_id,
@@ -457,7 +455,7 @@ class ChatStore:
 
     def search(self, *, account_id: str, conversation_id: str, query: str, before: int | None, limit: int) -> dict:
         with self.database.session() as session:
-            access = self._readable(session = session, account_id = account_id, conversation_id = conversation_id)
+            access = require_chat(session = session, account_id = account_id, conversation_id = conversation_id)
             return chat_history.search(
                 session = session, access = access, query = query, before = before, limit = limit,
             )

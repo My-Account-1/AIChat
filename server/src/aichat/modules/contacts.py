@@ -185,12 +185,11 @@ class HumanContacts:
                     self.chat.emit_direct(session = session, contact = contact, members = members)
             return self._project(session = session, contact = contact, member = member, members = members)
 
-    def profile_changed(self, *, session: Session, account_id: str) -> list[str]:
+    def profile_changed(self, *, session: Session, account_id: str) -> None:
         """资料变更随原资料写入同步至有联系人投影的账号。"""
         contacts = session.scalars(statement = select(DirectContact).join(
             DirectMember, DirectMember.contact_id == DirectContact.id,
         ).where(DirectMember.account_id == account_id))
-        peers = []
         for contact in contacts:
             peer = contact.other(account_id = account_id)
             self._emit(
@@ -198,5 +197,3 @@ class HumanContacts:
                 members = direct_members(session = session, contact_id = contact.id),
                 account_id = peer,
             )
-            peers.append(peer)
-        return peers

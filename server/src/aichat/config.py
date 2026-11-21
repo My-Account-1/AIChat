@@ -20,6 +20,7 @@ class ServerOptions(BaseModel):
 
     host: str = '127.0.0.1'
     port: int = Field(default = 8000, ge = 1, le = 65535)
+    path_prefix: str = Field(default = '', pattern = r'^(?:/[A-Za-z0-9_-]+)*$')
     data_dir: Path = Path('data')
     session_days: int = Field(default = 30, ge = 1)
     sync_page_size: int = Field(default = 100, ge = 1, le = 1000)

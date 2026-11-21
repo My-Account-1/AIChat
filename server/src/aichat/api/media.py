@@ -45,8 +45,6 @@ async def upload(
             kind = kind,
             name = name,
         )
-    if kind == 'sticker':
-        service.signals.notify(account_id = device.account_id)
     return value
 
 

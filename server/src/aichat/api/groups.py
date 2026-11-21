@@ -58,7 +58,6 @@ router = APIRouter(prefix = '/v1/groups')
 
 async def modify(service, account_id, handler, **values):
     result = await run_in_threadpool(handler, account_id = account_id, **values)
-    service.signals.notify(account_id = account_id)
     return result
 
 

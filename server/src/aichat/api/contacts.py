@@ -43,8 +43,6 @@ async def request(body: NewRequest, account_id: CurrentAccount, service: ApiServ
         service.contacts.request,
         account_id = account_id, peer_id = str(body.peer_id), request_id = str(body.id),
     )
-    for recipient in (account_id, value['id']):
-        service.signals.notify(account_id = recipient)
     return value
 
 
@@ -53,8 +51,6 @@ async def accept(request_id: UUID, account_id: CurrentAccount, service: ApiServi
     value = await run_in_threadpool(
         service.contacts.accept, account_id = account_id, request_id = str(request_id),
     )
-    for recipient in (account_id, value['id']):
-        service.signals.notify(account_id = recipient)
     return value
 
 
@@ -65,7 +61,4 @@ async def change(peer_id: UUID, body: ContactChange, account_id: CurrentAccount,
         account_id = account_id, peer_id = str(peer_id), action = body.action,
         friendship_id = str(body.friendship_id), remark = body.remark.strip(),
     )
-    service.signals.notify(account_id = account_id)
-    if body.action != 'remark':
-        service.signals.notify(account_id = str(peer_id))
     return value

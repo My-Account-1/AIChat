@@ -66,12 +66,16 @@ def attached(*, session: Session, message_ids: list[str], include_notes: bool = 
         return {}
     if not include_notes:
         return {message_id: asset_payload(asset) for message_id, asset in rows}
+    preferred = {asset.id: asset.transcript_source for _, asset in rows}
     notes = {}
     for note in session.scalars(
         statement = select(MediaNote)
         .where(MediaNote.asset_id.in_({asset.id for _, asset in rows}))
         .order_by(MediaNote.updated_at.desc())
     ):
+        source = preferred[note.asset_id]
+        if source is not None and note.source != source:
+            continue
         if note.asset_id not in notes or (
             note.status == 'ready' and notes[note.asset_id].status != 'ready'
         ):
@@ -79,7 +83,11 @@ def attached(*, session: Session, message_ids: list[str], include_notes: bool = 
     return {
         message_id: asset_payload(asset)
         | (
-            {'processing': notes[asset.id].status, 'media_text': notes[asset.id].text}
+            {
+                'processing': notes[asset.id].status,
+                'media_text': notes[asset.id].text,
+                'media_source': notes[asset.id].source,
+            }
             if asset.id in notes
             else {}
         )

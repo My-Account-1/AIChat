@@ -98,6 +98,7 @@ class SharedGroups:
         return self._metadata(room = room, member = member) | {
             'members': roster, 'role_settings': settings.get(member.account_id, {}),
             'allow_autonomy': room.group.allow_autonomy,
+            'remaining_roles': max(0, self.max_roles - sum(person['kind'] == 'role' for person in roster)),
         }
 
     def _archive_view(self, *, session: Session, member: SharedMember) -> dict:
@@ -140,7 +141,6 @@ class SharedGroups:
             )
             if summaries:
                 self.chat.shared_summary(session = session, room = room, member = member)
-        return [member.account_id for member in recipients]
 
     def _join(self, *, session: Session, room: SharedRoom, account_id: str, sequence: int) -> None:
         member = session.get(entity = SharedMember, ident = (room.id, account_id))
@@ -203,29 +203,30 @@ class SharedGroups:
         if len(active | role_ids) > self.max_roles:
             raise AccountError(message = '已达到群角色上限')
         sequence = last_sequence(session = session, group_id = room.id)
-        for role_id in sorted(role_ids - active):
-            enter(session = session, room = room.group, role_id = role_id, sequence = sequence)
-            member = session.get(entity = GroupMember, ident = (room.id, role_id))
-            member.membership_id = str(uuid4())
-            member.allow_direct = member.allow_autonomy = True
-            member.allow_personal_memory = False
+        with freeze_on_loss(session = session, account_id = account_id):
+            for role_id in sorted(role_ids - active):
+                enter(session = session, room = room.group, role_id = role_id, sequence = sequence)
+                member = session.get(entity = GroupMember, ident = (room.id, role_id))
+                member.membership_id = str(uuid4())
+                member.allow_direct = member.allow_autonomy = True
+                member.allow_personal_memory = False
 
     def add_roles(
         self, *, account_id: str, group_id: str, membership_id: str, role_ids: set[str],
-    ) -> tuple[dict, list[str]]:
+    ) -> dict:
         with self.database.session(write = True) as session:
             room, actor = self._access(session = session, group_id = group_id, account_id = account_id)
             self._active(actor)
             self._generation(member = actor, membership_id = membership_id)
             self._add_roles(session = session, room = room, account_id = account_id, role_ids = role_ids)
-            recipients = self._publish(session = session, room = room)
-            return self._current(session = session, room = room, member = actor), recipients
+            self._publish(session = session, room = room)
+            return self._current(session = session, room = room, member = actor)
 
     def manage_role(
         self, *, account_id: str, group_id: str, role_id: str, membership_id: str,
         remove: bool = False, nickname: str | None = None, allow_direct: bool | None = None,
         allow_autonomy: bool | None = None, allow_personal_memory: bool | None = None,
-    ) -> tuple[dict, list[str]]:
+    ) -> dict:
         with self.database.session(write = True) as session:
             room, actor = self._access(session = session, group_id = group_id, account_id = account_id)
             self._active(actor)
@@ -258,11 +259,11 @@ class SharedGroups:
                     self.activity.group_autonomy_changed(
                         session = session, group_id = group_id, role_id = role_id, enabled = allow_autonomy,
                     )
-            recipients = self._publish(
+            self._publish(
                 session = session, room = room, summaries = remove,
                 only = actor if not remove and nickname is None else None,
             )
-            return self._current(session = session, room = room, member = actor), recipients
+            return self._current(session = session, room = room, member = actor)
 
     def role_changed(self, *, session: Session, role: Role) -> None:
         """角色资料变更和注销与群投影一同提交。"""
@@ -275,21 +276,15 @@ class SharedGroups:
                 leave(session = session, member = row, sequence = last_sequence(session = session, group_id = room.id))
             self._publish(session = session, room = room, summaries = revoked)
 
-    def role_recipients(self, *, role_id: str) -> set[str]:
-        with self.database.session() as session:
-            return set(session.scalars(statement = select(SharedMember.account_id).join(
-                GroupMember, GroupMember.group_id == SharedMember.group_id,
-            ).where(GroupMember.role_id == role_id, SharedMember.cutoff.is_(None))))
-
     def create(
         self, *, account_id: str, group_id: str, title: str, friend_ids: set[str],
         role_ids: set[str] = frozenset(),
-    ) -> tuple[dict, list[str]]:
+    ) -> dict:
         with self.database.session(write = True) as session:
             room = session.get(entity = SharedRoom, ident = group_id)
             if room is not None and room.creator_id == account_id:
                 member = session.get(entity = SharedMember, ident = (group_id, account_id))
-                return self._current(session = session, room = room, member = member), []
+                return self._current(session = session, room = room, member = member)
             if session.get(entity = Conversation, ident = group_id) is not None:
                 raise AccountError(message = '群聊标识已使用', status = 409)
             session.add(instance = Conversation(id = group_id, account_id = account_id, kind = ConversationKind.SHARED))
@@ -307,9 +302,9 @@ class SharedGroups:
             if friend_ids:
                 self._invite(session = session, room = room, account_id = account_id, friend_ids = friend_ids)
             self._add_roles(session = session, room = room, account_id = account_id, role_ids = role_ids)
-            recipients = self._publish(session = session, room = room, summaries = True)
+            self._publish(session = session, room = room, summaries = True)
             member = session.get(entity = SharedMember, ident = (group_id, account_id))
-            return self._current(session = session, room = room, member = member), recipients
+            return self._current(session = session, room = room, member = member)
 
     def get(self, *, account_id: str, group_id: str) -> dict:
         with self.database.session() as session:
@@ -319,27 +314,27 @@ class SharedGroups:
     def invite(
         self, *, account_id: str, group_id: str, invitation_id: str, friend_ids: set[str],
         membership_id: str,
-    ) -> tuple[dict, list[str]]:
+    ) -> dict:
         with self.database.session(write = True) as session:
             room, member = self._access(session = session, group_id = group_id, account_id = account_id)
             receipt = session.get(entity = SharedInvitation, ident = (group_id, invitation_id))
             if receipt is not None:
                 if receipt.account_id != account_id or set(receipt.invitees) != friend_ids:
                     raise AccountError(message = '邀请标识已使用', status = 409)
-                return self._current(session = session, room = room, member = member), []
+                return self._current(session = session, room = room, member = member)
             self._active(member)
             self._generation(member = member, membership_id = membership_id)
             self._invite(session = session, room = room, account_id = account_id, friend_ids = friend_ids)
             session.add(instance = SharedInvitation(
                 group_id = group_id, id = invitation_id, account_id = account_id, invitees = sorted(friend_ids),
             ))
-            recipients = self._publish(session = session, room = room, summaries = True)
-            return self._current(session = session, room = room, member = member), recipients
+            self._publish(session = session, room = room, summaries = True)
+            return self._current(session = session, room = room, member = member)
 
     def edit(
         self, *, account_id: str, group_id: str, membership_id: str,
         title: str | None, nickname: str | None, allow_autonomy: bool | None = None,
-    ) -> tuple[dict, list[str]]:
+    ) -> dict:
         with self.database.session(write = True) as session:
             room, member = self._access(session = session, group_id = group_id, account_id = account_id)
             self._active(member)
@@ -357,13 +352,13 @@ class SharedGroups:
                     self.activity.group_autonomy_changed(
                         session = session, group_id = group_id, enabled = allow_autonomy,
                     )
-            recipients = self._publish(session = session, room = room)
-            return self._current(session = session, room = room, member = member), recipients
+            self._publish(session = session, room = room)
+            return self._current(session = session, room = room, member = member)
 
     def manage(
         self, *, account_id: str, group_id: str, target_id: str, membership_id: str,
         actor_membership_id: str, action: str,
-    ) -> tuple[dict, list[str]]:
+    ) -> dict:
         """退群、移除及转让按目标的成员代次执行。"""
         with self.database.session(write = True) as session:
             room, actor = self._access(session = session, group_id = group_id, account_id = account_id)
@@ -379,12 +374,12 @@ class SharedGroups:
                     raise AccountError(message = '请选择其他群成员', status = 404)
             self._generation(member = target, membership_id = membership_id)
             if target.cutoff is not None and action != 'transfer':
-                return self._current(session = session, room = room, member = actor), []
+                return self._current(session = session, room = room, member = actor)
             self._active(target)
             if action == 'transfer':
                 room.owner_id = target.account_id
                 room.confirmation_id = room.confirmation_after = None
-                recipients = self._publish(session = session, room = room)
+                self._publish(session = session, room = room)
             else:
                 active = shared_roster(session = session, group_id = room.id)
                 sequence = last_sequence(session = session, group_id = group_id)
@@ -398,8 +393,8 @@ class SharedGroups:
                     for row, role in members(session = session, group_id = group_id):
                         if role.account_id == target.account_id:
                             leave(session = session, member = row, sequence = sequence)
-                recipients = self._publish(session = session, room = room, closed = [target], summaries = True)
-            return self._current(session = session, room = room, member = actor), recipients
+                self._publish(session = session, room = room, closed = [target], summaries = True)
+            return self._current(session = session, room = room, member = actor)
 
     def confirmation(self, *, account_id: str, group_id: str) -> dict:
         with self.database.session(write = True) as session:
@@ -409,11 +404,11 @@ class SharedGroups:
             room.confirmation_after = time.time() + self.confirmation_seconds
             return {'confirmation_id': room.confirmation_id, 'wait_seconds': self.confirmation_seconds}
 
-    def dissolve(self, *, account_id: str, group_id: str, confirmation_id: str) -> tuple[dict, list[str]]:
+    def dissolve(self, *, account_id: str, group_id: str, confirmation_id: str) -> dict:
         with self.database.session(write = True) as session:
             room, owner = self._access(session = session, group_id = group_id, account_id = account_id)
             if room.group.state == 'dissolved' and room.owner_id == account_id and room.confirmation_id == confirmation_id:
-                return self._current(session = session, room = room, member = owner), []
+                return self._current(session = session, room = room, member = owner)
             self._owner(room = room, member = owner)
             if room.confirmation_id != confirmation_id or time.time() < room.confirmation_after:
                 raise AccountError(message = '请完成解散确认', status = 409)
@@ -431,11 +426,12 @@ class SharedGroups:
             cancel_wakes(session = session, conversation_id = room.id)
             for member in humans:
                 self._freeze(room = room, member = member, roster_id = roster_id, sequence = sequence, reason = 'dissolved')
-            recipients = self._publish(session = session, room = room, closed = humans, summaries = True)
-            return self._current(session = session, room = room, member = owner), recipients
+            self._publish(session = session, room = room, closed = humans, summaries = True)
+            return self._current(session = session, room = room, member = owner)
 
-    def profile_changed(self, *, session: Session, account_id: str) -> list[str]:
+    def profile_changed(self, *, session: Session, account_id: str) -> None:
         rooms = list(session.scalars(statement = select(SharedRoom).join(
             SharedMember, SharedMember.group_id == SharedRoom.id,
         ).where(SharedMember.account_id == account_id, SharedMember.cutoff.is_(None))))
-        return [person for room in rooms for person in self._publish(session = session, room = room)]
+        for room in rooms:
+            self._publish(session = session, room = room)

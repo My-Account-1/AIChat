@@ -67,17 +67,10 @@ class RoleEdit(BaseModel):
 router = APIRouter(prefix = '/v1/shared-groups')
 
 
-async def modify(service: ApiServices, handler, **values):
-    result, recipients = await run_in_threadpool(handler, **values)
-    for account_id in recipients:
-        service.signals.notify(account_id = account_id)
-    return result
-
-
 @router.post('', status_code = 201)
 async def create(body: NewSharedGroup, account_id: CurrentAccount, service: ApiServices):
-    return await modify(
-        service, service.shared_groups.create, account_id = account_id,
+    return await run_in_threadpool(
+        service.shared_groups.create, account_id = account_id,
         group_id = str(body.id), title = body.title, friend_ids = set(map(str, body.friend_ids)),
         role_ids = set(map(str, body.role_ids)),
     )
@@ -98,8 +91,8 @@ def avatar(
 
 @router.post('/{group_id}/invitations')
 async def invite(group_id: UUID, body: Invitation, account_id: CurrentAccount, service: ApiServices):
-    return await modify(
-        service, service.shared_groups.invite, account_id = account_id, group_id = str(group_id),
+    return await run_in_threadpool(
+        service.shared_groups.invite, account_id = account_id, group_id = str(group_id),
         invitation_id = str(body.id), friend_ids = set(map(str, body.friend_ids)),
         membership_id = str(body.membership_id),
     )
@@ -107,8 +100,8 @@ async def invite(group_id: UUID, body: Invitation, account_id: CurrentAccount, s
 
 @router.patch('/{group_id}')
 async def edit(group_id: UUID, body: GroupEdit, account_id: CurrentAccount, service: ApiServices):
-    return await modify(
-        service, service.shared_groups.edit, account_id = account_id, group_id = str(group_id),
+    return await run_in_threadpool(
+        service.shared_groups.edit, account_id = account_id, group_id = str(group_id),
         membership_id = str(body.membership_id), title = body.title, nickname = body.nickname,
         allow_autonomy = body.allow_autonomy,
     )
@@ -116,8 +109,8 @@ async def edit(group_id: UUID, body: GroupEdit, account_id: CurrentAccount, serv
 
 @router.post('/{group_id}/roles')
 async def add_roles(group_id: UUID, body: NewRoles, account_id: CurrentAccount, service: ApiServices):
-    return await modify(
-        service, service.shared_groups.add_roles, group_id = str(group_id), account_id = account_id,
+    return await run_in_threadpool(
+        service.shared_groups.add_roles, group_id = str(group_id), account_id = account_id,
         membership_id = str(body.membership_id), role_ids = set(map(str, body.role_ids)),
     )
 
@@ -126,8 +119,8 @@ async def add_roles(group_id: UUID, body: NewRoles, account_id: CurrentAccount, 
 async def manage_role(
     group_id: UUID, role_id: UUID, body: RoleEdit, account_id: CurrentAccount, service: ApiServices,
 ):
-    return await modify(
-        service, service.shared_groups.manage_role, group_id = str(group_id), account_id = account_id,
+    return await run_in_threadpool(
+        service.shared_groups.manage_role, group_id = str(group_id), account_id = account_id,
         role_id = str(role_id), membership_id = str(body.membership_id),
         **body.model_dump(exclude = {'membership_id'}, exclude_unset = True),
     )
@@ -135,8 +128,8 @@ async def manage_role(
 
 @router.post('/{group_id}/members/actions')
 async def manage(group_id: UUID, body: ManageMember, account_id: CurrentAccount, service: ApiServices):
-    return await modify(
-        service, service.shared_groups.manage, account_id = account_id, group_id = str(group_id),
+    return await run_in_threadpool(
+        service.shared_groups.manage, account_id = account_id, group_id = str(group_id),
         action = body.action, target_id = str(body.target_id), membership_id = str(body.membership_id),
         actor_membership_id = str(body.actor_membership_id),
     )
@@ -149,7 +142,7 @@ def confirmation(group_id: UUID, account_id: CurrentAccount, service: ApiService
 
 @router.post('/{group_id}/dissolve')
 async def dissolve(group_id: UUID, body: Dissolve, account_id: CurrentAccount, service: ApiServices):
-    return await modify(
-        service, service.shared_groups.dissolve, account_id = account_id, group_id = str(group_id),
+    return await run_in_threadpool(
+        service.shared_groups.dissolve, account_id = account_id, group_id = str(group_id),
         confirmation_id = str(body.confirmation_id),
     )

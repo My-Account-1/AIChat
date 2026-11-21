@@ -24,7 +24,6 @@ async def change_source(role_id: str, source_id: str, body: MemoryAccessEdit, ac
         scope = MemoryScope(account_id = account_id, role_id = role_id, conversation_id = source_id),
         allowed = body.cross_allowed,
     )
-    service.signals.notify(account_id = account_id)
     return value
 
 @router.get('')

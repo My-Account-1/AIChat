@@ -55,7 +55,6 @@ async def update_defaults(body: ModelDefaults, account_id: CurrentAccount, servi
     value = await run_in_threadpool(
         service.characters.save_defaults, account_id = account_id, **body.model_dump()
     )
-    service.signals.notify(account_id = account_id)
     return value
 
 
@@ -72,7 +71,6 @@ async def create_role(body: NewRole, account_id: CurrentAccount, service: ApiSer
         value = body,
         role_id = str(body.id) if body.id else None,
     )
-    service.signals.notify(account_id = account_id)
     return value
 
 
@@ -88,9 +86,6 @@ async def update_role(
     value = await run_in_threadpool(
         service.characters.update, account_id = account_id, role_id = role_id, value = body
     )
-    recipients = await run_in_threadpool(service.shared_groups.role_recipients, role_id = role_id)
-    for recipient in recipients | {account_id}:
-        service.signals.notify(account_id = recipient)
     return value
 
 
@@ -105,7 +100,6 @@ async def set_contact(
         service.signals.set_typing(
             account_id = account_id, conversation_id = value['conversation_id'], active = False
         )
-    service.signals.notify(account_id = account_id)
     return value
 
 
@@ -128,9 +122,6 @@ async def revoke(
     service.signals.set_typing(
         account_id = account_id, conversation_id = value['conversation_id'], active = False
     )
-    recipients = await run_in_threadpool(service.shared_groups.role_recipients, role_id = role_id)
-    for recipient in recipients:
-        service.signals.notify(account_id = recipient)
     return value
 
 
@@ -147,7 +138,6 @@ async def create_preset(body: NewPreset, account_id: CurrentAccount, service: Ap
         config = RoleConfig.model_validate(body.model_dump(exclude = {'id'})),
         create_id = str(body.id) if body.id else None,
     )
-    service.signals.notify(account_id = account_id)
     return value
 
 
@@ -158,7 +148,6 @@ async def update_preset(
     value = await run_in_threadpool(
         service.characters.save_preset, account_id = account_id, config = body, preset_id = preset_id
     )
-    service.signals.notify(account_id = account_id)
     return value
 
 
@@ -167,4 +156,3 @@ async def delete_preset(preset_id: str, account_id: CurrentAccount, service: Api
     await run_in_threadpool(
         service.characters.delete_preset, account_id = account_id, preset_id = preset_id
     )
-    service.signals.notify(account_id = account_id)

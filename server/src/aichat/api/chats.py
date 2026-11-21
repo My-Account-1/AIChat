@@ -35,11 +35,6 @@ async def send(
         asset_id = str(body.asset_id) if body.asset_id else None,
         membership_id = str(body.membership_id) if body.membership_id else None,
     )
-    recipients = await run_in_threadpool(
-        service.chat.recipients, account_id = account_id, conversation_id = conversation_id,
-    )
-    for recipient in recipients:
-        service.signals.notify(account_id = recipient)
     return value
 
 
@@ -88,7 +83,6 @@ async def mark_read(
     value = await run_in_threadpool(
         service.chat.mark_read, account_id = account_id, conversation_id = conversation_id, seq = body.seq
     )
-    service.signals.notify(account_id = account_id)
     return value
 
 
@@ -99,8 +93,3 @@ async def retry(
     await run_in_threadpool(
         service.chat.retry, account_id = account_id, conversation_id = conversation_id, role_id = role_id,
     )
-    recipients = await run_in_threadpool(
-        service.chat.recipients, account_id = account_id, conversation_id = conversation_id,
-    )
-    for recipient in recipients:
-        service.signals.notify(account_id = recipient)

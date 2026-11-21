@@ -95,7 +95,7 @@ def create_app(
     completions = CompletionGateway(database = database, client = client, credentials = credentials)
     processing = MediaProcessor(
         assets = assets, settings = actual, gateway = MediaGateway(client = media_http),
-        credentials = credentials, completions = completions, signals = signals,
+        credentials = credentials, completions = completions,
     )
     engine = ReplyEngine(
         gateway = completions,
@@ -106,13 +106,15 @@ def create_app(
     moment_store = Moments(database = database)
     moment_activity = MomentActivity(
         moments = moment_store, schedule = activity, settings = actual,
-        gateway = completions, memory = memories, media = processing, signals = signals,
+        gateway = completions, memory = memories, media = processing,
     )
     worker = ReplyWorker(store = store, engine = engine, settings = actual, signals = signals, moments = moment_activity)
     background = Background(restart = restart)
 
     @asynccontextmanager
     async def lifespan(app):
+        loop = asyncio.get_running_loop()
+        database.on_sync_commit = partial(loop.call_soon_threadsafe, signals.notify_committed)
         processing.recover()
         loops = (
             ('replies', worker.serve, True),
@@ -130,6 +132,7 @@ def create_app(
         try:
             yield
         finally:
+            database.on_sync_commit = None
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions = True)
@@ -144,7 +147,7 @@ def create_app(
     )
     app = FastAPI(title = 'AIChat', version = version('aichat-server'), lifespan = lifespan)
 
-    @app.get('/ready')
+    @app.get(actual.server.path_prefix + '/ready')
     async def readiness():
         return JSONResponse(
             status_code = 503 if background.unavailable else 200,
@@ -195,5 +198,5 @@ def create_app(
         moments.router,
         realtime.router,
     ):
-        app.include_router(router = router)
+        app.include_router(router = router, prefix = actual.server.path_prefix)
     return app

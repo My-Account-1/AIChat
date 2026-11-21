@@ -72,26 +72,32 @@ def visible_conversation(*, account_id: str, message_seq = None):
     )
 
 
-def visible_records(*, account_id: str, message_seq):
-    """全局搜索、附件与同步重放共用当前入口和历史边界。"""
+def _personal_entry_open():
     private_open = exists().where(Role.id == Conversation.role_id, Role.state != 'revoked')
     personal_open = exists().where(GroupRoom.id == Conversation.id, GroupRoom.state != 'dissolved')
     return (
-        visible_conversation(account_id = account_id, message_seq = message_seq)
-        & ((Conversation.kind != ConversationKind.PRIVATE) | private_open)
+        ((Conversation.kind != ConversationKind.PRIVATE) | private_open)
         & ((Conversation.kind != ConversationKind.GROUP) | personal_open)
     )
 
 
+def visible_records(*, account_id: str, message_seq = None):
+    """搜索、附件、摘要与同步使用相同的历史边界。"""
+    return visible_conversation(account_id = account_id, message_seq = message_seq) & _personal_entry_open()
+
+
 def require_chat(*, session: Session, conversation_id: str, account_id: str) -> ChatAccess:
-    conversation = session.scalar(
-        statement = select(Conversation).where(
+    result = session.execute(
+        statement = select(Conversation, _personal_entry_open()).where(
             Conversation.id == conversation_id,
             visible_conversation(account_id = account_id),
         )
-    )
-    if conversation is None:
+    ).one_or_none()
+    if result is None:
         raise AccountError(message = '会话不存在', status = 404)
+    conversation, open_entry = result
+    if not open_entry:
+        raise AccountError(message = '会话已关闭', status = 410)
     if conversation.kind == ConversationKind.HUMAN:
         return ChatAccess(
             conversation = conversation,

@@ -39,8 +39,6 @@ class ReplyWorker:
         try:
             while True:
                 self.store.groups.route_due()
-                self.store.activity.pump(now = time.time())
-                self.moments.pump(now = time.time())
                 for task_id, (_, task) in list(self.running.items()):
                     if task.done():
                         self.running.pop(task_id)
@@ -48,6 +46,8 @@ class ReplyWorker:
                         if error is not None:
                             logger.error('回复任务执行失败', exc_info = error)
                 busy_roles = {role_id for role_id, _ in self.running.values()}
+                self.store.activity.pump(now = time.time(), busy_roles = busy_roles)
+                self.moments.pump(now = time.time())
                 for task in self.store.ready():
                     if len(self.running) >= self.settings.chat.max_parallel_roles:
                         break
@@ -194,7 +194,6 @@ class ReplyWorker:
                     if result == 'reorganize':
                         reorganize = True
                         break
-                    self._notify(task)
                 if reorganize:
                     self.signals.set_typing(
                         account_id = task.account_id,
@@ -219,13 +218,6 @@ class ReplyWorker:
             self.store.fail(task_id = task_id)
             raise
         finally:
-            self._notify(task)
             self.signals.set_typing(
                 account_id = task.account_id, conversation_id = task.conversation_id, active = False
             )
-
-    def _notify(self, task) -> None:
-        for account_id in self.store.chat.recipients(
-            account_id = task.account_id, conversation_id = task.conversation_id,
-        ):
-            self.signals.notify(account_id = account_id)

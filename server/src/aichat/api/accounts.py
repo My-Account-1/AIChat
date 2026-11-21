@@ -94,19 +94,15 @@ def me(account_id: CurrentAccount, service: ApiServices):
 @router.patch('/me')
 async def update_me(body: ProfilePatch, account_id: CurrentAccount, service: ApiServices):
     def project(*, session, account_id):
-        contacts = service.contacts.profile_changed(session = session, account_id = account_id)
-        groups = service.shared_groups.profile_changed(session = session, account_id = account_id)
-        return list(set(contacts + groups))
+        service.contacts.profile_changed(session = session, account_id = account_id)
+        service.shared_groups.profile_changed(session = session, account_id = account_id)
 
-    value, peers = await run_in_threadpool(
+    return await run_in_threadpool(
         service.accounts.update,
         account_id = account_id,
         changes = body.model_dump(exclude_unset = True),
         project_contacts = project,
     )
-    for recipient in (account_id, *peers):
-        service.signals.notify(account_id = recipient)
-    return value
 
 
 @router.get('/catalog')
@@ -122,5 +118,4 @@ def activity_limits(account_id: CurrentAccount, service: ApiServices):
 @router.put('/activity-limits')
 async def save_activity_limits(body: SceneLimits, account_id: CurrentAccount, service: ApiServices):
     value = await run_in_threadpool(service.billing.save, account_id = account_id, limits = body)
-    service.signals.notify(account_id = account_id)
     return value

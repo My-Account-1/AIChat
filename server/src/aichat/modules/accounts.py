@@ -152,8 +152,8 @@ class Accounts:
             )
 
     def update(
-        self, *, account_id: str, changes: dict, project_contacts: Callable[..., list[str]],
-    ) -> tuple[dict, list[str]]:
+        self, *, account_id: str, changes: dict, project_contacts: Callable[..., None],
+    ) -> dict:
         """只写入此次提交字段，保留其他设备修改的字段。"""
         with self.database.session(write = True) as session:
             account = session.get(entity = Account, ident = account_id)
@@ -175,11 +175,9 @@ class Accounts:
                 entity_id = account_id,
                 payload = value,
             )
-            peers = (
+            if changes.keys() & {'nickname', 'avatar'}:
                 project_contacts(session = session, account_id = account_id)
-                if changes.keys() & {'nickname', 'avatar'} else []
-            )
-            return value, peers
+            return value
 
     def get(self, *, account_id: str) -> dict:
         with self.database.session() as session:

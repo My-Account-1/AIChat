@@ -27,7 +27,6 @@ from aichat.modules.moments.access import records
 from aichat.modules.moments.memory import SOURCE, body
 from aichat.modules.moments.store import Moments, record_payload
 from aichat.modules.schemas import NextAction
-from aichat.modules.sync import LiveSignals
 from aichat.storage.moments import MomentClock, MomentEvent, MomentRecord, MomentSeen
 from aichat.storage.tables import OPEN_REPLY_STATES, RUNNING_REPLY_STATES, Account, ReplyTask, Role
 
@@ -88,7 +87,6 @@ class MomentActivity:
         gateway: CompletionGateway,
         memory: Memory,
         media: MediaProcessor,
-        signals: LiveSignals,
     ):
         self.moments = moments
         self.database = moments.database
@@ -97,7 +95,6 @@ class MomentActivity:
         self.gateway = gateway
         self.memory = memory
         self.media = media
-        self.signals = signals
         self.options = settings.activity
         self.next_scan = 0.0
 
@@ -228,6 +225,7 @@ class MomentActivity:
                     'role': role.config, 'models': models,
                     'user': {'id': user.id, 'nickname': user.nickname, 'timezone': user.timezone},
                     'intent': clock.intent if clock is not None else '',
+                    'intent_revision': clock.intent_revision if clock is not None else None,
                     'focus_ids': clock.focus_ids if clock is not None else [],
                 }
             task.status = 'preparing'
@@ -274,7 +272,10 @@ class MomentActivity:
             return MomentInput(
                 focus = focus,
                 threads = threads,
-                intent = task.config_snapshot['intent'],
+                intent = (
+                    task.config_snapshot['intent']
+                    if task.config_snapshot['intent_revision'] == role.memory_revision else ''
+                ),
                 pictures = pictures,
                 memory_revision = role.memory_revision,
             )
@@ -408,6 +409,7 @@ class MomentActivity:
                 kind = kind,
                 decision = decision,
                 focus_ids = [item['id'] for item in context.focus],
+                memory_revision = context.memory_revision,
                 now = now,
             )
             if kind == 'event' and error is None:
@@ -416,7 +418,6 @@ class MomentActivity:
                     publish_clock.due_at = now
             task.status = 'failed' if error else 'done'
             task.error = error
-        self.signals.notify(account_id = task.account_id)
 
     def _plan_next(
         self,
@@ -425,6 +426,7 @@ class MomentActivity:
         kind: str,
         decision: MomentDecision | None,
         focus_ids: list[str],
+        memory_revision: int,
         now: float,
     ) -> None:
         """续约保留原关注记录，默认浏览继续发现新内容。"""
@@ -436,6 +438,7 @@ class MomentActivity:
             return
         clock.explicit = explicit
         clock.intent = action.intent if explicit else ''
+        clock.intent_revision = memory_revision if explicit else None
         clock.focus_ids = focus_ids if explicit and clock.kind == 'browse' else []
         if explicit:
             clock.due_at = now + action.delay_seconds if action.delay_seconds is not None else None

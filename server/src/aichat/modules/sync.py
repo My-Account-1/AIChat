@@ -13,6 +13,9 @@ from aichat.storage.database import Database
 from aichat.storage.tables import Conversation, ConversationKind, Message, SyncEvent, SyncFloor, SyncProjection
 
 
+CURRENT_FAMILIES = frozenset({'conversation', 'moment'})
+
+
 def emit(*, session: Session, account_id: str, kind: str, entity_id: str, payload: dict) -> None:
     """业务实体、轻量收件事件和当前投影共用一次事务。"""
     family = kind.partition('.')[0]
@@ -21,10 +24,11 @@ def emit(*, session: Session, account_id: str, kind: str, entity_id: str, payloa
         account_id = account_id,
         kind = kind,
         entity_id = entity_id,
-        payload = {} if family in ('message', 'conversation') else payload,
+        payload = {} if family in CURRENT_FAMILIES or family == 'message' else payload,
         created_at = datetime.now(tz = timezone.utc).isoformat(),
     )
     session.add(instance = event)
+    session.info.setdefault('sync_recipients', set()).add(account_id)
     if family == 'message':
         return
     session.flush()
@@ -39,7 +43,7 @@ def emit(*, session: Session, account_id: str, kind: str, entity_id: str, payloa
 
 
 class SyncLog:
-    """账号过滤在查询中执行，游标只推进至已交付事件。"""
+    """按账号读取当前投影，游标记录已扫描的位置。"""
 
     def __init__(self, *, database: Database, page_size: int, retention_days: int) -> None:
         self.database = database
@@ -115,8 +119,11 @@ class SyncLog:
                     records.update((value['id'], value) for value in message_payloads(
                         session = session, rows = rows, include_notes = personal,
                     ))
-        latest = {(row.kind.partition('.')[0], row.entity_id): row.seq for row in selected
-                  if row.kind.startswith('conversation.')}
+        latest = {
+            (family, row.entity_id): row.seq
+            for row in selected
+            if (family := row.kind.partition('.')[0]) in CURRENT_FAMILIES
+        }
         current = {}
         if latest:
             projections = session.scalars(statement = select(SyncProjection).where(
@@ -129,8 +136,8 @@ class SyncLog:
             if row.kind == 'message.upsert':
                 if row.entity_id in records:
                     result.append(self._value(row) | {'payload': records[row.entity_id]})
-            elif row.kind.startswith('conversation.'):
-                key = ('conversation', row.entity_id)
+            elif (family := row.kind.partition('.')[0]) in CURRENT_FAMILIES:
+                key = (family, row.entity_id)
                 if row.seq == latest[key]:
                     value = current[key]
                     result.append(self._value(row) | {'kind': value.kind, 'payload': value.payload})
@@ -180,6 +187,11 @@ class LiveSignals:
     def notify(self, *, account_id: str) -> None:
         for signal in self.listeners.get(account_id, ()):
             signal.set()
+
+    def notify_committed(self, account_ids: set[str]) -> None:
+        """唤醒本次持久事务涉及的账号。"""
+        for account_id in account_ids:
+            self.notify(account_id = account_id)
 
     def set_typing(self, *, account_id: str, conversation_id: str, active: bool) -> None:
         conversations = self.typing.setdefault(account_id, set())

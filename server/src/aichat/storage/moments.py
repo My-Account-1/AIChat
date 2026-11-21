@@ -52,6 +52,7 @@ class MomentClock(Base):
     due_at: Mapped[float | None]
     explicit: Mapped[bool] = mapped_column(default = False)
     intent: Mapped[str] = mapped_column(default = '')
+    intent_revision: Mapped[int | None]
     focus_ids: Mapped[list[str]] = mapped_column(JSON, default = list)
 
 

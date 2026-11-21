@@ -313,7 +313,9 @@ class ReplyStore:
                 'conversation_id': task.conversation_id,
                 'memory_revision': role.memory_revision,
                 'snapshot': task.config_snapshot,
-                'wake': self.activity.input_context(session = session, task = task),
+                'wake': self.activity.input_context(
+                    session = session, task = task, memory_revision = role.memory_revision,
+                ),
                 'messages': message_payloads(session = session, rows = selected),
                 'group': group,
                 'input_ids': input_ids,
@@ -334,6 +336,8 @@ class ReplyStore:
             task.input_until = context['input_until']
             task.observed_until = context['observed_until']
             task.status = 'preparing'
+            if context['wake'] is not None:
+                task.trigger = context['wake']
             session.add(
                 instance = ReplyRound(task_id = task_id, generation = task.generation, context = context)
             )
@@ -547,6 +551,7 @@ class ReplyStore:
             pending = session.scalar(statement = remaining.limit(1))
             self.activity.finish(
                 session = session, task = task, decision = decision, spoke = spoke, pending = pending is not None,
+                memory_revision = round_record.context['memory_revision'],
             )
             if room:
                 ensure_group_task(session = session, group_id = room.id, role_id = task.role_id)

@@ -201,6 +201,7 @@ class ReplyTask(Base):
     protect_first: Mapped[bool] = mapped_column(default = False)
     manual_retry: Mapped[bool] = mapped_column(default = False)
     wake_id: Mapped[str | None]
+    trigger: Mapped[dict | None] = mapped_column(JSON(none_as_null = True))
     autonomous: Mapped[bool | None]
     scene: Mapped[str | None]
     activity_kind: Mapped[str | None]
@@ -284,6 +285,7 @@ class Appointment(Base):
     conversation_id: Mapped[str] = mapped_column(ForeignKey('conversations.id'))
     task_id: Mapped[str | None] = mapped_column(ForeignKey('reply_tasks.id'))
     decision: Mapped[dict] = mapped_column(JSON)
+    intent_revision: Mapped[int | None]
     due_at: Mapped[float | None]
     deferred_until: Mapped[float] = mapped_column(default = 0)
     status: Mapped[str]
