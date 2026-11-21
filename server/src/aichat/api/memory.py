@@ -4,6 +4,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from aichat.api.dependencies import ApiServices, CurrentAccount
 from aichat.modules.memory.search import MemoryScope, SearchRequest
@@ -17,11 +18,14 @@ class MemoryAccessEdit(BaseModel):
 
 
 @router.put('/sources/{source_id}')
-def change_source(role_id: str, source_id: str, body: MemoryAccessEdit, account_id: CurrentAccount, service: ApiServices):
-    return service.memory.set_cross_access(
+async def change_source(role_id: str, source_id: str, body: MemoryAccessEdit, account_id: CurrentAccount, service: ApiServices):
+    value = await run_in_threadpool(
+        service.memory.set_cross_access,
         scope = MemoryScope(account_id = account_id, role_id = role_id, conversation_id = source_id),
         allowed = body.cross_allowed,
     )
+    service.signals.notify(account_id = account_id)
+    return value
 
 @router.get('')
 def browse(

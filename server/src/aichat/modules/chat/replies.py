@@ -163,7 +163,6 @@ class ReplyEngine:
                     account_id = account_id,
                     role_id = context['snapshot']['role_id'],
                     conversation_id = context['group']['id'] if context.get('group') else None,
-                    include_dissolved = True,
                     model_conversation_id = context['conversation_id'],
                 ),
                 budget = self.settings.memory.context_budget if budget is None else budget,

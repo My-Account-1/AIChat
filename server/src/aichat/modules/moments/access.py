@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session, aliased
 
+from aichat.modules.memory.scope import invalidate_memory
 from aichat.storage.groups import GroupMember, GroupRoom
 from aichat.storage.moments import MomentEvent, MomentRange, MomentRecord
 from aichat.storage.tables import Role
@@ -78,6 +79,9 @@ def freeze_on_loss(*, session: Session, account_id: str):
     yield
     session.flush()
     after = reach(session = session, account_id = account_id)
+    for viewer, authors in after.items():
+        if viewer != account_id and before.get(viewer, set()) != authors:
+            invalidate_memory(session = session, role = session.get(entity = Role, ident = viewer))
     lost = [
         (viewer, author)
         for viewer, authors in after.items()

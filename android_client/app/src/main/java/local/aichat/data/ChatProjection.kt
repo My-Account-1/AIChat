@@ -44,6 +44,9 @@ internal class ChatProjection(private val store: LocalStore) {
             catalog = store.cache(session).catalog ?: chat.catalog,
             groups = merge(chat.groups, delta("group"), GroupInfo::id, GroupInfo::from),
             sharedGroups = merge(chat.sharedGroups, delta("shared_group"), SharedGroup::id, SharedGroup::from),
+            memoryRevisions = if ("memory" in byKind) {
+                chat.memoryRevisions + delta("memory").associate { it.id to checkNotNull(it.value).getLong("revision") }
+            } else chat.memoryRevisions,
             stickers = merge(chat.stickers, delta("sticker"), MediaAsset::id, MediaAsset::from),
             moments = if ("moment" in byKind) {
                 merge(chat.moments, delta("moment"), MomentPost::id, MomentPost::from)

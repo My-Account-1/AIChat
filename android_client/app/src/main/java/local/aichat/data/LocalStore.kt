@@ -495,6 +495,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                     "message.upsert",
                     "preset.upsert",
                     "moment.upsert",
+                    "memory.upsert",
                     "activity_limits.upsert",
                     "defaults.upsert" -> {
                         val kind = event.getString("kind").substringBefore('.')

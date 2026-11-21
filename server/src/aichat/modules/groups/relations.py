@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from aichat.config import Settings
 from aichat.modules.accounts import AccountError
+from aichat.modules.memory.scope import invalidate_memory
 from aichat.modules.moments.access import freeze_on_loss
 from aichat.modules.activity.schedule import cancel_wakes
 from aichat.modules.sync import emit
@@ -139,6 +140,9 @@ def enter(*, session: Session, room: GroupRoom, role_id: str, sequence: int) -> 
         member.joined_after = sequence
         member.silent_until = member.last_spoke = 0
         member.waiting = False
+    else:
+        return
+    invalidate_memory(session = session, role = session.get(entity = Role, ident = role_id))
 
 
 def leave(*, session: Session, member: GroupMember, sequence: int) -> None:
@@ -150,6 +154,7 @@ def leave(*, session: Session, member: GroupMember, sequence: int) -> None:
     room = session.get(entity = GroupRoom, ident = member.group_id)
     member.history_title = room.title
     member.history_state = 'dissolved' if room.state == 'dissolved' else 'left'
+    invalidate_memory(session = session, role = session.get(entity = Role, ident = member.role_id))
     if sequence and session.get(entity = GroupBoundary, ident = (member.group_id, sequence)) is None:
         session.add(instance = GroupBoundary(group_id = member.group_id, seq = sequence))
         session.flush()

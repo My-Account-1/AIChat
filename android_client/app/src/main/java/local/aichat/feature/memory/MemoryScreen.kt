@@ -40,6 +40,8 @@ internal fun MemoryScreen(
     conversationId: String?,
     model: AppViewModel,
     connected: Boolean,
+    revision: Long,
+    canOpenChat: Boolean,
     back: () -> Unit,
     select: (String?) -> Unit,
     selectSource: (String?) -> Unit,
@@ -53,23 +55,23 @@ internal fun MemoryScreen(
     var refresh by remember { mutableIntStateOf(0) }
     var sourceRefresh by remember { mutableIntStateOf(0) }
     var records by
-        remember(friend.id, conversationId, query, start, end, refresh) {
+        remember(friend.id, conversationId, query, start, end, refresh, revision) {
             mutableStateOf(emptyList<MemoryRecord>())
         }
-    var sources by remember(friend.id) { mutableStateOf(emptyList<MemorySource>()) }
+    var sources by remember(friend.id, revision) { mutableStateOf(emptyList<MemorySource>()) }
     var sourceLoading by remember(friend.id) { mutableStateOf(true) }
     var sourceFailed by remember(friend.id) { mutableStateOf(false) }
-    var semanticStatus by remember(friend.id, conversationId) { mutableStateOf<String?>(null) }
-    var queryError by remember(friend.id, conversationId, query) { mutableStateOf<String?>(null) }
-    var nextBefore by remember(friend.id, conversationId, query, start, end, refresh) {
+    var semanticStatus by remember(friend.id, conversationId, revision) { mutableStateOf<String?>(null) }
+    var queryError by remember(friend.id, conversationId, query, revision) { mutableStateOf<String?>(null) }
+    var nextBefore by remember(friend.id, conversationId, query, start, end, refresh, revision) {
         mutableStateOf<Long?>(null)
     }
-    var loading by remember(friend.id, conversationId, query, start, end, refresh) { mutableStateOf(true) }
-    var loadError by remember(friend.id, conversationId, query, start, end, refresh) {
+    var loading by remember(friend.id, conversationId, query, start, end, refresh, revision) { mutableStateOf(true) }
+    var loadError by remember(friend.id, conversationId, query, start, end, refresh, revision) {
         mutableStateOf<String?>(null)
     }
-    val scope = key(friend.id, conversationId, query, start, end, refresh) { rememberCoroutineScope() }
-    val scroll = key(friend.id, conversationId, query, start, end, refresh) { rememberLazyListState() }
+    val scope = key(friend.id, conversationId, query, start, end, refresh, revision) { rememberCoroutineScope() }
+    val scroll = key(friend.id, conversationId, query, start, end, refresh, revision) { rememberLazyListState() }
     val focus = LocalFocusManager.current
 
     suspend fun load(before: Long?) {
@@ -102,7 +104,7 @@ internal fun MemoryScreen(
         refresh++
     }
 
-    LaunchedEffect(friend.id, connected, sourceRefresh) {
+    LaunchedEffect(friend.id, connected, sourceRefresh, revision) {
         sourceLoading = true
         sourceFailed = false
         try {
@@ -113,7 +115,7 @@ internal fun MemoryScreen(
             sourceLoading = false
         }
     }
-    LaunchedEffect(friend.id, conversationId, query, start, end, refresh) { load(before = null) }
+    LaunchedEffect(friend.id, conversationId, query, start, end, refresh, revision) { load(before = null) }
     if (anchorId != null) {
         BackHandler { select(null) }
         NearbyPage(
@@ -121,8 +123,9 @@ internal fun MemoryScreen(
             roleId = friend.id,
             anchorId = anchorId,
             conversationId = conversationId,
+            revision = revision,
             back = { select(null) },
-            openChat = openChat,
+            openChat = openChat.takeIf { canOpenChat },
         )
         return
     }
@@ -275,13 +278,14 @@ private fun NearbyPage(
     roleId: String,
     anchorId: String,
     conversationId: String?,
+    revision: Long,
     back: () -> Unit,
-    openChat: () -> Unit,
+    openChat: (() -> Unit)?,
 ) {
-    var records by remember(anchorId) { mutableStateOf(emptyList<MemoryRecord>()) }
-    var failed by remember(anchorId) { mutableStateOf(false) }
+    var records by remember(anchorId, revision) { mutableStateOf(emptyList<MemoryRecord>()) }
+    var failed by remember(anchorId, revision) { mutableStateOf(false) }
     var retry by remember(anchorId) { mutableIntStateOf(0) }
-    LaunchedEffect(anchorId, retry) {
+    LaunchedEffect(anchorId, retry, revision) {
         failed = false
         try {
             records =
@@ -300,7 +304,7 @@ private fun NearbyPage(
     } else if (records.isEmpty()) {
         LinearProgressIndicator(Modifier.fillMaxWidth())
     } else {
-        if (conversationId != "moments") SettingRow(title = "在聊天中查看", click = openChat)
+        if (openChat != null) SettingRow(title = "在聊天中查看", click = openChat)
         Spacer(Modifier.height(8.dp))
         LazyColumn(Modifier.fillMaxSize()) {
             items(records, key = { it.id }) { row ->

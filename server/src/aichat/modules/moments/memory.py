@@ -202,7 +202,8 @@ class MomentMemory:
 
     @property
     def _space(self) -> str:
-        return f'{self.semantic.config.embedding_model}:{self.semantic.config.dimension}'
+        config = self.semantic.config
+        return f'moments-v1:{config.base_url}:{config.embedding_model}:{config.dimension}'
 
     def clear(self) -> None:
         with self.database.session(write = True) as session:

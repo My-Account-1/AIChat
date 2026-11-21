@@ -73,10 +73,12 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
     }
 
     fun setAccess(roleId: String, sourceId: String, allowed: Boolean) {
+        val session = accounts.current()
         accounts.command(
-            path = "/v1/roles/$roleId/memory/sources/$sourceId", method = "PUT",
+            session = session, path = "/v1/roles/$roleId/memory/sources/$sourceId", method = "PUT",
             body = JSONObject().put("cross_allowed", allowed),
         )
+        accounts.pullAfterWrite(session)
     }
 
     private fun records(values: JSONArray): List<MemoryRecord> =

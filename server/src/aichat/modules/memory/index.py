@@ -41,7 +41,7 @@ class MemoryIndex:
         semantic = self.options.semantic
         signature = json.dumps(
             obj = [
-                'conversation-v4',
+                'conversation-v5',
                 self.options.chunk_tokens,
                 self.options.overlap_messages,
                 self.options.gap_seconds,
@@ -273,14 +273,14 @@ class MemoryIndex:
 
     def _eligible(self, sequence):
         role = aliased(Role)
-        shared = select(GroupMember.role_id).join(role, role.id == GroupMember.role_id).where(
+        member_can_read = select(GroupMember.role_id).join(role, role.id == GroupMember.role_id).where(
             GroupMember.group_id == Conversation.id,
             role.state != 'revoked',
             or_(GroupMember.active.is_(True), sequence <= GroupMember.history_until),
         ).correlate(Conversation, Message, SearchChunk).exists()
         return or_(
-            Conversation.kind == ConversationKind.GROUP, Role.state != 'revoked',
-            (Conversation.kind == ConversationKind.SHARED) & shared,
+            (Conversation.kind == ConversationKind.PRIVATE) & (Role.state != 'revoked'),
+            Conversation.kind.in_((ConversationKind.GROUP, ConversationKind.SHARED)) & member_can_read,
         )
 
     def _batch_current(self, *, session: Session, batch: list[tuple[int, str]]) -> bool:
@@ -293,10 +293,10 @@ class MemoryIndex:
 
     def _write_vectors(self, *, entries: list[tuple[int, str]], vectors: list[bytes]) -> None:
         with self.database.session(write = True) as session:
+            if not self._batch_current(session = session, batch = entries):
+                return
             for (chunk_id, body), vector in zip(entries, vectors, strict = True):
-                row = session.get(entity = SearchChunk, ident = chunk_id)
-                if row is not None and row.body == body:
-                    row.vector = vector
+                session.get(entity = SearchChunk, ident = chunk_id).vector = vector
 
     async def encode_once(self) -> bool:
         """补齐已分词片段的向量。"""

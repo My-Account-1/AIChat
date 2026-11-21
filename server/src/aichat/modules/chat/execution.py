@@ -7,7 +7,7 @@ import time
 
 from aichat.adapters.chat_completions import ModelFailure
 from aichat.adapters.credentials import CredentialFailure
-from aichat.adapters.request_scope import ReplyScopeChanged, reply_scope
+from aichat.adapters.request_scope import ReplyScopeChanged, guard_requests
 from aichat.config import Settings
 from aichat.modules.chat.tasks import ReplyStore
 from aichat.modules.chat.replies import ReplyEngine
@@ -95,16 +95,13 @@ class ReplyWorker:
             await asyncio.sleep(delay = min(delay, self.settings.chat.poll_seconds))
 
     async def execute(self, *, task_id: str) -> None:
-        token = reply_scope.set(lambda session: self.store.check_request(session = session, task_id = task_id))
-        try:
+        with guard_requests(lambda session: self.store.check_request(session = session, task_id = task_id)):
             while self.store.permitted(task_id = task_id):
                 try:
                     await self._execute(task_id = task_id)
                     return
                 except ReplyScopeChanged:
                     continue
-        finally:
-            reply_scope.reset(token)
 
     async def _execute(self, *, task_id: str) -> None:
         task = self.store.task(task_id = task_id)

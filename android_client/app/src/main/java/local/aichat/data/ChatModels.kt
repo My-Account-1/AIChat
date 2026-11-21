@@ -132,6 +132,7 @@ data class ChatData(
     val moments: List<MomentPost> = emptyList(),
     val contacts: List<HumanContact> = emptyList(),
     val sharedGroups: List<SharedGroup> = emptyList(),
+    val memoryRevisions: Map<String, Long> = emptyMap(),
 ) {
     val visibleConversations: List<ChatSummary>
         get() {

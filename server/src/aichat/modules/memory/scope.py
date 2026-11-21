@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aichat.modules.accounts import AccountError
+from aichat.modules.sync import emit
 from aichat.storage.groups import GroupMember, GroupRoom
 from aichat.storage.memory import MemorySourceSetting
 from aichat.storage.tables import Conversation, ConversationKind, Message, Role
@@ -20,7 +21,6 @@ class MemoryScope:
     account_id: str
     role_id: str
     conversation_id: str | None = None
-    include_dissolved: bool = False
     model_conversation_id: str | None = None
 
 
@@ -83,6 +83,18 @@ def moment_role(*, session: Session, scope: MemoryScope) -> Role:
     return role
 
 
+def invalidate_memory(*, session: Session, role: Role) -> None:
+    """同一修订使进行中的模型回合和创建者客户端重新读取范围。"""
+    role.memory_revision += 1
+    emit(
+        session = session,
+        account_id = role.account_id,
+        kind = 'memory.upsert',
+        entity_id = role.id,
+        payload = {'id': role.id, 'revision': role.memory_revision},
+    )
+
+
 def access(*, session: Session, scope: MemoryScope) -> Access:
     role = owned_role(session = session, scope = scope)
     conversation_id = scope.conversation_id or role.conversation_id
@@ -104,8 +116,6 @@ def access(*, session: Session, scope: MemoryScope) -> Access:
         raise AccountError(message = '找不到该记忆来源', status = 404)
     room, member, kind = match
     shared = kind == ConversationKind.SHARED
-    if room.state == 'dissolved' and not (shared or scope.include_dissolved):
-        raise AccountError(message = '找不到该记忆来源', status = 404)
     authorize_source(session = session, scope = scope, role = role, source_id = room.id, shared = shared)
     return Access(
         role = role,
@@ -127,8 +137,6 @@ def sources(*, session: Session, scope: MemoryScope) -> list[dict]:
         .where(GroupMember.role_id == role.id)
         .order_by(GroupRoom.created_at.desc())
     )
-    if not scope.include_dissolved:
-        query = query.where((GroupRoom.state != 'dissolved') | (Conversation.kind == ConversationKind.SHARED))
     values = [
         {'id': role.conversation_id, 'title': '私聊', 'source': 'private_chat', 'state': role.state},
         {'id': MOMENTS, 'title': '朋友圈', 'source': MOMENTS, 'state': 'active'},

@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from aichat.adapters.chat_completions import CompletionGateway, ModelFailure
 from aichat.adapters.credentials import CredentialFailure
+from aichat.adapters.request_scope import ReplyScopeChanged, guard_requests
 from aichat.config import ModelService, Settings
 from aichat.modules.accounts import AccountError
 from aichat.modules.activity.schedule import ActivitySchedule
@@ -65,6 +66,13 @@ class MomentInput:
     threads: dict[str, list[dict]]
     intent: str
     pictures: list[tuple[str, str]]
+    memory_revision: int
+
+    @property
+    def records(self) -> set[str]:
+        return {row['id'] for row in self.focus} | {
+            row['id'] for thread in self.threads.values() for row in thread
+        }
 
 
 class MomentActivity:
@@ -262,6 +270,7 @@ class MomentActivity:
                 threads = threads,
                 intent = task.config_snapshot['intent'],
                 pictures = pictures,
+                memory_revision = role.memory_revision,
             )
 
     async def _model_input(self, *, data: str, context: MomentInput, model: ModelService) -> str | list[dict]:
@@ -279,7 +288,27 @@ class MomentActivity:
 
     def _running(self, *, task_id: str) -> bool:
         with self.database.session() as session:
-            return session.get(entity = ReplyTask, ident = task_id).status == 'preparing'
+            task = session.get(entity = ReplyTask, ident = task_id)
+            return task.status == 'preparing' and session.get(entity = Role, ident = task.role_id).state != 'revoked'
+
+    def _check_context(self, *, session: Session, task: ReplyTask, context: MomentInput) -> None:
+        """进行中的材料必须同时满足当前互动资格与记忆范围。"""
+        role = session.get(entity = Role, ident = task.role_id)
+        if task.status != 'preparing' or role.state == 'revoked' or role.memory_revision != context.memory_revision:
+            raise ReplyScopeChanged()
+        selected = context.records
+        if not selected:
+            return
+        allowed = records(session = session, account_id = task.account_id, viewer_id = role.id, history = False)
+        visible = set(session.scalars(statement = allowed.with_only_columns(MomentRecord.id).where(
+            MomentRecord.id.in_(selected),
+        )))
+        if visible != selected:
+            raise ReplyScopeChanged()
+
+    def _check_request(self, *, session: Session, task_id: str, context: MomentInput) -> None:
+        task = session.get(entity = ReplyTask, ident = task_id)
+        self._check_context(session = session, task = task, context = context)
 
     def _retry_direct_event(self, *, task_id: str, error: str) -> bool:
         """用户评论遇到供应商失败时保留待处理记录，稍后再领一次。"""
@@ -307,6 +336,7 @@ class MomentActivity:
             task = session.get(entity = ReplyTask, ident = task_id)
             if task.status != 'preparing':
                 return
+            self._check_context(session = session, task = task, context = context)
             role = session.get(entity = Role, ident = task.role_id)
             kind = task.activity_kind
             published = False
@@ -408,13 +438,22 @@ class MomentActivity:
 
     async def execute(self, *, task_id: str) -> None:
         """准备阶段整理资料，回复阶段只决定角色实际采取的行动。"""
-        with self.database.session() as session:
-            task = session.get(entity = ReplyTask, ident = task_id)
-        context = MomentInput(focus = [], threads = {}, intent = '', pictures = [])
-        try:
-            if task.status != 'preparing':
-                return
+        while self._running(task_id = task_id):
+            with self.database.session() as session:
+                task = session.get(entity = ReplyTask, ident = task_id)
             context = self._context(task = task)
+            with guard_requests(lambda session: self._check_request(
+                session = session, task_id = task_id, context = context,
+            )):
+                try:
+                    await self._execute(task = task, context = context)
+                    return
+                except ReplyScopeChanged:
+                    continue
+
+    async def _execute(self, *, task: ReplyTask, context: MomentInput) -> None:
+        task_id = task.id
+        try:
             if not context.focus and task.activity_kind != 'publish':
                 self._finish(task_id = task_id, context = context, decision = None)
                 return
@@ -485,6 +524,8 @@ class MomentActivity:
                     self._finish(task_id = task.id, context = context, decision = decision)
                     return
             raise ModelFailure('模型未提供完整的朋友圈决定')
+        except ReplyScopeChanged:
+            raise
         except CredentialFailure as error:
             self._finish(task_id = task.id, context = context, decision = None, error = str(error))
         except ModelFailure as error:

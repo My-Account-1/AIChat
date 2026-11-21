@@ -13,6 +13,7 @@ from aichat.modules.activity.schedule import cancel_wakes
 from aichat.modules.chat.access import shared_roster
 from aichat.modules.chat.conversations import ChatStore, now_text
 from aichat.modules.groups.relations import enter, last_sequence, leave, members
+from aichat.modules.memory.scope import invalidate_memory
 from aichat.modules.moments.access import freeze_on_loss
 from aichat.modules.sync import emit
 from aichat.storage.contacts import DirectContact
@@ -247,7 +248,7 @@ class SharedGroups:
                     row.allow_direct = allow_direct
                 if allow_personal_memory is not None:
                     if row.allow_personal_memory != allow_personal_memory:
-                        role.memory_revision += 1
+                        invalidate_memory(session = session, role = role)
                     row.allow_personal_memory = allow_personal_memory
                 if allow_autonomy is not None:
                     row.allow_autonomy = allow_autonomy

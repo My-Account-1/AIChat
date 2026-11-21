@@ -16,7 +16,7 @@ from aichat.modules.accounts import AccountError
 from aichat.modules.chat.messages import message_payloads
 from aichat.modules.media.assets import memory_body
 from aichat.modules.groups.relations import model_roster
-from aichat.modules.memory.scope import Access, MemoryScope, access, sources
+from aichat.modules.memory.scope import Access, MemoryScope, access, invalidate_memory, sources
 from aichat.storage.groups import GroupName
 from aichat.modules.memory.text import normalize, terms
 from aichat.storage.database import Database
@@ -122,7 +122,7 @@ class Memory:
                 role_id = scope.role_id, source_id = source['id'], allowed = allowed,
             ))
             if source['cross_allowed'] != allowed:
-                session.get(entity = Role, ident = scope.role_id).memory_revision += 1
+                invalidate_memory(session = session, role = session.get(entity = Role, ident = scope.role_id))
             return source | {'cross_allowed': allowed}
 
     def _shared_semantic(self, *, scope: MemoryScope) -> str | None:

@@ -576,6 +576,10 @@ internal fun AppNavigation(
                                     conversationId = page.source,
                                     model = model,
                                     connected = state.connected,
+                                    revision = state.chat.memoryRevisions[friend.id] ?: 0,
+                                    canOpenChat = page.source == null ||
+                                        state.chat.sharedGroups.any { it.id == page.source } ||
+                                        state.chat.groups.any { it.id == page.source && it.state != "dissolved" },
                                     back = ::back,
                                     select = { replace(page.copy(anchor = it)) },
                                     selectSource = { replace(page.copy(source = it, anchor = null)) },
