@@ -33,8 +33,8 @@ import local.aichat.data.Friend
 import local.aichat.data.MediaAsset
 import local.aichat.data.MomentPerson
 import local.aichat.data.MomentPost
-import local.aichat.feature.chat.ChatAssetImage
-import local.aichat.feature.chat.ImagePreview
+import local.aichat.ui.AssetImage
+import local.aichat.ui.ImagePreview
 import local.aichat.ui.Avatar
 import local.aichat.ui.Header
 import local.aichat.ui.messageTime
@@ -349,7 +349,7 @@ private fun MomentPhotos(assets: List<MediaAsset>, model: AppViewModel, preview:
     val placeholder = MaterialTheme.colorScheme.surfaceVariant
     if (assets.size == 1) {
         val image = assets.single()
-        ChatAssetImage(
+        AssetImage(
             asset = image, model = model,
             modifier = Modifier.widthIn(max = 196.dp).fillMaxWidth().height(146.dp).clip(shape)
                 .background(placeholder).clickable(onClickLabel = "查看图片") { preview(image) },
@@ -362,7 +362,7 @@ private fun MomentPhotos(assets: List<MediaAsset>, model: AppViewModel, preview:
         for (row in assets.chunked(columns)) {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 row.forEach { image ->
-                    ChatAssetImage(
+                    AssetImage(
                         asset = image, model = model,
                         modifier = Modifier.weight(1f).aspectRatio(1f).clip(shape)
                             .background(placeholder).clickable(onClickLabel = "查看图片") { preview(image) },

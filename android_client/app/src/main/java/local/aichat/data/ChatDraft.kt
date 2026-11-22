@@ -16,15 +16,15 @@ data class ChatDraft(
     fun touched(after: Long = updatedAt): ChatDraft =
         if (isEmpty) ChatDraft() else copy(updatedAt = maxOf(System.currentTimeMillis(), after + 1))
 
-    fun startsMention(value: String, at: Int): Boolean =
-        value.getOrNull(at) == '@' && text.getOrNull(at) != '@'
-
-    fun edit(value: String): ChatDraft {
-        if (value == text) return this
-        val prefix = text.commonPrefixWith(value).length
-        val suffix = text.drop(prefix).commonSuffixWith(value.drop(prefix)).length
-        return replace(value, prefix, text.length - suffix)
-    }
+    /** 使用输入法报告的原区间，重名提及仍分别关联各自的 ID。 */
+    internal fun edit(changes: List<DraftEdit>): ChatDraft =
+        changes.sortedByDescending(DraftEdit::start).fold(this) { draft, change ->
+            draft.replace(
+                value = draft.text.replaceRange(change.start, change.end, change.inserted),
+                start = change.start,
+                end = change.end,
+            )
+        }
 
     private fun replace(value: String, start: Int, end: Int): ChatDraft {
         val shift = value.length - text.length
@@ -99,3 +99,6 @@ data class ChatDraft(
 
 /** 半开区间覆盖提及文本，不占用后面的普通空格。 */
 data class DraftMention(val roleId: String, val start: Int, val end: Int)
+
+/** 一条输入事务对应的原区间及插入正文。 */
+internal data class DraftEdit(val start: Int, val end: Int, val inserted: String)

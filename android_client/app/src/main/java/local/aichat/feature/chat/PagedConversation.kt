@@ -16,6 +16,7 @@ internal data class ChatPaging(
     val older: Boolean,
     val newer: Boolean,
     val canReadToTail: Boolean,
+    val atLatestWindow: Boolean,
     val anchorSettled: Boolean,
     val loading: Boolean,
     val error: String?,
@@ -100,9 +101,17 @@ private fun ConversationWindow(
     }
 
     LaunchedEffect(Unit) {
-        window = model.cachedChatHead(target.id, historyScope, restoreId)
-        if (connection.httpReady) read(Load.Initial)
-        else error = if (window != null) "已显示本机记录" else "聊天记录加载失败"
+        val cached = model.cachedChatHead(target.id, historyScope, restoreId)
+        window = cached
+        if (connection.httpReady) {
+            read(Load.Initial)
+        } else {
+            if (cached?.confirmed == true && (restoreId == null || cached.messages.any { it.id == restoreId })) {
+                loaded = true
+                failed = Load.Newer
+            }
+            error = if (cached != null) "已显示本机记录" else "聊天记录加载失败"
+        }
     }
     LaunchedEffect(connection.httpReady, connection.httpEpoch, loading, error) {
         if (connection.httpReady && !loading && error != null && connection.httpEpoch > failedEpoch) {
@@ -143,6 +152,7 @@ private fun ConversationWindow(
             older = state.connected && current?.older == true,
             newer = current != null && newer,
             canReadToTail = canReadToTail,
+            atLatestWindow = current?.newer != true,
             anchorSettled = loaded || (!connection.httpReady && !loading && error != null),
             loading = loading,
             error = error,

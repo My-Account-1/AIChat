@@ -17,8 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -30,7 +29,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
-import local.aichat.data.fitsTextLimit
 import local.aichat.data.ChatDraft
 import local.aichat.data.ChatMessage
 import local.aichat.data.Friend
@@ -116,7 +114,8 @@ internal fun ConversationPage(
     val direct = (target as? ConversationTarget.Direct)?.friend
     val human = (target as? ConversationTarget.Human)?.contact
     val shared = (target as? ConversationTarget.Shared)?.group
-    val membershipId = shared?.membershipId ?: human?.friendshipId
+    val access = state.chat.historyAccess.getValue(conversationId)
+    val membershipId = access.generation
     val friends = remember(state.chat.friends) { state.chat.friends.associateBy { it.id } }
     val participants =
         remember(group, friends) {
@@ -127,7 +126,12 @@ internal fun ConversationPage(
     val accountId = state.profile?.id
     val mentionOptions = remember(group, participants, shared, contacts, friends, accountId) {
         if (group != null) participants.map {
-            MentionOption(it.id, group.groupName(it), it.avatar, listOf(it.nickname, it.remark))
+            MentionOption(
+                id = it.id, name = group.groupName(it), avatar = it.avatar,
+                aliases = listOf(it.nickname, it.remark),
+                detail = "AI 角色",
+                identity = it.remark.ifBlank { it.nickname.takeIf { name -> name != group.groupName(it) }.orEmpty() },
+            )
         } else shared?.orderedMembers(accountId).orEmpty().filter { it.id != accountId }.map {
             MentionOption(
                 id = it.id, name = it.displayName, avatar = null,
@@ -170,18 +174,27 @@ internal fun ConversationPage(
     val keyboard = LocalSoftwareKeyboardController.current
 
     val draft = state.chat.drafts[conversationId] ?: ChatDraft()
-    var editor by
-        rememberSaveable(state.identityKey, conversationId, stateSaver = TextFieldValue.Saver) {
-            mutableStateOf(TextFieldValue(draft.text, model.draftSelection(conversationId, draft.text)))
-        }
-    SideEffect { model.rememberDraftSelection(state.identityKey, conversationId, editor.text, editor.selection) }
+    val editor = rememberSaveable(state.identityKey, conversationId, saver = TextFieldState.Saver) {
+        TextFieldState(draft.text, model.draftSelection(conversationId, draft.text))
+    }
+    val selection = editor.selection
+    val editorText = editor.text.toString()
+    SideEffect { model.rememberDraftSelection(state.identityKey, conversationId, editorText, selection) }
     fun edit(value: ChatDraft) {
         if (!restoringDraft) model.draft(conversationId, value)
     }
 
     LaunchedEffect(draft.text) {
         val current = model.chatDraft(conversationId).text
-        if (editor.text != current) editor = TextFieldValue(current, TextRange(current.length))
+        if (editor.text.toString() != current) editor.showDraft(current)
+    }
+
+    val input = rememberDraftInput(state.chat.messageTextLimit) { change ->
+        if (!restoringDraft) {
+            val current = model.chatDraft(conversationId)
+            edit(current.edit(change.changes))
+            if (mentionOptions.isNotEmpty() && change.opensMention) mentionPicker = true
+        }
     }
 
     fun mention(person: MentionOption) {
@@ -198,7 +211,7 @@ internal fun ConversationPage(
                 maxLength = state.chat.messageTextLimit,
             )
         if (updated != current) {
-            editor = TextFieldValue(updated.text, TextRange(updated.mentions.last().end + 1))
+            editor.showDraft(updated.text, updated.mentions.last().end + 1)
             edit(updated)
             focusComposer = true
         }
@@ -216,12 +229,21 @@ internal fun ConversationPage(
         }
     }
     val messages = paging.messages
+    val recent = state.chat.messagesByConversation[conversationId].orEmpty()
+    val deliveredIds = state.chat.recentDeliveries[conversationId].orEmpty()
+    val echoes = remember(messages, recent, deliveredIds, access, paging.atLatestWindow) {
+        if (!access.canSend || !paging.atLatestWindow || deliveredIds.isEmpty()) emptyList()
+        else {
+            val tail = messages.lastOrNull()?.seq ?: 0
+            recent.filter { it.id in deliveredIds && it.seq > tail && access.allows(it.seq) }
+        }
+    }
     val outbox =
-        remember(state.chat.outbox, conversationId, shared?.active, paging.newer) {
-            if (shared?.active == false || paging.newer) emptyList()
+        remember(state.chat.outbox, conversationId, access, paging.atLatestWindow) {
+            if (!access.canSend || !paging.atLatestWindow) emptyList()
             else state.chat.outbox.filter { it.conversationId == conversationId }
         }
-    val displayed = remember(messages, outbox) { (messages + outbox).asReversed() }
+    val displayed = remember(messages, echoes, outbox) { (messages + echoes + outbox).asReversed() }
     val messageIndex =
         remember(displayed) {
             displayed.mapIndexed { index, message -> message.id to index }.toMap()
@@ -429,23 +451,8 @@ internal fun ConversationPage(
         }
         if (paging.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         paging.error?.let { SettingRow(it, value = "重试", click = paging.retry) }
-        if (paging.newer) Row(
-            Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface),
-            horizontalArrangement = Arrangement.End,
-        ) {
-            TextButton(enabled = !paging.loading, onClick = paging.loadNewer) { Text("较新记录") }
-            TextButton(enabled = !paging.loading, onClick = paging.latest) { Text("回到最新") }
-        }
-        if (state.connected && !paging.newer && !paging.canReadToTail && (summary?.unread ?: 0) > 0 &&
-            latest > (summary?.readSeq ?: 0) && bottomVisible && !pendingAnchor
-        ) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                TextButton(
-                    onClick = { model.markRead(conversationId, latest) },
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                ) { Text("标为已读", style = MaterialTheme.typography.labelMedium) }
-            }
-        }
+        val offerRead = state.connected && !paging.newer && !paging.canReadToTail &&
+            (summary?.unread ?: 0) > 0 && latest > (summary?.readSeq ?: 0) && bottomVisible && !pendingAnchor
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             reverseLayout = true,
@@ -526,8 +533,25 @@ internal fun ConversationPage(
                 TextButton(onClick = paging.loadOlder, enabled = !paging.loading) { Text("加载更早消息") }
             }
         }
-        ReplyStatus(summary?.replyFailures.orEmpty(), state.busy || target.state != "active", ::name) {
-            model.retryReply(conversationId, it)
+        if (paging.newer || offerRead) Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+        ) {
+            if (paging.newer) {
+                TextButton(enabled = state.connected && !paging.loading, onClick = paging.loadNewer) {
+                    Text("较新记录")
+                }
+                TextButton(enabled = state.connected && !paging.loading, onClick = paging.latest) {
+                    Text("回到最新")
+                }
+            } else {
+                TextButton(onClick = { model.markRead(conversationId, latest) }) {
+                    Text("标为已读", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+        ReplyStatus(summary?.replyFailures.orEmpty(), state.busy || target.state != "active", ::name) { role, failure ->
+            model.retryReply(conversationId, role, failure)
         }
         if (target.state == "active") {
             draft.reference?.let { id ->
@@ -577,22 +601,7 @@ internal fun ConversationPage(
                             }
                         }),
                 value = editor,
-                change = { value ->
-                    if (!restoringDraft && value.text.fitsTextLimit(state.chat.messageTextLimit)) {
-                        editor = value
-                        val current = model.chatDraft(conversationId)
-                        if (value.text != current.text) {
-                            val at = value.selection.start - 1
-                            if (
-                                mentionOptions.isNotEmpty() &&
-                                    value.selection.collapsed &&
-                                    current.startsMention(value.text, at)
-                            )
-                                mentionPicker = true
-                            edit(current.edit(value.text))
-                        }
-                    }
-                },
+                change = input,
                 focus = fieldFocus,
                 send = { send() },
             )
@@ -637,7 +646,7 @@ internal fun ConversationPage(
                 model.restoreMessageDraft(message) { restored ->
                     restoringDraft = false
                     if (restored != null) {
-                        editor = TextFieldValue(restored.text, TextRange(restored.text.length))
+                        editor.showDraft(restored.text)
                         voiceMode = false
                         mediaPanel = null
                         focusComposer = true

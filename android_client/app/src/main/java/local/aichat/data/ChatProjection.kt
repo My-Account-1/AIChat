@@ -31,12 +31,23 @@ internal class ChatProjection(private val store: LocalStore) {
         val byKind = changes.groupBy { it.kind }
         fun delta(kind: String) = byKind[kind].orEmpty()
         val timelines = store.changedTimelines(session, after = revision, through = through)
+        val changedTimelines = timelines.associateWith { store.recentMessages(session, it) }
+        val previousOutbox = chat.outbox.mapTo(hashSetOf(), ChatMessage::id)
+        val recentDeliveries = chat.recentDeliveries.toMutableMap()
+        for ((id, rows) in changedTimelines) {
+            val known = recentDeliveries[id].orEmpty()
+            val receipts = rows.filter { it.id in previousOutbox || it.id in known }
+                .takeLast(8).mapTo(hashSetOf(), ChatMessage::id)
+            if (receipts.isEmpty()) recentDeliveries.remove(id)
+            else recentDeliveries[id] = receipts
+        }
         chat = chat.copy(
             friends = merge(chat.friends, delta("role"), Friend::id, Friend::from),
             contacts = merge(chat.contacts, delta("contact"), HumanContact::id, HumanContact::from),
             conversations = merge(chat.conversations, delta("conversation"), ChatSummary::id, ChatSummary::from),
             messagesByConversation = if (timelines.isEmpty()) chat.messagesByConversation
-                else chat.messagesByConversation + timelines.associateWith { store.recentMessages(session, it) },
+                else chat.messagesByConversation + changedTimelines,
+            recentDeliveries = recentDeliveries,
             presets = merge(chat.presets, delta("preset"), CharacterPreset::id) {
                 CharacterPreset(it.getString("id"), it.getJSONObject("config"))
             },

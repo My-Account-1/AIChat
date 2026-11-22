@@ -639,11 +639,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun markRead(conversationId: String, seq: Long) = readReceipts.submit(conversationId, seq)
 
-    fun retryReply(conversationId: String, roleId: String? = null) =
-        action(block = {
-            val role = roleId?.let { "?role_id=$it" }.orEmpty()
-            chats.command("/v1/conversations/$conversationId/retry$role", "POST")
-        })
+    fun retryReply(conversationId: String, roleId: String, failureId: String) = action(block = {
+        val session = accounts.current()
+        val query = "role_id=" + android.net.Uri.encode(roleId) + "&failure_id=" + android.net.Uri.encode(failureId)
+        try {
+            accounts.command(session, "/v1/conversations/$conversationId/retry?$query", "POST")
+        } catch (error: ApiException) {
+            if (error.code == "reply_failure_changed") accounts.pullAfterWrite(session)
+            throw error
+        }
+        accounts.pullAfterWrite(session)
+    })
 
     fun saveMomentDraft(draft: MomentDraft?, settled: (Boolean) -> Unit) {
         val session = accounts.session ?: return

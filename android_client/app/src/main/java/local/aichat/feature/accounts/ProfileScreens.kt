@@ -105,6 +105,7 @@ internal fun SettingsPage(
         Spacer(Modifier.height(10.dp))
         SettingRow(title = "新好友默认模型", click = defaults)
         SettingRow(title = "自主活动额度", click = activity.takeIf { state.chat.activityLimits.has("private") })
+        Spacer(Modifier.height(10.dp))
         SettingRow(title = "已停用的联系人", click = stoppedContacts)
         Spacer(Modifier.height(10.dp))
         SettingRow(

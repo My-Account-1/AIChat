@@ -30,6 +30,7 @@ import java.io.File
 import java.io.IOException
 import local.aichat.app.AppViewModel
 import local.aichat.data.MediaAsset
+import local.aichat.ui.AssetImage
 import local.aichat.data.MediaInput
 import local.aichat.platform.mediaInput
 
@@ -206,7 +207,7 @@ private fun StickerPicker(
                     }
                 }
             items(items, key = { it.id }) { asset ->
-                ChatAssetImage(
+                AssetImage(
                     asset,
                     model,
                     Modifier.height(66.dp).clickable(enabled = !busy) { send(asset) },

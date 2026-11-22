@@ -14,7 +14,7 @@ import local.aichat.data.ReplyFailure
 
 @Composable
 internal fun ReplyStatus(
-    failures: List<ReplyFailure>, busy: Boolean, name: (String, String) -> String, retry: (String) -> Unit,
+    failures: List<ReplyFailure>, busy: Boolean, name: (String, String) -> String, retry: (String, String) -> Unit,
 ) {
     if (failures.isEmpty()) return
     var open by remember { mutableStateOf(false) }
@@ -39,9 +39,9 @@ internal fun ReplyStatus(
                             Text(name(failure.roleId, failure.name))
                             Text(failure.text, style = MaterialTheme.typography.bodySmall)
                         }
-                        if (failure.retry) TextButton(enabled = !busy, onClick = {
+                        if (failure.failureId != null) TextButton(enabled = !busy, onClick = {
                             open = false
-                            retry(failure.roleId)
+                            retry(failure.roleId, failure.failureId)
                         }) { Text("重试") }
                     }
                     HorizontalDivider()

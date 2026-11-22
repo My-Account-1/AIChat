@@ -171,6 +171,18 @@ internal fun MemoryScreen(
             picker = "source"
         })
 
+        if (current != null) SwitchRow(
+            label = if (current.kind == "shared_chat") "允许在私聊和个人群中使用" else "允许在其他会话使用",
+            checked = current.crossAllowed,
+            enabled = connected,
+            modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
+            change = { allowed ->
+                model.setMemoryAccess(friend.id, current.id, allowed) {
+                    sources = sources.map { if (it.id == current.id) it.copy(crossAllowed = allowed) else it }
+                }
+            },
+        )
+        Spacer(Modifier.height(10.dp))
         SettingRow(
             "日期",
             value = start?.let {
@@ -205,17 +217,6 @@ internal fun MemoryScreen(
             }
         }
         Spacer(Modifier.height(6.dp))
-        if (current != null) SwitchRow(
-            label = if (current.kind == "shared_chat") "允许在私聊和个人群中使用" else "允许在其他会话使用",
-            checked = current.crossAllowed,
-            enabled = connected,
-            modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
-            change = { allowed ->
-                model.setMemoryAccess(friend.id, current.id, allowed) {
-                    sources = sources.map { if (it.id == current.id) it.copy(crossAllowed = allowed) else it }
-                }
-            },
-        )
         Text(
             text = if (query.isNotBlank()) "搜索结果" else sourceTitle,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),

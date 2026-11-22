@@ -78,16 +78,19 @@ private sealed interface Page : Serializable {
     fun available(state: AppState): Boolean {
         fun role(id: String, showRevoked: Boolean = false) =
             state.chat.friends.any { it.id == id && (showRevoked || it.state != "revoked") }
-        fun group(id: String) = state.chat.groups.any { it.id == id && it.state != "dissolved" }
+        val access = state.chat.historyAccess
+        fun group(id: String) = id in access
         fun person(id: String) = state.chat.contacts.any { it.id == id && it.visible }
         fun shared(id: String, activeOnly: Boolean = false) =
-            state.chat.sharedGroups.any { it.id == id && (!activeOnly || it.active) }
+            access[id]?.let { !activeOnly || it.canSend } == true
+        fun roleHistory(id: String) = state.chat.friends.any { it.id == id && it.conversationId in access }
+        fun humanHistory(id: String) = state.chat.contacts.any { it.id == id && it.conversationId in access }
         return when (this) {
             is Role -> role(id, showRevoked = fromGroup)
             is RoleRemark -> role(roleId)
             is FriendSettings -> role(roleId)
-            is PrivateChat -> role(roleId)
-            is HumanChat -> person(peerId)
+            is PrivateChat -> roleHistory(roleId)
+            is HumanChat -> humanHistory(peerId)
             is HumanProfile -> person(peerId)
             is HumanRemark -> person(peerId)
             is GroupChat -> group(id)
@@ -107,7 +110,7 @@ private sealed interface Page : Serializable {
             }
             is NewSharedGroup -> source == null || group(source)
             is CommonGroups -> role(roleId)
-            is Search -> conversationId == null || state.chat.visibleConversations.any { it.id == conversationId }
+            is Search -> conversationId == null || conversationId in access
             is Memory -> role(roleId)
             is Editor -> when (kind) {
                 CharacterEditKind.EditRole -> role(checkNotNull(entityId))

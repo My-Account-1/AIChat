@@ -36,6 +36,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
+import local.aichat.ui.PhotoPreview
 import java.io.IOException
 import java.util.UUID
 import local.aichat.app.AppState
@@ -227,18 +228,17 @@ internal fun PublishMomentPage(
         }
     }
     preview?.let { location ->
-        androidx.compose.ui.window.Dialog(
-            onDismissRequest = { preview = null },
-            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
-        ) {
-            Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black), contentAlignment = Alignment.Center) {
-                coil3.compose.AsyncImage(
-                    model = location.toUri(),
-                    contentDescription = "草稿图片",
-                    modifier = Modifier.fillMaxSize().clickable { preview = null },
-                    contentScale = androidx.compose.ui.layout.ContentScale.Fit,
-                )
-            }
+        PhotoPreview(
+            count = photos.size,
+            initial = photos.indexOfFirst { it.location == location },
+            dismiss = { preview = null },
+        ) { index, modifier ->
+            coil3.compose.AsyncImage(
+                model = photos[index].location.toUri(),
+                contentDescription = "草稿图片",
+                modifier = modifier,
+                contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+            )
         }
     }
     if (exit) {

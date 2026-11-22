@@ -5,10 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -56,7 +54,13 @@ internal fun MentionPicker(
                     Spacer(Modifier.width(12.dp))
                     Column {
                         Text(person.name, color = MaterialTheme.colorScheme.onSurface)
-                        val note = listOfNotNull(person.detail, person.identity.takeIf { repeated.getValue(person.name) > 1 })
+                        val identity = if (repeated.getValue(person.name) > 1) {
+                            val label = person.identity.orEmpty()
+                            val ambiguous = options.count { it.name == person.name && it.identity.orEmpty() == label } > 1
+                            if (ambiguous || label.isBlank()) listOf(label, person.id.takeLast(6)).filter(String::isNotBlank)
+                                .joinToString(" · ") else label
+                        } else null
+                        val note = listOfNotNull(person.detail, identity)
                         if (note.isNotEmpty()) Text(note.joinToString(" · "),
                             color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                     }
@@ -64,22 +68,13 @@ internal fun MentionPicker(
             }
         }
     }
-    if (options.size >= 8) {
-        Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).imePadding()) {
-                Header(title = title, back = dismiss)
-                Box(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                    CompactSearch(search, { search = it }, "搜索成员")
-                }
-                rows(Modifier.weight(1f))
+    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).imePadding()) {
+            Header(title = title, back = dismiss)
+            Box(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                CompactSearch(search, { search = it }, "搜索成员")
             }
+            rows(Modifier.weight(1f))
         }
-    } else {
-        AlertDialog(
-            onDismissRequest = dismiss,
-            title = { Text(title) },
-            text = { rows(Modifier.heightIn(max = 280.dp)) },
-            confirmButton = { TextButton(onClick = dismiss) { Text("取消") } },
-        )
     }
 }

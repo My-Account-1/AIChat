@@ -38,7 +38,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
-import kotlinx.coroutines.launch
 import local.aichat.ui.*
 
 @Composable
@@ -352,8 +351,6 @@ internal fun HomePage(
                 alphabet.getBucket(alphabet.getBucketIndex(it.name))?.label ?: "#"
             }.toSortedMap(compareBy({ it.length != 1 || !it[0].isLetter() }, { it }))
             else mapOf("" to rows)
-            var jump by remember { mutableStateOf(false) }
-            val scope = rememberCoroutineScope()
             val scroll = contactScroll[contactFilter]
             Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
                 SettingRow(
@@ -368,11 +365,6 @@ internal fun HomePage(
                         selected = contactFilter,
                         select = { contactFilter = it },
                     )
-                }
-                if (sections.size > 1) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        TextButton(onClick = { jump = true }) { Text("按字母定位") }
-                    }
                 }
                 LazyColumn(state = scroll, modifier = Modifier.fillMaxWidth().weight(1f)) {
                     for ((letter, entries) in sections) {
@@ -393,34 +385,6 @@ internal fun HomePage(
                         }
                     }
                 }
-            }
-            if (jump) {
-                var position = 0
-                val choices = sections.map { (letter, entries) ->
-                    (letter to position).also { position += entries.size + 1 }
-                }
-                AlertDialog(
-                    onDismissRequest = { jump = false },
-                    title = { Text("按字母定位") },
-                    text = {
-                        Column {
-                            for (line in choices.chunked(6)) Row(Modifier.fillMaxWidth()) {
-                                for ((letter, index) in line) {
-                                    TextButton(
-                                        onClick = {
-                                            jump = false
-                                            scope.launch { scroll.scrollToItem(index) }
-                                        },
-                                        modifier = Modifier.weight(1f),
-                                        contentPadding = PaddingValues(0.dp),
-                                    ) { Text(letter) }
-                                }
-                                repeat(6 - line.size) { Spacer(Modifier.weight(1f)) }
-                            }
-                        }
-                    },
-                    confirmButton = { TextButton(onClick = { jump = false }) { Text("取消") } },
-                )
             }
         }
         2 -> {

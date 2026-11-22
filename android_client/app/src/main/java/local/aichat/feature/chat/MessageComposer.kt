@@ -4,6 +4,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.InputTransformation
+import androidx.compose.foundation.text.input.TextFieldDecorator
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AddCircleOutline
 import androidx.compose.material.icons.outlined.Keyboard
@@ -19,13 +23,12 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 
 @Composable
 internal fun MessageComposer(
-    value: TextFieldValue,
-    change: (TextFieldValue) -> Unit,
+    value: TextFieldState,
+    change: InputTransformation,
     send: () -> Unit,
     focus: FocusRequester,
     busy: Boolean,
@@ -57,8 +60,8 @@ internal fun MessageComposer(
             }
         } else
             BasicTextField(
-                value = value,
-                onValueChange = change,
+                state = value,
+                inputTransformation = change,
                 enabled = !busy,
                 modifier =
                     Modifier.weight(1f).focusRequester(focus).onFocusChanged {
@@ -71,8 +74,8 @@ internal fun MessageComposer(
                         color = MaterialTheme.colorScheme.onSurface
                     ),
                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                maxLines = 5,
-                decorationBox = { field ->
+                lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 5),
+                decorator = TextFieldDecorator { field ->
                     Box(
                         Modifier.fillMaxWidth()
                             .heightIn(min = 48.dp)

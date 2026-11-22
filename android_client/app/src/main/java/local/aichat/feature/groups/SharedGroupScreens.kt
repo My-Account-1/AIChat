@@ -139,7 +139,7 @@ internal fun SharedGroupSettings(
                     ) {
                         Avatar(size = 40, imageData = sharedAvatarData(group.id, member.avatarId, state.connected, model))
                         Text(
-                            state.chat.displayName(member.id, member.displayName), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                            state.chat.displayName(member.id, member.displayName), maxLines = 1, overflow = TextOverflow.Ellipsis,
                             textAlign = TextAlign.Center,
                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
                             style = MaterialTheme.typography.bodySmall,
@@ -166,6 +166,7 @@ internal fun SharedGroupSettings(
         Spacer(Modifier.height(10.dp))
         SettingRow(title = "查找聊天记录", click = search)
         if (group.active) {
+            Spacer(Modifier.height(10.dp))
             SwitchRow(
                 label = "消息免打扰",
                 checked = group.id in state.alerts.muted,

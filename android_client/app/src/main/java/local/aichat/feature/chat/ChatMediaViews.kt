@@ -6,8 +6,6 @@ import android.media.MediaPlayer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
@@ -18,16 +16,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import coil3.compose.AsyncImage
-import coil3.request.CachePolicy
-import coil3.request.ImageRequest
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -39,13 +30,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import local.aichat.app.AppViewModel
 import local.aichat.data.ApiException
 import local.aichat.data.MediaAsset
+import local.aichat.ui.AssetImage
 
 /** 每个会话只保留一条正在播放的录音。 */
 internal class VoicePlayback(private val scope: CoroutineScope) {
@@ -120,79 +110,6 @@ internal fun rememberVoicePlayback(): VoicePlayback {
 }
 
 @Composable
-internal fun ChatAssetImage(
-    asset: MediaAsset,
-    model: AppViewModel,
-    modifier: Modifier,
-    bound: Int = 540,
-    fitPhoto: Boolean = false,
-    crop: Boolean = false,
-) {
-    val identity by remember(model) { model.state.map { it.identityKey }.distinctUntilChanged() }
-        .collectAsState(initial = "")
-    var source by remember(identity, asset.id, bound) { mutableStateOf<File?>(null) }
-    var ratio by remember(identity, asset.id) { mutableFloatStateOf(1f) }
-    val context = LocalContext.current
-    var failed by remember(asset.id, bound) { mutableStateOf(false) }
-    var retryable by remember(asset.id, bound) { mutableStateOf(false) }
-    var attempt by remember(asset.id, bound) { mutableIntStateOf(0) }
-    val connected by remember(model) { model.state.map { it.connected }.distinctUntilChanged() }
-        .collectAsState(initial = false)
-    LaunchedEffect(connected) {
-        if (connected && retryable) attempt++
-    }
-    LaunchedEffect(identity, asset.id, asset.status, bound, model, attempt) {
-        if (identity.isEmpty()) return@LaunchedEffect
-        failed = false
-        retryable = false
-        try {
-            source = model.assetFile(asset)
-        } catch (error: IOException) {
-            failed = true
-            retryable = error !is ApiException || error.status in 500..599 || error.status == 429
-        }
-    }
-    val sizing = if (fitPhoto) {
-        val width = if (ratio >= 1f) 188.dp else (180 * ratio).coerceAtLeast(64f).dp
-        val height = if (ratio >= 1f) (188 / ratio).coerceAtLeast(60f).dp else 180.dp
-        Modifier.size(width, height)
-    } else Modifier
-    Box(sizing.then(modifier), contentAlignment = Alignment.Center) {
-        val file = source
-        if (file != null && !failed) {
-            val request = remember(context, file, bound) {
-                ImageRequest.Builder(context)
-                    .data(file)
-                    .size(bound)
-                    .diskCachePolicy(CachePolicy.DISABLED)
-                    .build()
-            }
-            AsyncImage(
-                model = request,
-                contentDescription = if (asset.kind == "sticker") asset.description.ifBlank { asset.name } else "图片",
-                modifier = Modifier.fillMaxSize(),
-                contentScale = if (crop) ContentScale.Crop else ContentScale.Fit,
-                onSuccess = {
-                    val image = it.result.image
-                    ratio = image.width.toFloat() / image.height
-                },
-                onError = { failed = true },
-            )
-        } else if (failed && retryable) {
-            IconButton(onClick = { attempt++ }) {
-                Icon(Icons.Outlined.Refresh, contentDescription = "重新加载图片")
-            }
-        } else {
-            Icon(
-                if (failed) Icons.Outlined.BrokenImage else Icons.Outlined.Image,
-                contentDescription = if (failed) "图片加载失败" else "正在加载图片",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
-
-@Composable
 internal fun ChatAttachment(
     messageId: String,
     asset: MediaAsset,
@@ -204,7 +121,7 @@ internal fun ChatAttachment(
         "image",
         "sticker" -> {
             val size = if (asset.kind == "sticker") Modifier.size(110.dp) else Modifier
-            ChatAssetImage(
+            AssetImage(
                 asset,
                 model,
                 size.clip(RoundedCornerShape(8.dp)).clickable { preview(asset) },
@@ -327,35 +244,6 @@ private fun FileMessage(asset: MediaAsset, model: AppViewModel) {
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.fillMaxSize(),
                 )
-            }
-        }
-    }
-}
-
-@Composable
-internal fun ImagePreview(
-    asset: MediaAsset,
-    model: AppViewModel,
-    gallery: List<MediaAsset> = listOf(asset),
-    dismiss: () -> Unit,
-) {
-    val pager = rememberPagerState(initialPage = gallery.indexOf(asset), pageCount = { gallery.size })
-    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Column(Modifier.fillMaxSize().background(Color(0xFF131718))) {
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = dismiss) {
-                    Icon(Icons.Outlined.Close, contentDescription = "关闭预览", tint = Color.White)
-                }
-                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                    if (gallery.size > 1) Text("${pager.currentPage + 1} / ${gallery.size}", color = Color.White)
-                }
-                Spacer(Modifier.width(48.dp))
-            }
-            HorizontalPager(state = pager, modifier = Modifier.weight(1f).fillMaxWidth()) { index ->
-                ChatAssetImage(gallery[index], model, Modifier.fillMaxSize(), bound = 1800)
             }
         }
     }

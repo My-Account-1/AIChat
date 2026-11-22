@@ -53,14 +53,14 @@ import local.aichat.ui.messageTime
 
 /** 搜索和定位共用当前账号的会话投影。 */
 private class SearchIndex(private val chat: ChatData) {
-    val friends = chat.friends.filter { it.state != "revoked" }
+    val historyScopes = chat.historyAccess
+    val friends = chat.friends.filter { it.conversationId in historyScopes }
     val friendsById = friends.associateBy(Friend::id)
     val privateChats = friends.associateBy(Friend::conversationId)
-    val humanChats = chat.contacts.filter { it.visible }.associateBy(HumanContact::conversationId)
-    val groups = chat.groups.filter { it.state != "dissolved" }.associateBy(GroupInfo::id)
+    val humanChats = chat.contacts.filter { it.conversationId in historyScopes }.associateBy(HumanContact::conversationId)
+    val groups = chat.groups.filter { it.id in historyScopes }.associateBy(GroupInfo::id)
     val sharedGroups = chat.sharedGroups.associateBy { it.id }
     val messagesByConversation = chat.messagesByConversation
-    val historyScopes = chat.historyAccess
 
     fun title(id: String) = groups[id]?.title ?: sharedGroups[id]?.title ?: privateChats[id]?.displayName ?: humanChats[id]?.displayName
     fun allowed(message: ChatMessage) =

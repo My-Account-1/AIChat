@@ -74,7 +74,7 @@ data class ChatSummary(
                             roleId = row.getString("role_id"),
                             name = row.getString("name"),
                             text = row.getString("error"),
-                            retry = row.getBoolean("retry"),
+                            failureId = row.optionalString("failure_id"),
                         )
                     }
                 }.orEmpty(),
@@ -82,7 +82,7 @@ data class ChatSummary(
     }
 }
 
-data class ReplyFailure(val roleId: String, val name: String, val text: String, val retry: Boolean)
+data class ReplyFailure(val roleId: String, val name: String, val text: String, val failureId: String?)
 
 data class ChatMessage(
     val id: String,
@@ -116,6 +116,7 @@ data class ChatMessage(
 
 /** 当前可读会话的代次及历史截止位置，供缓存、搜索与会话列表共用。 */
 data class HistoryAccess(val state: String, val generation: String? = null, val cutoff: Long? = null) {
+    val canSend get() = state == "active" && cutoff == null
     internal val cacheKey get() = "$state:$generation:$cutoff"
 
     fun allows(sequence: Long): Boolean = cutoff == null || sequence <= cutoff
@@ -128,6 +129,7 @@ data class ChatData(
     val friends: List<Friend> = emptyList(),
     val conversations: List<ChatSummary> = emptyList(),
     val messagesByConversation: Map<String, List<ChatMessage>> = emptyMap(),
+    val recentDeliveries: Map<String, Set<String>> = emptyMap(),
     val presets: List<CharacterPreset> = emptyList(),
     val drafts: Map<String, ChatDraft> = emptyMap(),
     val outbox: List<ChatMessage> = emptyList(),
