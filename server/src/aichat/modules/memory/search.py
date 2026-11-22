@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import bindparam, column, func, literal_column, select, table
+from sqlalchemy import or_, bindparam, column, func, literal_column, select, table
 from sqlalchemy.orm import Session
 
 from aichat.adapters.credentials import CredentialFailure
@@ -140,10 +140,11 @@ class Memory:
             vectors = select(SearchChunk.vector).where(SearchChunk.conversation_id == allowed.conversation_id)
             if allowed.cutoff is not None:
                 vectors = vectors.where(SearchChunk.last_seq <= allowed.cutoff)
-            if session.scalar(statement = vectors.where(SearchChunk.vector.is_not(None)).limit(1)) is None:
+            current = SearchChunk.vector_space.is_not_distinct_from(self.semantic.vector_space)
+            if session.scalar(statement = vectors.where(current, SearchChunk.vector.is_not(None)).limit(1)) is None:
                 return 'keyword_only' if unavailable else 'pending'
             if session.scalar(statement = vectors.with_only_columns(SearchChunk.id)
-                              .where(SearchChunk.vector.is_(None)).limit(1)) is not None:
+                              .where(or_(~current, SearchChunk.vector.is_(None))).limit(1)) is not None:
                 return 'partial_unavailable' if unavailable else 'partial'
             return 'ready'
 
@@ -335,6 +336,7 @@ class Memory:
                     session.scalars(
                         statement = base.where(
                             SearchChunk.vector.is_not(None),
+                            SearchChunk.vector_space == self.semantic.vector_space,
                             distance <= 1 - self.options.semantic_min_similarity,
                         )
                         .order_by(distance, SearchChunk.id.desc())

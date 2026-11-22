@@ -38,6 +38,11 @@ class DashScope:
         self.credentials = credentials
         self.shared_index_failed = False
 
+    @property
+    def vector_space(self) -> str:
+        """同一编码空间由地址、模型及返回维度共同确定。"""
+        return f'{self.config.base_url}:{self.config.embedding_model}:{self.config.dimension}'
+
     async def _request(
         self, *, route: str, body: dict, account_id: str | None, task_id: str | None,
         operation: str, unit_price: Decimal, current: Callable[[Session], bool] | None = None,

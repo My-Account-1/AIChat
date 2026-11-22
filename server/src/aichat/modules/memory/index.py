@@ -264,7 +264,10 @@ class MemoryIndex:
                     .outerjoin(Role, Role.id == Conversation.role_id)
                     .where(
                         self._eligible(SearchChunk.last_seq),
-                        SearchChunk.vector.is_(None),
+                        or_(
+                            SearchChunk.vector.is_(None),
+                            SearchChunk.vector_space.is_distinct_from(self.semantic.vector_space),
+                        ),
                         payer.not_in(deferred),
                     )
                     .order_by(SearchChunk.id)
@@ -296,7 +299,9 @@ class MemoryIndex:
             if not self._batch_current(session = session, batch = entries):
                 return
             for (chunk_id, body), vector in zip(entries, vectors, strict = True):
-                session.get(entity = SearchChunk, ident = chunk_id).vector = vector
+                row = session.get(entity = SearchChunk, ident = chunk_id)
+                row.vector = vector
+                row.vector_space = self.semantic.vector_space
 
     async def encode_once(self) -> bool:
         """补齐已分词片段的向量。"""

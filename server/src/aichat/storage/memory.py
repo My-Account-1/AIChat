@@ -71,6 +71,7 @@ class SearchChunk(Base):
     body: Mapped[str]
     tokens: Mapped[int]
     vector: Mapped[bytes | None] = mapped_column(LargeBinary)
+    vector_space: Mapped[str | None]
 
 
 class ChunkSource(Base):

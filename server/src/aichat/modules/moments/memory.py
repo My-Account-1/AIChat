@@ -150,7 +150,7 @@ class MomentMemory:
             if vector is not None:
                 distance = func.vec_distance_cosine(MomentIndex.vector, bindparam('vector', value = vector))
                 semantic = list(session.scalars(statement = base.where(
-                    MomentIndex.vector_space == self._space,
+                    MomentIndex.vector_space == self.semantic.vector_space,
                     distance <= 1 - self.options.semantic_min_similarity,
                 ).order_by(distance, MomentRecord.seq.desc()).limit(self.options.candidates)))
             fused = {}
@@ -200,11 +200,6 @@ class MomentMemory:
             hits.append(nearby)
         return {'hits': hits, 'query_error': query_error}
 
-    @property
-    def _space(self) -> str:
-        config = self.semantic.config
-        return f'moments-v1:{config.base_url}:{config.embedding_model}:{config.dimension}'
-
     def clear(self) -> None:
         with self.database.session(write = True) as session:
             session.execute(statement = delete(MomentIndex))
@@ -227,7 +222,7 @@ class MomentMemory:
             return list(session.execute(statement = select(MomentIndex.seq, MomentIndex.body, MomentRecord.account_id)
                 .join(MomentRecord, MomentRecord.seq == MomentIndex.seq)
                 .where(
-                    or_(MomentIndex.vector_space.is_(None), MomentIndex.vector_space != self._space),
+                    or_(MomentIndex.vector_space.is_(None), MomentIndex.vector_space != self.semantic.vector_space),
                     MomentRecord.account_id.not_in(deferred),
                 )
                 .order_by(MomentIndex.seq).limit(limit)))
@@ -237,7 +232,7 @@ class MomentMemory:
             for item, vector in zip(batch, vectors, strict = True):
                 row = session.get(entity = MomentIndex, ident = item[0])
                 row.vector = vector
-                row.vector_space = self._space
+                row.vector_space = self.semantic.vector_space
 
     async def encode_once(self) -> bool:
         if self.semantic is None:
