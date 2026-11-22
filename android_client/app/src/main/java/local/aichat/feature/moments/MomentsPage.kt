@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
@@ -21,12 +23,14 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.flow.filter
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.data.Friend
@@ -88,6 +92,8 @@ internal fun MomentsPage(
         }
     }
     Column(Modifier.fillMaxSize().imePadding()) {
+        val density = LocalDensity.current
+        val ime = WindowInsets.ime
         LazyColumn(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.surface)) {
             item(key = "profile") {
                 Row(
@@ -119,6 +125,8 @@ internal fun MomentsPage(
                     avatar = if (item.author.id == profile.id) profile.avatar else friends[item.author.id]?.avatar,
                     model = model,
                     enabled = !state.busy,
+                    replyTo = replyTo.takeIf { commentPost == item.id },
+                    keyboardInset = { ime.getBottom(density) },
                     actionsOpen = actionPost == item.id,
                     toggleActions = { actionPost = if (actionPost == item.id) null else item.id },
                     openAuthor = { openAuthor(item.author.id) },
@@ -187,6 +195,8 @@ private fun MomentCard(
     avatar: String?,
     model: AppViewModel,
     enabled: Boolean,
+    replyTo: String?,
+    keyboardInset: () -> Int,
     actionsOpen: Boolean,
     toggleActions: () -> Unit,
     openAuthor: () -> Unit,
@@ -241,7 +251,7 @@ private fun MomentCard(
                 )
             }
             if (post.likes.isNotEmpty() || post.comments.isNotEmpty()) {
-                MomentInteractions(post, authorName, enabled, comment)
+                MomentInteractions(post, authorName, enabled, replyTo, keyboardInset, comment)
             }
         }
     }
@@ -300,10 +310,19 @@ private fun MomentInteractions(
     post: MomentPost,
     authorName: (MomentPerson) -> String,
     enabled: Boolean,
+    replyTo: String?,
+    keyboardInset: () -> Int,
     comment: (String) -> Unit,
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
+    val commentAnchor = remember { BringIntoViewRequester() }
+    LaunchedEffect(replyTo) {
+        if (replyTo == null) return@LaunchedEffect
+        snapshotFlow { keyboardInset() }.filter { it > 0 }.collect {
+            commentAnchor.bringIntoView()
+        }
+    }
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(colors.surfaceContainer)) {
         if (post.likes.isNotEmpty()) {
             Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
@@ -327,7 +346,9 @@ private fun MomentInteractions(
                 append(row.text)
             }
             Box(
-                Modifier.fillMaxWidth().clickable(onClickLabel = "回复评论", enabled = enabled) { comment(row.id) }
+                Modifier.fillMaxWidth()
+                    .then(if (row.id == replyTo) Modifier.bringIntoViewRequester(commentAnchor) else Modifier)
+                    .clickable(onClickLabel = "回复评论", enabled = enabled) { comment(row.id) }
                     .heightIn(min = 48.dp).padding(horizontal = 10.dp, vertical = 7.dp),
                 contentAlignment = Alignment.CenterStart,
             ) {
