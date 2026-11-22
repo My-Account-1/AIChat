@@ -25,7 +25,30 @@ class ChatAccess:
     def exposes_media_notes(self) -> bool:
         return self.conversation.kind in (ConversationKind.PRIVATE, ConversationKind.GROUP)
 
-    def check_send_generation(self, *, membership_id: str | None) -> None:
+    def interaction_state(self, *, session: Session) -> str:
+        """私聊关系与群成员范围各自决定当前发言资格。"""
+        if self.shared is not None:
+            return 'active' if self.shared.cutoff is None else 'archived'
+        if self.contact is not None:
+            return direct_state(
+                contact = self.contact,
+                members = direct_members(session = session, contact_id = self.contact.id),
+            )
+        if self.conversation.kind == ConversationKind.GROUP:
+            return session.get(entity = GroupRoom, ident = self.conversation.id).state
+        return session.get(entity = Role, ident = self.conversation.role_id).state
+
+    def require_send(self, *, session: Session, membership_id: str | None) -> None:
+        """新消息在写入事务内使用当前成员代次与发言资格。"""
+        state = self.interaction_state(session = session)
+        if state == 'archived':
+            raise AccountError(message = '当前群聊为只读历史', status = 409)
+        self._check_send_generation(membership_id = membership_id)
+        if state != 'active':
+            detail = '请重新添加好友后发送消息' if state == 'removed' else '当前会话已停用'
+            raise AccountError(message = detail, status = 409)
+
+    def _check_send_generation(self, *, membership_id: str | None) -> None:
         """在确认旧回执后，校验新写入所属的关系代次。"""
         if self.shared is not None and self.shared.membership_id != membership_id:
             raise AccountError(message = '群成员关系已更新，请检查待发送的消息', status = 409)

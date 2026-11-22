@@ -95,13 +95,12 @@ class ReplyWorker:
             await asyncio.sleep(delay = min(delay, self.settings.chat.poll_seconds))
 
     async def execute(self, *, task_id: str) -> None:
-        with guard_requests(lambda session: self.store.check_request(session = session, task_id = task_id)):
-            while self.store.permitted(task_id = task_id):
-                try:
-                    await self._execute(task_id = task_id)
-                    return
-                except ReplyScopeChanged:
-                    continue
+        while self.store.permitted(task_id = task_id):
+            try:
+                await self._execute(task_id = task_id)
+                return
+            except ReplyScopeChanged:
+                continue
 
     async def _execute(self, *, task_id: str) -> None:
         task = self.store.task(task_id = task_id)
@@ -113,99 +112,102 @@ class ReplyWorker:
                 generation = self.store.begin_round(task_id = task_id, context = context)
                 if generation is None:
                     return
-                preparation = await self.engine.prepare(
-                    task_id = task_id, account_id = task.account_id, context = context
-                )
-                if not self.store.permitted(task_id = task_id):
-                    return
-                latest = self.store.context(task_id = task_id)
-                if latest['memory_revision'] != context['memory_revision']:
-                    continue
-                if latest['observed_until'] > context['observed_until']:
-                    await self.merge(task_id = task_id, after = context['observed_until'])
+                with guard_requests(lambda session, round_number = generation: self.store.check_request(
+                    session = session, task_id = task_id, generation = round_number,
+                )):
+                    preparation = await self.engine.prepare(
+                        task_id = task_id, account_id = task.account_id, context = context
+                    )
+                    if not self.store.permitted(task_id = task_id):
+                        return
                     latest = self.store.context(task_id = task_id)
                     if latest['memory_revision'] != context['memory_revision']:
                         continue
-                    preparation = await self.engine.prepare(
-                        task_id = task_id,
-                        account_id = task.account_id,
-                        context = latest,
-                        previous = preparation,
-                    )
-                if not self.store.permitted(task_id = task_id):
-                    return
-                latest = self.store.context(task_id = task_id)
-                if latest['memory_revision'] != context['memory_revision']:
-                    continue
-                context = latest
-                self.store.save_preparation(
-                    task_id = task_id, generation = generation, preparation = preparation.text
-                )
-                if not self.store.freeze_reply(task_id = task_id, generation = generation, context = context):
-                    continue
-                if not group:
-                    self.signals.set_typing(
-                        account_id = task.account_id,
-                        conversation_id = task.conversation_id,
-                        active = True,
-                    )
-                reply = await self.engine.reply(
-                    task_id = task_id,
-                    account_id = task.account_id,
-                    context = context,
-                    preparation = preparation,
-                )
-                self.store.save_reply(
-                    task_id = task_id, generation = generation, reply = reply.model_dump(mode = 'json')
-                )
-                reorganize = False
-                for index, text in enumerate(reply.messages):
-                    if index:
-                        options = self.settings.chat
-                        delay = max(
-                            options.bubble_min_seconds,
-                            min(
-                                options.bubble_max_seconds,
-                                options.bubble_base_seconds
-                                + len(text.text if isinstance(text, DirectedBubble) else text)
-                                * options.bubble_per_character
-                                + random.gauss(mu = 0, sigma = options.bubble_jitter_seconds),
-                            ),
+                    if latest['observed_until'] > context['observed_until']:
+                        await self.merge(task_id = task_id, after = context['observed_until'])
+                        latest = self.store.context(task_id = task_id)
+                        if latest['memory_revision'] != context['memory_revision']:
+                            continue
+                        preparation = await self.engine.prepare(
+                            task_id = task_id,
+                            account_id = task.account_id,
+                            context = latest,
+                            previous = preparation,
                         )
-                        await asyncio.sleep(delay = delay)
                     if not self.store.permitted(task_id = task_id):
                         return
-                    voice = None
-                    if isinstance(text, DirectedBubble) and text.voice:
-                        voice = await self.engine.media.voice(
-                            task_id = task.id, account_id = task.account_id,
-                            role = context['snapshot']['role'], text = text.text,
-                        )
-                    try:
-                        result = self.store.publish(
-                            task_id = task_id, generation = generation, index = index, text = text,
-                            voice_id = voice['id'] if voice else None,
-                        )
-                    finally:
-                        if voice:
-                            self.engine.media.assets.discard_unpublished(asset_id = voice['id'])
-                    if result == 'paused':
-                        return
-                    if result == 'reorganize':
-                        reorganize = True
-                        break
-                if reorganize:
-                    self.signals.set_typing(
-                        account_id = task.account_id,
-                        conversation_id = task.conversation_id,
-                        active = False,
+                    latest = self.store.context(task_id = task_id)
+                    if latest['memory_revision'] != context['memory_revision']:
+                        continue
+                    context = latest
+                    self.store.save_preparation(
+                        task_id = task_id, generation = generation, preparation = preparation.text
                     )
-                    await self.merge(task_id = task_id, after = context['observed_until'])
-                    continue
-                self.store.complete(
-                    task_id = task_id, generation = generation, decision = reply.next_action.model_dump(),
-                )
-                return
+                    if not self.store.freeze_reply(task_id = task_id, generation = generation, context = context):
+                        continue
+                    if not group:
+                        self.signals.set_typing(
+                            account_id = task.account_id,
+                            conversation_id = task.conversation_id,
+                            active = True,
+                        )
+                    reply = await self.engine.reply(
+                        task_id = task_id,
+                        account_id = task.account_id,
+                        context = context,
+                        preparation = preparation,
+                    )
+                    self.store.save_reply(
+                        task_id = task_id, generation = generation, reply = reply.model_dump(mode = 'json')
+                    )
+                    reorganize = False
+                    for index, text in enumerate(reply.messages):
+                        if index:
+                            options = self.settings.chat
+                            delay = max(
+                                options.bubble_min_seconds,
+                                min(
+                                    options.bubble_max_seconds,
+                                    options.bubble_base_seconds
+                                    + len(text.text if isinstance(text, DirectedBubble) else text)
+                                    * options.bubble_per_character
+                                    + random.gauss(mu = 0, sigma = options.bubble_jitter_seconds),
+                                ),
+                            )
+                            await asyncio.sleep(delay = delay)
+                        if not self.store.permitted(task_id = task_id):
+                            return
+                        voice = None
+                        if isinstance(text, DirectedBubble) and text.voice:
+                            voice = await self.engine.media.voice(
+                                task_id = task.id, account_id = task.account_id,
+                                role = context['snapshot']['role'], text = text.text,
+                            )
+                        try:
+                            result = self.store.publish(
+                                task_id = task_id, generation = generation, index = index, text = text,
+                                voice_id = voice['id'] if voice else None,
+                            )
+                        finally:
+                            if voice:
+                                self.engine.media.assets.discard_unpublished(asset_id = voice['id'])
+                        if result == 'paused':
+                            return
+                        if result == 'reorganize':
+                            reorganize = True
+                            break
+                    if reorganize:
+                        self.signals.set_typing(
+                            account_id = task.account_id,
+                            conversation_id = task.conversation_id,
+                            active = False,
+                        )
+                        await self.merge(task_id = task_id, after = context['observed_until'])
+                        continue
+                    self.store.complete(
+                        task_id = task_id, generation = generation, decision = reply.next_action.model_dump(),
+                    )
+                    return
         except CredentialFailure as error:
             self.store.fail(task_id = task_id, generation = generation, message = str(error))
         except ModelFailure as error:

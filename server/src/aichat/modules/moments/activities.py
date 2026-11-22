@@ -468,7 +468,12 @@ class MomentActivity:
                 return
             snapshot = task.config_snapshot
             profile = snapshot['role']
-            scope = MemoryScope(account_id = task.account_id, role_id = task.role_id, conversation_id = SOURCE)
+            scope = MemoryScope(
+                account_id = task.account_id,
+                role_id = task.role_id,
+                conversation_id = SOURCE,
+                model_conversation_id = SOURCE,
+            )
             budget = profile.get('memory_budget')
             recall = Recall(
                 memory = self.memory,

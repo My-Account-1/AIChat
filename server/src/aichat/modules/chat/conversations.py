@@ -282,18 +282,6 @@ class ChatStore:
             cancel_wakes(session = session, conversation_id = role.conversation_id)
         self.emit_conversation(session = session, conversation_id = role.conversation_id)
 
-    def interaction_state(self, *, session: Session, access: ChatAccess) -> str:
-        if access.shared is not None:
-            return 'active' if access.shared.cutoff is None else 'archived'
-        if access.contact is not None:
-            return direct_state(
-                contact = access.contact, members = direct_members(session = session, contact_id = access.contact.id),
-            )
-        conversation = access.conversation
-        if conversation.kind == ConversationKind.GROUP:
-            return session.get(entity = GroupRoom, ident = conversation.id).state
-        return session.get(entity = Role, ident = conversation.role_id).state
-
     def send(
         self,
         *,
@@ -314,7 +302,6 @@ class ChatStore:
                 session = session, conversation_id = conversation_id, account_id = account_id
             )
             conversation = access.conversation
-            state = self.interaction_state(session = session, access = access)
             existing = session.scalar(statement = select(Message).where(Message.id == message_id))
             if existing is not None:
                 attachment = session.get(entity = MessageAsset, ident = existing.id)
@@ -335,12 +322,7 @@ class ChatStore:
                 return message_payloads(
                     session = session, rows = [existing], include_notes = access.exposes_media_notes,
                 )[0]
-            if state == 'archived':
-                raise AccountError(message = '当前群聊为只读历史', status = 409)
-            access.check_send_generation(membership_id = membership_id)
-            if state != 'active':
-                detail = '请重新添加好友后发送消息' if state == 'removed' else '当前会话已停用'
-                raise AccountError(message = detail, status = 409)
+            access.require_send(session = session, membership_id = membership_id)
 
             if access.shared is not None:
                 group = session.get(entity = GroupRoom, ident = conversation_id)
@@ -493,7 +475,7 @@ class ChatStore:
                     access.member.read_seq = target
                 return self._direct_summary(
                     session = session, conversation = conversation, contact = access.contact,
-                    member = access.member, state = self.interaction_state(session = session, access = access),
+                    member = access.member, state = access.interaction_state(session = session),
                     publish = publish,
                 )
             if target <= conversation.read_seq:
@@ -511,7 +493,7 @@ class ChatStore:
                 raise AccountError(message = '真人会话没有角色回复任务', status = 404)
             if access.shared is not None and access.shared.cutoff is not None:
                 raise AccountError(message = '当前群聊为只读历史', status = 409)
-            if self.interaction_state(session = session, access = access) != 'active':
+            if access.interaction_state(session = session) != 'active':
                 raise AccountError(message = '当前会话已停用', status = 409)
             identity = role_id or conversation.role_id
             role = session.get(entity = Role, ident = identity) if identity else None

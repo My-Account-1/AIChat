@@ -148,10 +148,10 @@ class ReplyStore:
             task = session.get(entity = ReplyTask, ident = task_id)
             return task.status in OPEN_REPLY_STATES and self._eligible(session = session, task = task)
 
-    def check_request(self, *, session: Session, task_id: str) -> None:
+    def check_request(self, *, session: Session, task_id: str, generation: int) -> None:
         """供应商请求沿用发布前的资格和记忆版本。"""
         task = session.get(entity = ReplyTask, ident = task_id)
-        self._require_round(session = session, task = task, generation = task.generation)
+        self._require_round(session = session, task = task, generation = generation)
 
     def _require_round(self, *, session: Session, task: ReplyTask, generation: int) -> ReplyRound:
         """在提交事务中确定回合仍使用当前的成员资格和记忆范围。"""

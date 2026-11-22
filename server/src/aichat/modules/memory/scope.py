@@ -64,6 +64,10 @@ def authorize_source(*, session: Session, scope: MemoryScope, role: Role, source
     current = scope.model_conversation_id
     if current is None:
         return
+    if current == MOMENTS:
+        if source_id != MOMENTS:
+            raise AccountError(message = '找不到该记忆来源', status = 404)
+        return
     if current != role.conversation_id:
         room = session.get(entity = GroupRoom, ident = current)
         member = session.get(entity = GroupMember, ident = (current, role.id))
