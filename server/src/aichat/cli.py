@@ -18,6 +18,8 @@ def main() -> None:
     parser.add_argument('--config', type = Path, default = Path('config/default.toml'))
     commands = parser.add_subparsers(dest = 'command', required = True)
     commands.add_parser(name = 'serve')
+    proxy = commands.add_parser(name = 'render-caddy')
+    proxy.add_argument('site')
     commands.add_parser(name = 'rebuild-memory')
     sticker = commands.add_parser(name = 'import-sticker')
     sticker.add_argument('path', type = Path)
@@ -28,7 +30,14 @@ def main() -> None:
     create.add_argument('--nickname', required = True)
     arguments = parser.parse_args()
     settings = Settings.load(path = arguments.config)
-    if arguments.command == 'create-account':
+    if arguments.command == 'render-caddy':
+        from aichat.deployment import caddy_site
+
+        try:
+            print(caddy_site(settings = settings, site = arguments.site))
+        except ValueError as error:
+            parser.error(message = str(error))
+    elif arguments.command == 'create-account':
         password = getpass(prompt = 'Password: ')
         if password != getpass(prompt = 'Confirm password: '):
             parser.error(message = 'Passwords do not match')

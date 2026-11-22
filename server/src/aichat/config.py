@@ -10,10 +10,13 @@ from uuid import UUID
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
+from aichat.contract import CHAT_TEXT_LIMIT, MOMENT_TEXT_LIMIT
+
 PARSED_FORMATS = frozenset('.pdf .doc .docx .ppt .pptx .png .jpg .jpeg .webp .gif .bmp .tif .tiff'.split())
 PLAIN_FORMATS = frozenset(
     '.txt .md .csv .tsv .json .xml .yaml .yml .log .py .js .ts .kt .java .c .cpp .h .rs .go .sql .sh .html .css .xlsx .xls .epub .mobi'.split()
 )
+
 
 class ServerOptions(BaseModel):
     """单实例服务器的部署及同步参数。"""
@@ -39,6 +42,13 @@ class ServiceEntry(BaseModel):
     voices: list[str] = []
 
 
+class TextLimits(BaseModel):
+    """聊天和朋友圈编辑器使用与服务器相同的码点上限。"""
+
+    message: int = CHAT_TEXT_LIMIT
+    moment: int = MOMENT_TEXT_LIMIT
+
+
 class Catalog(BaseModel):
     """服务器已配置的模型与辅助服务。"""
 
@@ -46,6 +56,7 @@ class Catalog(BaseModel):
     speech_to_text: list[ServiceEntry] = []
     text_to_speech: list[ServiceEntry] = []
     media_limits: dict = {}
+    text_limits: TextLimits = TextLimits()
 
 
 EnvName = Annotated[str, StringConstraints(pattern = r'^[A-Za-z_][A-Za-z0-9_]*$')]

@@ -1,9 +1,0 @@
-chat.example.com {
-    handle /aichat/* {
-        # 与服务端 [media] 中最大的上传字节限制一致。
-        request_body {
-            max_size 33554432
-        }
-        reverse_proxy 127.0.0.1:18084
-    }
-}

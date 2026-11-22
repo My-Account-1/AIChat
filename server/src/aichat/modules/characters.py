@@ -1,6 +1,8 @@
 """角色身份、用户联系与可复用预设。"""
 
 import time
+
+from pydantic import ValidationError
 from uuid import uuid4
 
 from sqlalchemy import select, update
@@ -11,7 +13,7 @@ from aichat.modules.accounts import AccountError, store_avatar
 from aichat.modules.groups.shared import SharedGroups
 from aichat.modules.moments.store import Moments
 from aichat.modules.groups.relations import remove_revoked, shared_groups
-from aichat.modules.schemas import RoleConfig, RoleWrite
+from aichat.modules.schemas import RoleConfig, RolePatch, RoleRemark, RoleWrite
 from aichat.modules.chat.conversations import ChatStore, now_text
 from aichat.config import Catalog, Settings
 from aichat.storage.database import Database
@@ -64,26 +66,38 @@ class Characters:
     def catalog(self, *, account_id: str) -> Catalog:
         return self.credentials.catalog(account_id = account_id)
 
-    def validate_config(self, *, account_id: str, config: RoleConfig) -> None:
+    def validate_config(
+        self, *, account_id: str, config: RoleConfig, changed: set[str] | None = None,
+    ) -> None:
+        """新增配置验证全部选择，局部编辑验证本次变更涉及的服务。"""
+        selected = RoleConfig.model_fields.keys() if changed is None else changed
         catalog = self.catalog(account_id = account_id)
         models = {model.id: model for model in catalog.models}
-        if config.prepare_model not in models or config.reply_model not in models:
-            raise AccountError(message = '请选择服务器提供的模型')
-        available = models[config.prepare_model].capabilities
-        if config.search_enabled and 'search' not in available:
-            raise AccountError(message = '准备模型未提供联网搜索')
-        if config.read_url_enabled and 'read_url' not in available:
-            raise AccountError(message = '准备模型未提供网址阅读')
-        if config.file_reading and 'files' not in available:
-            raise AccountError(message = '准备模型未提供文件解析')
-        if config.stt_service and config.stt_service not in {service.id for service in catalog.speech_to_text}:
+        for field in ('prepare_model', 'reply_model'):
+            if field in selected and getattr(config, field) not in models:
+                raise AccountError(message = '请选择服务器提供的模型')
+        for field, capability, description in (
+            ('search_enabled', 'search', '联网搜索'),
+            ('read_url_enabled', 'read_url', '网址阅读'),
+            ('file_reading', 'files', '文件解析'),
+        ):
+            if ('prepare_model' in selected or field in selected) and getattr(config, field):
+                model = models.get(config.prepare_model)
+                if model is None or capability not in model.capabilities:
+                    raise AccountError(message = f'准备模型未提供{description}')
+        if (
+            'stt_service' in selected
+            and config.stt_service
+            and config.stt_service not in {service.id for service in catalog.speech_to_text}
+        ):
             raise AccountError(message = '请选择可用的语音识别服务')
-        if config.tts_service:
-            service = next((item for item in catalog.text_to_speech if item.id == config.tts_service), None)
-            if service is None or config.tts_voice not in service.voices:
-                raise AccountError(message = '请选择可用的语音合成服务和声音')
-        elif config.tts_voice:
-            raise AccountError(message = '请先选择语音合成服务')
+        if selected & {'tts_service', 'tts_voice'}:
+            if config.tts_service:
+                service = next((item for item in catalog.text_to_speech if item.id == config.tts_service), None)
+                if service is None or config.tts_voice not in service.voices:
+                    raise AccountError(message = '请选择可用的语音合成服务和声音')
+            elif config.tts_voice:
+                raise AccountError(message = '请先选择语音合成服务')
 
     def defaults(self, *, account_id: str) -> dict:
         with self.database.session() as session:
@@ -177,37 +191,65 @@ class Characters:
             self.chat.emit_conversation(session = session, conversation_id = conversation_id)
             return result
 
-    def update(self, *, account_id: str, role_id: str, value: RoleWrite) -> dict:
-        self.validate_config(account_id = account_id, config = value.config)
+    def update(self, *, account_id: str, role_id: str, value: RolePatch) -> dict:
+        """替换本次编辑的字段，其余字段沿用事务内的当前值。"""
         with self.database.session(write = True) as session:
             role = require_role(session = session, account_id = account_id, role_id = role_id)
             if role.state == 'revoked':
                 raise AccountError(message = '该账号已注销', status = 410)
-            if role.config['nickname'] != value.config.nickname:
-                session.add(
-                    instance = RoleName(
-                        role_id = role_id, name = value.config.nickname, recorded_at = now_text()
-                    )
-                )
-            profile_changed = any(role.config.get(key) != getattr(value.config, key) for key in ('nickname', 'avatar'))
-            role.avatar_id = store_avatar(session = session, avatar = value.config.avatar)
-            role.config = value.config.model_dump()
-            role.remark = value.remark
+            changes = {}
+            for key, edit in value.config.items():
+                current = role.config.get(key)
+                if current == edit.value:
+                    continue
+                if current != edit.before:
+                    raise AccountError(message = '角色配置已更新，请重新打开后再编辑', status = 409)
+                changes[key] = edit.value
+            if not changes:
+                return role_payload(session = session, role = role)
+            try:
+                config = RoleConfig.model_validate(role.config | changes)
+            except ValidationError as error:
+                raise AccountError(message = '请检查角色配置') from error
+            self.validate_config(account_id = account_id, config = config, changed = set(changes))
+            if 'nickname' in changes:
+                session.add(instance = RoleName(
+                    role_id = role_id, name = config.nickname, recorded_at = now_text(),
+                ))
+            if 'avatar' in changes:
+                role.avatar_id = store_avatar(session = session, avatar = config.avatar)
+            role.config = config.model_dump()
             session.execute(statement = update(ReplyTask).where(
                 ReplyTask.role_id == role.id, ReplyTask.status == 'queued',
             ).values(claim_after = 0))
-            if profile_changed and self.shared:
+            if changes.keys() & {'nickname', 'avatar'} and self.shared:
                 self.shared.role_changed(session = session, role = role)
-            result = role_payload(session = session, role = role)
-            emit(
-                session = session,
-                account_id = account_id,
-                kind = 'role.upsert',
-                entity_id = role_id,
-                payload = result,
-            )
-            self.chat.emit_conversation(session = session, conversation_id = role.conversation_id)
-            return result
+            return self._publish_change(session = session, role = role)
+
+    def remark(self, *, account_id: str, role_id: str, value: RoleRemark) -> dict:
+        """更新备注，保留角色身份和模型配置。"""
+        with self.database.session(write = True) as session:
+            role = require_role(session = session, account_id = account_id, role_id = role_id)
+            if role.state == 'revoked':
+                raise AccountError(message = '该账号已注销', status = 410)
+            if role.remark == value.remark:
+                return role_payload(session = session, role = role)
+            if role.remark != value.before:
+                raise AccountError(message = '备注已更新，请重新打开后再编辑', status = 409)
+            role.remark = value.remark
+            return self._publish_change(session = session, role = role)
+
+    def _publish_change(self, *, session: Session, role: Role) -> dict:
+        result = role_payload(session = session, role = role)
+        emit(
+            session = session,
+            account_id = role.account_id,
+            kind = 'role.upsert',
+            entity_id = role.id,
+            payload = result,
+        )
+        self.chat.emit_conversation(session = session, conversation_id = role.conversation_id)
+        return result
 
     def set_state(
         self, *, account_id: str, role_id: str, state: str, confirmation_id: str | None = None

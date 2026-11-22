@@ -8,7 +8,7 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from aichat.api.dependencies import ApiServices, CurrentAccount
-from aichat.modules.schemas import RoleConfig, RoleWrite
+from aichat.modules.schemas import RoleConfig, RolePatch, RoleRemark, RoleWrite
 
 
 class NewRole(RoleWrite):
@@ -79,14 +79,23 @@ def role(role_id: str, account_id: CurrentAccount, service: ApiServices):
     return service.characters.get(account_id = account_id, role_id = role_id)
 
 
-@router.put('/roles/{role_id}')
+@router.patch('/roles/{role_id}')
 async def update_role(
-    role_id: str, body: RoleWrite, account_id: CurrentAccount, service: ApiServices
+    role_id: str, body: RolePatch, account_id: CurrentAccount, service: ApiServices
 ):
     value = await run_in_threadpool(
         service.characters.update, account_id = account_id, role_id = role_id, value = body
     )
     return value
+
+
+@router.patch('/roles/{role_id}/remark')
+async def update_remark(
+    role_id: str, body: RoleRemark, account_id: CurrentAccount, service: ApiServices,
+):
+    return await run_in_threadpool(
+        service.characters.remark, account_id = account_id, role_id = role_id, value = body,
+    )
 
 
 @router.put('/roles/{role_id}/contact')

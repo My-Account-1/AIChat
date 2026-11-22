@@ -7,9 +7,10 @@ from fastapi import APIRouter, Query
 from pydantic import BaseModel, Field, StringConstraints
 from starlette.concurrency import run_in_threadpool
 
+from aichat.contract import MOMENT_TEXT_LIMIT
 from aichat.api.dependencies import ApiServices, CurrentAccount
 
-Text = Annotated[str, StringConstraints(strip_whitespace = True, max_length = 4000)]
+Text = Annotated[str, StringConstraints(strip_whitespace = True, max_length = MOMENT_TEXT_LIMIT)]
 
 
 class NewPost(BaseModel):

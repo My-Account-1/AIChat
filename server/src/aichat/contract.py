@@ -1,0 +1,5 @@
+"""服务器与客户端共同使用的版本和输入限制。"""
+
+PROTOCOL_VERSION = 1
+CHAT_TEXT_LIMIT = 8000
+MOMENT_TEXT_LIMIT = 4000

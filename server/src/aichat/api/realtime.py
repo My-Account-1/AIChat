@@ -2,24 +2,53 @@
 
 import asyncio
 from contextlib import suppress
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, JsonValue
 from starlette.concurrency import run_in_threadpool
 
 from aichat.api.dependencies import ApiServices, CurrentAccount
 from aichat.modules.accounts import AccountError
 
+class SyncEventView(BaseModel):
+    """单个同步实体包含稳定 ID、位置与当前业务载荷。"""
+
+    seq: int
+    id: str
+    account_id: str
+    kind: str
+    entity_id: str
+    payload: dict[str, JsonValue]
+    created_at: str
+
+
+class SyncPageView(BaseModel):
+    """账号同步页与快照使用同一游标契约。"""
+
+    events: list[SyncEventView]
+    cursor: int
+    has_more: bool
+
+
+class LiveNotice(BaseModel):
+    """实时通道提供短暂状态与同步提示。"""
+
+    type: Literal['sync'] = 'sync'
+    cursor: int
+    typing: list[str]
+
+
 router = APIRouter(prefix = '/v1')
 
 
-@router.get('/snapshot')
+@router.get('/snapshot', response_model = SyncPageView)
 def snapshot(account_id: CurrentAccount, service: ApiServices):
     return service.sync.snapshot(account_id = account_id)
 
 
-@router.get('/sync')
+@router.get('/sync', response_model = SyncPageView)
 def read_events(
     account_id: CurrentAccount, service: ApiServices, after: Annotated[int, Query(ge = 0)] = 0
 ):
@@ -48,11 +77,10 @@ async def live(websocket: WebSocket):
                 await run_in_threadpool(service.accounts.device_session, session_id = device.id)
                 cursor = await run_in_threadpool(service.sync.latest, account_id = account_id)
                 await websocket.send_json(
-                    data = {
-                        'type': 'sync',
-                        'cursor': cursor,
-                        'typing': sorted(service.signals.typing.get(account_id, ())),
-                    }
+                    data = LiveNotice(
+                        cursor = cursor,
+                        typing = sorted(service.signals.typing.get(account_id, ())),
+                    ).model_dump(mode = 'json'),
                 )
                 try:
                     await asyncio.wait_for(

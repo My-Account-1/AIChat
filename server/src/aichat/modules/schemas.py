@@ -4,7 +4,10 @@ import base64
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, JsonValue, field_validator, model_validator
+
+
+from aichat.contract import CHAT_TEXT_LIMIT, MOMENT_TEXT_LIMIT
 
 
 def avatar_text(value: str | None) -> str | None:
@@ -73,11 +76,38 @@ class RoleWrite(BaseModel):
     remark: str = Field(default = '', max_length = 64)
 
 
+class RoleFieldEdit(BaseModel):
+    """期望值用于按字段合并两个设备的角色编辑。"""
+
+    before: JsonValue
+    value: JsonValue
+
+
+class RolePatch(BaseModel):
+    """角色配置仅提交本次实际修改的字段。"""
+
+    config: dict[str, RoleFieldEdit]
+
+    @field_validator('config')
+    @classmethod
+    def known_fields(cls, value: dict[str, RoleFieldEdit]) -> dict[str, RoleFieldEdit]:
+        if value.keys() - RoleConfig.model_fields.keys():
+            raise ValueError('角色配置含有未知字段')
+        return value
+
+
+class RoleRemark(BaseModel):
+    """备注独立更新，只影响用户侧展示。"""
+
+    before: str = Field(max_length = 64)
+    remark: str = Field(max_length = 64)
+
+
 class SendMessage(BaseModel):
     """客户端重试沿用同一消息 UUID。"""
 
     id: str = Field(min_length = 36, max_length = 36)
-    text: str = Field(default = '', max_length = 8000)
+    text: str = Field(default = '', max_length = CHAT_TEXT_LIMIT)
     mentioned_ids: set[UUID] = Field(default_factory = set, max_length = 100)
     reference_id: UUID | None = None
     nudge_target_id: UUID | None = None
@@ -116,7 +146,7 @@ class NextAction(BaseModel):
 class DirectedBubble(BaseModel):
     """角色可选语音或表情，群聊另提供明确指向。"""
 
-    text: str = Field(default = '', max_length = 4000)
+    text: str = Field(default = '', max_length = MOMENT_TEXT_LIMIT)
     mentioned_ids: list[UUID] = Field(default_factory = list, max_length = 30)
     reference_id: UUID | None = None
     nudge_target_id: UUID | None = None
@@ -144,7 +174,7 @@ class ReplyMessages(BaseModel):
     @classmethod
     def valid_bubbles(cls, values: list[str | DirectedBubble]) -> list[str | DirectedBubble]:
         if any(
-            isinstance(value, str) and (not value.strip() or len(value) > 4000) for value in values
+            isinstance(value, str) and (not value.strip() or len(value) > MOMENT_TEXT_LIMIT) for value in values
         ):
             raise ValueError('每条消息需为有效短文本')
         return values

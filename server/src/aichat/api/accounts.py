@@ -6,13 +6,13 @@ from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
+from aichat.contract import PROTOCOL_VERSION
 from aichat.api.dependencies import ApiServices, CurrentAccount, CurrentDevice
 from aichat.api.session_proof import CAPABILITY, load_device_key
 from aichat.config import SceneLimits
 from aichat.modules.schemas import avatar_text
 
 
-PROTOCOL_VERSION = 1
 
 
 class LoginRequest(BaseModel):
