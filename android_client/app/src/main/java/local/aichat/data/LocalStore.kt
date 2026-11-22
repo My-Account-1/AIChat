@@ -277,11 +277,13 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         arrayOf(session.serverId, session.accountId, after.toString(), through.toString()),
     ).use { rows -> buildList { while (rows.moveToNext()) add(rows.getString(0)) } }
 
-    internal fun recentMessages(session: Session, conversation: String, cutoff: Long? = null): List<ChatMessage> = readableDatabase.rawQuery(
+    internal fun recentMessages(
+        session: Session, conversation: String, cutoff: Long? = null, limit: Int = 40,
+    ): List<ChatMessage> = readableDatabase.rawQuery(
         """SELECT payload FROM entities WHERE server_id = ? AND account_id = ? AND conversation_id = ?
            AND message_seq <= ?
-           ORDER BY message_seq DESC LIMIT 40""",
-        arrayOf(session.serverId, session.accountId, conversation, (cutoff ?: Long.MAX_VALUE).toString()),
+           ORDER BY message_seq DESC LIMIT ?""",
+        arrayOf(session.serverId, session.accountId, conversation, (cutoff ?: Long.MAX_VALUE).toString(), limit.toString()),
     ).use { rows ->
         buildList { while (rows.moveToNext()) add(ChatMessage.from(JSONObject(rows.getString(0)))) }.asReversed()
     }
@@ -379,13 +381,21 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         }
     }
 
-    fun outbox(session: Session): List<ChatMessage> {
+    internal fun nextPending(session: Session, conversation: String): ChatMessage? =
+        readOutbox(session, conversation).firstOrNull()
+
+    fun outbox(session: Session): List<ChatMessage> = readOutbox(session)
+
+    private fun readOutbox(session: Session, pendingConversation: String? = null): List<ChatMessage> {
+        val pending = pendingConversation?.let { " AND conversation_id = ? AND status = 'pending'" }.orEmpty()
+        val arguments = listOfNotNull(session.serverId, session.accountId, pendingConversation).toTypedArray()
+        val limit = if (pendingConversation == null) "" else " LIMIT 1"
         val result = mutableListOf<ChatMessage>()
         readableDatabase
             .rawQuery(
                 """SELECT id, conversation_id, text, created_at, status, links, membership_id FROM outbox
-                   WHERE server_id = ? AND account_id = ? ORDER BY rowid""",
-                arrayOf(session.serverId, session.accountId),
+                   WHERE server_id = ? AND account_id = ?$pending ORDER BY rowid$limit""",
+                arguments,
             )
             .use {
                 while (it.moveToNext()) result.add(

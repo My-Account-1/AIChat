@@ -2,8 +2,6 @@ package local.aichat.data
 
 import android.os.SystemClock
 import java.io.IOException
-import java.net.ConnectException
-import java.net.UnknownHostException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.channels.Channel
@@ -64,20 +62,22 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
                 media.cleanStaged(session, queued.mapNotNullTo(stagingIds.toMutableSet()) { it.links.asset?.id })
                 queued
             }
-            val queues = rows.filter { it.status == "pending" }.groupBy(ChatMessage::conversationId)
-            for ((conversation, messages) in queues) {
+            val conversations = rows.filter { it.status == "pending" }.map(ChatMessage::conversationId).distinct()
+            for (conversation in conversations) {
                 if (!active.add(conversation)) continue
                 launch {
                     try {
-                        for (message in messages) {
-                            while (true) {
-                                ensureActive()
-                                val wait = (backoff[conversation]?.until ?: 0) - SystemClock.elapsedRealtime()
-                                if (wait > 0) delay(wait)
-                                val sent = workers.withPermit { send(session, conversation, message) }
-                                changed()
-                                if (sent) break
+                        while (true) {
+                            ensureActive()
+                            val wait = (backoff[conversation]?.until ?: 0) - SystemClock.elapsedRealtime()
+                            if (wait > 0) delay(wait)
+                            val attempted = workers.withPermit {
+                                val head = local.nextPending(session, conversation) ?: return@withPermit false
+                                send(session, conversation, head)
+                                true
                             }
+                            if (!attempted) break
+                            changed()
                         }
                     } finally {
                         finished.trySend(conversation)
@@ -92,9 +92,8 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
         }
     }
 
-    private suspend fun send(session: Session, conversation: String, message: ChatMessage): Boolean {
+    private suspend fun send(session: Session, conversation: String, message: ChatMessage) {
         val previous = backoff[conversation]
-        if (previous != null && previous.until > SystemClock.elapsedRealtime()) return false
         var links = message.links
         try {
             val staged = links.asset?.takeIf { it.status == "staged" }
@@ -112,26 +111,19 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
             accounts.commit(session) { local.confirmSent(session, value) }
             links.asset?.takeIf { it.id == message.id }?.let { media.releaseStaged(session, it) }
             backoff.remove(conversation)
-            return true
         } catch (error: IllegalArgumentException) {
-            local.outboxStatus(session, message.id, "failed")
+            accounts.commit(session) { local.outboxStatus(session, message.id, "failed") }
             backoff.remove(conversation)
-            return true
         } catch (error: IOException) {
-            if (error is SessionChanged || error is ConnectionConfiguration ||
-                error is ConnectException || error is UnknownHostException ||
-                error is ApiException && (error.status == 401 || error.status in 502..504 ||
-                    error.code in setOf("server_instance", "device_time", "stale_proof"))
-            ) throw error
+            if (error.connectionFailure()) throw error
             if (error is ApiException && error.status !in 500..599 && error.status !in listOf(408, 425, 429)) {
-                local.outboxStatus(session, message.id, "failed")
+                accounts.commit(session) { local.outboxStatus(session, message.id, "failed") }
                 backoff.remove(conversation)
-                return true
+                return
             }
             val failures = ((previous?.failures ?: 0) + 1).coerceAtMost(5)
             val delay = (1000L shl failures).coerceAtMost(30_000L)
             backoff[conversation] = Backoff(failures, SystemClock.elapsedRealtime() + delay)
-            return false
         }
     }
 }

@@ -136,6 +136,7 @@ internal fun SearchPage(
     var remoteBefore by remember(term, membership) { mutableStateOf<Long?>(null) }
     var remoteLoading by remember(term, membership) { mutableStateOf(false) }
     var remoteError by remember(term, membership) { mutableStateOf(false) }
+    var failedBefore by remember(term, membership) { mutableStateOf<Long?>(null) }
     val jobs = key(term, membership) { rememberCoroutineScope() }
     suspend fun fetch(position: Long?) {
         if (remoteLoading) return
@@ -146,12 +147,13 @@ internal fun SearchPage(
             remoteRows = if (position == null) page.messages else remoteRows + page.messages
             remoteBefore = page.nextBefore
         } catch (_: IOException) {
+            failedBefore = position
             remoteError = true
         } finally {
             remoteLoading = false
         }
     }
-    LaunchedEffect(term, membership, remoteSearch, state.connected) {
+    LaunchedEffect(term, membership, remoteSearch, state.connected, state.connection.httpEpoch) {
         if (remoteSearch && state.connected) {
             delay(250)
             fetch(null)
@@ -296,7 +298,7 @@ internal fun SearchPage(
         if (remoteSearch && !remoteLoading && !state.connected) item {
             SearchHeading(if (state.connection.httpEpoch == 0L) "显示本机记录" else "离线 · 显示本机记录")
         } else if (remoteSearch && !remoteLoading && remoteError) item {
-            SettingRow("服务器结果加载失败", value = "重试", click = { jobs.launch { fetch(remoteBefore) } })
+            SettingRow("服务器结果加载失败", value = "重试", click = { jobs.launch { fetch(failedBefore) } })
         } else if (remoteSearch && !remoteLoading && remoteBefore != null) item {
             SettingRow("更早结果", click = { jobs.launch { fetch(remoteBefore) } })
         }

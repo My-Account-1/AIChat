@@ -12,6 +12,7 @@ import java.time.ZoneId
 import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -76,10 +77,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val state = mutable.asStateFlow()
     private val connection = ConnectionCoordinator(
         scope = viewModelScope,
-        accounts = accounts,
-        network = network,
+        currentSession = { accounts.session },
+        networkHandle = { network.active?.networkHandle },
+        networkChanges = network.changes().map { Unit },
+        revalidate = accounts::revalidate,
+        live = accounts::changes,
         sync = ::sync,
+        refreshOptions = ::refreshOptions,
         terminal = { error, session -> failed(error, session) },
+    )
+    private val readReceipts = ReadReceipts(
+        scope = viewModelScope,
+        accounts = accounts,
+        connection = connection,
+        access = { id -> mutable.value.chat.historyAccess[id] },
+        refresh = ::refresh,
     )
     private var sending: Job? = null
     private var foreground = false
@@ -342,11 +354,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                if (connectionChange || accounts.session === expected) failed(error, expected = expected)
+                if (connectionChange || accounts.session === expected) {
+                    if (error is IOException && expected != null && !connectionChange && error.connectionFailure()) {
+                        connection.report(expected, error)
+                        if (error !is ApiException || error.status != 401) failed(error, expected)
+                    } else failed(error, expected)
+                }
             } finally {
                 mutable.update { it.copy(busy = false) }
                 settled()
-                if (connectionChange) connection.restart() else connection.start()
+                if (connectionChange) connection.restart()
             }
         }
     }
@@ -604,57 +621,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         sending =
             viewModelScope.launch {
-                var failures = 0
+                var drained = false
                 try {
-                    while (foreground && accounts.session === session) {
-                        try {
-                            withContext(Dispatchers.IO) { outbox.drain(session, outboxWake) { withContext(Dispatchers.Main) { refresh() } } }
-                            break
-                        } catch (error: IOException) {
-                            if (error is SessionChanged) {
-                                if (accounts.session == null) failed(error, session)
-                                break
-                            }
-                            if (error is ApiException && error.status == 401) {
-                                failed(error, session)
-                                break
-                            }
-                            if (error is ApiException && error.code == "device_time") {
-                                connection.deviceTime()
-                                break
-                            }
-                            accounts.revalidate()
-                            refresh()
-                            failures = (failures + 1).coerceAtMost(5)
-                            delay(connectionRetryDelay(failures))
-                        }
+                    withContext(Dispatchers.IO) {
+                        outbox.drain(session, outboxWake) { withContext(Dispatchers.Main) { refresh() } }
                     }
+                    drained = true
+                } catch (error: IOException) {
+                    connection.report(session, error)
                 } finally {
                     sending = null
                     refresh()
-                    if (mutable.value.chat.outbox.any { it.status == "pending" }) flushMessages()
+                    if (drained && mutable.value.chat.outbox.any { it.status == "pending" }) flushMessages()
                 }
             }
     }
 
-    fun markRead(conversationId: String, seq: Long) {
-        val expected = accounts.session ?: return
-        viewModelScope.launch {
-            try {
-                withContext(Dispatchers.IO) {
-                    accounts.command(
-                        expected, "/v1/conversations/$conversationId/read", "PUT", JSONObject().put("seq", seq),
-                    )
-                    accounts.pullAfterWrite(expected)
-                }
-                refresh()
-            } catch (error: IOException) {
-                if (error is ApiException && error.status == 401 && accounts.session === expected) {
-                    failed(error, expected)
-                }
-            }
-        }
-    }
+    fun markRead(conversationId: String, seq: Long) = readReceipts.submit(conversationId, seq)
 
     fun retryReply(conversationId: String, roleId: String? = null) =
         action(block = {
@@ -875,27 +858,30 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val changed =
             withContext(Dispatchers.IO) {
                 accounts.requireCurrent(expected)
-                if (notifiedCursor != null) {
-                    if (notifiedCursor <= accounts.local.cursor(expected)) return@withContext false
-                    accounts.pullEvents(expected)
-                } else {
-                    accounts.sync(expected)
-                    if (timezoneRefresh) {
-                        val timezone = ZoneId.systemDefault().id
-                        if (timezone in ZoneId.getAvailableZoneIds() &&
-                            accounts.local.cache(expected).profile?.timezone != timezone
-                        ) {
-                            accounts.update(changes = JSONObject().put("timezone", timezone), expected = expected)
-                        }
-                        timezoneRefresh = false
-                    }
-                    chats.syncDefaults(expected)
+                if (notifiedCursor != null && notifiedCursor <= accounts.local.cursor(expected)) {
+                    return@withContext false
                 }
+                accounts.pullEvents(expected)
                 true
             }
-        if (!changed) return
-        refresh()
-        flushMessages()
+        if (changed) refresh()
     }
 
+    private suspend fun refreshOptions(expected: Session) {
+        withContext(Dispatchers.IO) { accounts.refreshCatalog(expected) }
+        refresh()
+        withContext(Dispatchers.IO) {
+            chats.syncDefaults(expected)
+            if (timezoneRefresh) {
+                val timezone = ZoneId.systemDefault().id
+                if (timezone in ZoneId.getAvailableZoneIds() &&
+                    accounts.local.cache(expected).profile?.timezone != timezone
+                ) {
+                    accounts.update(changes = JSONObject().put("timezone", timezone), expected = expected)
+                }
+                timezoneRefresh = false
+            }
+        }
+        refresh()
+    }
 }

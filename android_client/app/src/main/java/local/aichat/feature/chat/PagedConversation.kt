@@ -10,7 +10,6 @@ import local.aichat.data.ApiException
 import local.aichat.data.ChatMessage
 import local.aichat.data.HistoryAccess
 import local.aichat.data.MessageWindow
-import local.aichat.data.mergeMessageRows
 
 internal data class ChatPaging(
     val messages: List<ChatMessage>,
@@ -84,12 +83,7 @@ private fun ConversationWindow(
             }
             window = when {
                 current == null || direction == Load.Initial -> result
-                direction == Load.Older -> current.copy(
-                    messages = mergeMessageRows(result.messages, current.messages), older = result.older,
-                )
-                else -> result.copy(
-                    messages = mergeMessageRows(current.messages, result.messages), older = current.older,
-                )
+                else -> current.extend(result, towardNewer = direction == Load.Newer)
             }
             loaded = true
         } catch (failure: IOException) {
@@ -127,12 +121,7 @@ private fun ConversationWindow(
         }
     }
     val rows = remember(current, live, historyScope) {
-        val retained = current?.messages.orEmpty().filter { historyScope.allows(it.seq) }
-        if (current?.newer == false) mergeMessageRows(retained, live.filter { it.seq >= loadedTail })
-        else {
-            val changed = live.associateBy(ChatMessage::id)
-            retained.map { changed[it.id] ?: it }
-        }
+        current?.withCurrentRows(live, historyScope).orEmpty()
     }
     val readSeq = summary?.readSeq ?: 0
     val canReadToTail = current?.confirmed == true && !newer && (

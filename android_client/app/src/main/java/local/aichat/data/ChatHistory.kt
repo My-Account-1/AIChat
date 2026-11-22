@@ -11,6 +11,17 @@ data class MessageWindow(
     val latestSeq: Long,
     val confirmed: Boolean = true,
 ) {
+    /** 实时投影可以更新现有行，跨窗口的位置由服务端分页确认。 */
+    fun withCurrentRows(live: List<ChatMessage>, access: HistoryAccess): List<ChatMessage> {
+        val current = live.associateBy(ChatMessage::id)
+        return messages.filter { access.allows(it.seq) }.map { current[it.id] ?: it }
+    }
+
+    fun extend(page: MessageWindow, towardNewer: Boolean): MessageWindow =
+        if (towardNewer) page.copy(
+            messages = mergeMessageRows(messages, page.messages), older = older, confirmed = confirmed,
+        ) else copy(messages = mergeMessageRows(page.messages, messages), older = page.older)
+
     companion object {
         fun from(value: JSONObject) = MessageWindow(
             messages = value.historyMessages(),
@@ -32,17 +43,19 @@ private fun JSONObject.historyMessages(): List<ChatMessage> {
 internal class ChatHistory(private val accounts: AccountRepository) {
     fun cachedSearch(id: String?, scopes: Map<String, HistoryAccess>): List<ChatMessage> {
         val session = accounts.session ?: return emptyList()
-        return accounts.local.historyWindows(session, id).flatMap { (conversation, value) ->
-            val access = scopes[conversation]
-            if (access == null) emptyList()
-            else cachedPages(value, access).flatMap { it.historyMessages() }.filter { access.allows(it.seq) }
-        }
+        val pages = accounts.local.historyWindows(session, id).toMap()
+        return scopes.entries.asSequence().filter { (conversation, _) -> id == null || id == conversation }
+            .flatMap { (conversation, access) ->
+                val saved = cachedPages(pages[conversation], access).flatMap { it.historyMessages() }
+                val synced = accounts.local.recentMessages(session, conversation, access.cutoff, limit = 160)
+                (synced + saved).asSequence().filter { access.allows(it.seq) }
+            }.distinctBy(ChatMessage::id).toList()
     }
 
     fun cachedHead(id: String, access: HistoryAccess, anchor: String?): MessageWindow? {
         val session = accounts.session ?: return null
         val pages = cachedPages(accounts.local.entity(session, "chat_window", id), access)
-        val recent = accounts.local.recentMessages(session, id, access.cutoff)
+        val recent = accounts.local.recentMessages(session, id, access.cutoff, limit = if (anchor == null) 40 else 160)
         fun recentWindow(rows: List<ChatMessage>): MessageWindow? = rows.lastOrNull()?.let {
             MessageWindow(messages = rows, older = true, newer = false, latestSeq = it.seq, confirmed = false)
         }
@@ -50,14 +63,14 @@ internal class ChatHistory(private val accounts: AccountRepository) {
             pages.firstOrNull { it.historyMessages().any { row -> row.id == anchor } }?.let {
                 return MessageWindow.from(it)
             }
-            if (recent.any { it.id == anchor }) return recentWindow(recent)
+            recent.firstOrNull { it.id == anchor }?.let { match ->
+                return recentWindow(listOf(match))?.copy(latestSeq = recent.last().seq)
+            }
         }
         val head = pages.firstOrNull { it.optBoolean("head") }?.let(MessageWindow::from)
         if (head == null) return recentWindow(recent)
-        if (recent.any { it.seq > head.latestSeq }) {
-            return recentWindow(mergeMessageRows(head.messages, recent))
-        }
-        return head
+        val newest = recent.lastOrNull()?.seq ?: head.latestSeq
+        return head.copy(latestSeq = maxOf(head.latestSeq, newest))
     }
 
     private fun cachedPages(value: JSONObject?, access: HistoryAccess): List<JSONObject> {

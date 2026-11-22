@@ -2,6 +2,8 @@ package local.aichat.data
 
 import java.io.IOException
 import java.io.InputStream
+import java.net.ConnectException
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -28,6 +30,12 @@ import org.json.JSONException
 import org.json.JSONObject
 
 class ApiException(val status: Int, message: String, val code: String? = null) : IOException(message)
+
+internal fun IOException.connectionFailure(): Boolean =
+    this is SessionChanged || this is ConnectionConfiguration ||
+        this is ConnectException || this is UnknownHostException ||
+        this is ApiException && (status == 401 || status in 502..504 ||
+            code in setOf("server_instance", "device_time", "stale_proof"))
 
 /** HTTP 传递权威投影，WebSocket 仅提示补收。 */
 class RemoteApi {

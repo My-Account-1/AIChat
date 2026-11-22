@@ -157,9 +157,8 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
 
     internal fun current(): Session = session ?: throw SessionChanged("请重新登录")
 
-    /** 每次建立连接时确认身份，并更新可选服务。 */
-    internal suspend fun sync(current: Session) {
-        pullEvents(current)
+    /** 服务目录与聊天增量分别刷新。 */
+    internal suspend fun refreshCatalog(current: Session) {
         val catalog = command(session = current, path = "/v1/catalog", method = "GET")
         commit(current) { local.saveCatalog(current, catalog) }
     }
