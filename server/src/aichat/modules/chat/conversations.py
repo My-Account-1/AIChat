@@ -463,8 +463,7 @@ class ChatStore:
             access = require_chat(
                 session = session, conversation_id = conversation_id, account_id = account_id
             )
-            if membership_id is not None:
-                access.check_generation(membership_id = membership_id)
+            access.check_generation(membership_id = membership_id)
             conversation = access.conversation
             latest = session.scalar(statement = access.records().with_only_columns(func.max(Message.seq))) or 0
             target = min(seq, latest)
