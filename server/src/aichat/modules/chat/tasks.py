@@ -244,7 +244,10 @@ class ReplyStore:
             )
             if room:
                 # 等待额度时可能积攒 AI 输入，用户的新发言要进入实际回复窗口。
-                incoming = incoming.order_by(case((Message.sender_kind == 'user', 0), else_ = 1))
+                incoming = incoming.order_by(
+                    case((GroupInput.priority == 0, 0), (Message.sender_kind == 'user', 1), else_ = 2),
+                    GroupInput.priority,
+                )
             pending = list(
                 session.scalars(
                     statement = incoming.order_by(Message.seq).limit(self.options.recent_token_budget)
@@ -321,6 +324,7 @@ class ReplyStore:
                 'input_ids': input_ids,
                 'input_until': cutoff,
                 'observed_until': observed,
+                'routed_until': room.routed_seq if room else None,
                 'unpublished_reference': (
                     previous.reply['messages'][previous.published :]
                     if previous and previous.context['memory_revision'] == role.memory_revision else []
@@ -399,7 +403,8 @@ class ReplyStore:
                     session = session,
                     group_id = room.id,
                     role_id = role.id,
-                    after = task.observed_until,
+                    after = round_record.context['routed_until'],
+                    seen = {message['id'] for message in round_record.context['messages']},
                 )
                 if not interrupted and self.activity.searching(session = session, task = task):
                     interrupted = session.scalar(

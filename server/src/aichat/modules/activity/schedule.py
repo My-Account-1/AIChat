@@ -8,7 +8,7 @@ from datetime import datetime, time as day_time, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from aichat.config import ActivityOptions
@@ -308,7 +308,10 @@ class ActivitySchedule:
             return None
         active = self._active(conversation_id = room.id)
         if session.scalar(statement = active.where(
-            or_(ReplyTask.status != 'queued', ReplyTask.claim_after <= now),
+            or_(
+                ReplyTask.status != 'queued',
+                and_(ReplyTask.claim_after <= now, ReplyTask.role_id.not_in(unavailable)),
+            ),
         ).limit(1)):
             return None
         candidates = wake.decision.get('candidates')
@@ -463,7 +466,7 @@ class ActivitySchedule:
 
     def input_context(self, *, session: Session, task: ReplyTask, memory_revision: int) -> dict | None:
         """预约的自由文本和产生它的记忆授权一同失效。"""
-        trigger = task.trigger if task.manual_retry else None
+        trigger = task.trigger
         if task.wake_id is not None:
             wake = session.get(entity = Appointment, ident = task.wake_id)
             if wake.role_id is None:
@@ -488,13 +491,15 @@ class ActivitySchedule:
 
     def searching(self, *, session: Session, task: ReplyTask) -> bool:
         """群默认任务发出第一句以后转入常规交流。"""
-        if task.wake_id is None:
+        if task.wake_id is not None:
+            wake = session.get(entity = Appointment, ident = task.wake_id)
+            return wake.role_id is None and not wake.decision.get('opened_by')
+        if not task.trigger or task.trigger['kind'] != 'group_default':
             return False
-        wake = session.get(entity = Appointment, ident = task.wake_id)
-        return wake.role_id is None and not wake.decision.get('opened_by')
+        return session.scalar(statement = select(Message.id).where(Message.task_id == task.id).limit(1)) is None
 
     def published(self, *, session: Session, task: ReplyTask) -> None:
-        if self.searching(session = session, task = task):
+        if task.wake_id is not None and self.searching(session = session, task = task):
             wake = session.get(entity = Appointment, ident = task.wake_id)
             wake.decision = wake.decision | {'opened_by': task.id}
 

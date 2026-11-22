@@ -136,13 +136,17 @@ class GroupRouter:
             batch = self._first_batch(rows = events.eligible)
             return self._deadline(rows = batch) if batch else 0
 
-    def interrupted(self, *, session: Session, group_id: str, role_id: str, after: int) -> bool:
+    def interrupted(
+        self, *, session: Session, group_id: str, role_id: str, after: int, seen: set[str],
+    ) -> bool:
         """只由指向该角色的真实关系中断当前生成轮次。"""
         events = self._events(session = session, group_id = group_id, after = after, limit = None)
         role = session.get(entity = Role, ident = role_id)
         member = session.get(entity = GroupMember, ident = (group_id, role_id))
         return any(
-            row.sender_id != role_id and events.points_to(row = row, role = role, allow_direct = member.allow_direct)
+            row.id not in seen
+            and row.sender_id != role_id
+            and events.points_to(row = row, role = role, allow_direct = member.allow_direct)
             for row in events.eligible
         )
 
