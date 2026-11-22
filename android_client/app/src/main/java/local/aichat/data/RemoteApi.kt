@@ -169,7 +169,7 @@ class RemoteApi {
                 object : WebSocketListener() {
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         try {
-                            trySend(decode(text))
+                            trySend(LiveNotice.decode(text))
                         } catch (error: IOException) {
                             close(error)
                         }

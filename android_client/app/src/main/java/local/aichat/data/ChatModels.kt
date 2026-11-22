@@ -114,6 +114,13 @@ data class ChatMessage(
     }
 }
 
+/** 当前可读会话的代次及历史截止位置，供缓存、搜索与会话列表共用。 */
+data class HistoryAccess(val state: String, val generation: String? = null, val cutoff: Long? = null) {
+    internal val cacheKey get() = "$state:$generation:$cutoff"
+
+    fun allows(sequence: Long): Boolean = cutoff == null || sequence <= cutoff
+}
+
 data class CharacterPreset(val id: String, val config: JSONObject)
 
 /** 服务端投影与本地草稿、待发送记录分别读取。 */
@@ -140,13 +147,28 @@ data class ChatData(
 
     fun displayName(id: String, fallback: String): String = remarks[id].orEmpty().ifBlank { fallback }
 
-    val visibleConversations: List<ChatSummary>
-        get() {
-            val visibleHumanIds = contacts.filter { it.visible }.mapTo(hashSetOf()) { it.conversationId }
-            return conversations.filter {
-                it.state !in listOf("revoked", "dissolved") && (it.type != "human" || it.id in visibleHumanIds)
+    val messageTextLimit get() = catalog.optJSONObject("text_limits")?.getInt("message") ?: Int.MAX_VALUE
+    val momentTextLimit get() = catalog.optJSONObject("text_limits")?.getInt("moment") ?: Int.MAX_VALUE
+
+    val historyAccess: Map<String, HistoryAccess> by lazy {
+        buildMap {
+            for (friend in friends.filter { it.state != "revoked" }) {
+                put(friend.conversationId, HistoryAccess(state = friend.state))
+            }
+            for (group in groups.filter { it.state != "dissolved" }) {
+                put(group.id, HistoryAccess(state = group.state))
+            }
+            for (contact in contacts.filter { it.visible }) {
+                contact.conversationId?.let { put(it, HistoryAccess(state = contact.state, generation = contact.friendshipId)) }
+            }
+            for (group in sharedGroups) {
+                put(group.id, HistoryAccess(state = group.state, generation = group.membershipId, cutoff = group.cutoff))
             }
         }
+    }
+
+    val visibleConversations: List<ChatSummary>
+        get() = conversations.filter { it.id in historyAccess }
 }
 
 internal fun JSONObject.optionalString(name: String): String? =

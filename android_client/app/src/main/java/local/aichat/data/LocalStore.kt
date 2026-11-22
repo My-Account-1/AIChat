@@ -217,7 +217,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
     internal fun historyWindows(session: Session, conversationId: String?): List<Pair<String, JSONObject>> =
         readableDatabase.rawQuery(
             """SELECT id, payload FROM entities WHERE server_id = ? AND account_id = ?
-               AND kind IN ('chat_head', 'chat_window') AND (? IS NULL OR id = ?)""",
+               AND kind = 'chat_window' AND (? IS NULL OR id = ?)""",
             arrayOf(session.serverId, session.accountId, conversationId, conversationId),
         ).use { rows ->
             buildList { while (rows.moveToNext()) add(rows.getString(0) to JSONObject(rows.getString(1))) }
@@ -250,7 +250,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             .rawQuery(
                 """SELECT kind, id, payload FROM entities
                    WHERE server_id = ? AND account_id = ? AND revision > ? AND revision <= ?
-                     AND kind NOT IN ('message', 'chat_head', 'chat_window', 'shared_avatar') ORDER BY revision""",
+                     AND kind NOT IN ('message', 'chat_window', 'shared_avatar') ORDER BY revision""",
                 arrayOf(session.serverId, session.accountId, after.toString(), through.toString()),
             )
             .use {
@@ -475,10 +475,22 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             val id = message.getString("id")
             if (entity(session, "message", id) == null) saveEntity(session, "message", id, message)
             clearOutbox(session, id)
+            trimTimeline(session, message.getString("conversation_id"))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
+    }
+
+    private fun trimTimeline(session: Session, conversationId: String) {
+        writableDatabase.execSQL(
+            """DELETE FROM entities WHERE server_id = ? AND account_id = ?
+               AND kind = 'message' AND conversation_id = ? AND message_seq < (
+                 SELECT message_seq FROM entities WHERE server_id = ? AND account_id = ?
+                   AND kind = 'message' AND conversation_id = ? ORDER BY message_seq DESC LIMIT 1 OFFSET 159
+               )""",
+            arrayOf(session.serverId, session.accountId, conversationId, session.serverId, session.accountId, conversationId),
+        )
     }
 
     private fun clearOutbox(session: Session, id: String) {
@@ -501,6 +513,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                 db.execSQL("UPDATE accounts SET snapshot = snapshot + 1 WHERE server_id = ? AND account_id = ?", account)
             }
             val appliedThrough = if (replace) 0 else cursor(session)
+            val timelines = mutableSetOf<String>()
             for (event in page.events) {
                 if (event.seq <= appliedThrough) continue
                 val kind = event.kind
@@ -533,10 +546,14 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                             event.id,
                             JSONObject(event.payload.toString()),
                         )
-                        if (kind == SyncKind.Message) clearOutbox(session, event.id)
+                        if (kind == SyncKind.Message) {
+                            clearOutbox(session, event.id)
+                            timelines.add(JSONObject(event.payload.toString()).getString("conversation_id"))
+                        }
                     }
                 }
             }
+            for (conversationId in timelines) trimTimeline(session, conversationId)
             db.update(
                 "accounts",
                 ContentValues().apply {

@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.dp
 import java.io.IOException
 import java.util.UUID
 import local.aichat.app.AppViewModel
+import local.aichat.data.fitsTextLimit
 import local.aichat.data.ApiException
 import local.aichat.data.ChatDraft
 import local.aichat.data.Friend
@@ -35,7 +36,6 @@ import local.aichat.ui.MentionPicker
 import local.aichat.ui.MentionOption
 import org.json.JSONObject
 
-private const val CommentLimit = 4000
 private val DraftSaver = listSaver(
     save = { draft: ChatDraft -> listOf(draft.text, draft.links().toString()) },
     restore = { ChatDraft.from(it[0], JSONObject(it[1])) },
@@ -48,6 +48,7 @@ internal fun MomentCommentBar(
     friends: List<Friend>,
     model: AppViewModel,
     busy: Boolean,
+    limit: Int,
     send: (String, String, Set<String>) -> Unit,
 ) {
     var draft by rememberSaveable(stateSaver = DraftSaver) { mutableStateOf(ChatDraft()) }
@@ -102,7 +103,7 @@ internal fun MomentCommentBar(
             BasicTextField(
                 value = editor,
                 onValueChange = { value ->
-                    if (value.text.length <= CommentLimit) {
+                    if (value.text.fitsTextLimit(limit)) {
                         editor = value
                         if (value.text != draft.text) {
                             val at = value.selection.start - 1
@@ -157,7 +158,7 @@ internal fun MomentCommentBar(
                     name = friend.name,
                     start = editor.selection.min,
                     end = editor.selection.max,
-                    maxLength = CommentLimit,
+                    maxLength = limit,
                 )
                 if (updated != draft) {
                     draft = updated

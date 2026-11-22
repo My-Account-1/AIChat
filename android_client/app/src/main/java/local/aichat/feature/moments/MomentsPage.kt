@@ -143,6 +143,7 @@ internal fun MomentsPage(
             val targetKey = post.id + ":" + replyTo.orEmpty()
             commentDrafts.SaveableStateProvider(targetKey) {
                 MomentCommentBar(
+                    limit = state.chat.momentTextLimit,
                     postId = post.id,
                     target = parent?.let { personName(it.author) },
                     friends = state.chat.friends.filter { it.state == "active" },

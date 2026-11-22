@@ -1,6 +1,7 @@
 package local.aichat.data
 
 import android.net.Uri
+import org.json.JSONArray
 import org.json.JSONObject
 
 data class MessageWindow(
@@ -29,29 +30,43 @@ private fun JSONObject.historyMessages(): List<ChatMessage> {
 
 /** 按会话授权读取带游标的历史窗口和搜索结果。 */
 internal class ChatHistory(private val accounts: AccountRepository) {
-    fun cachedSearch(id: String?, scopes: Map<String, String>): List<ChatMessage> {
+    fun cachedSearch(id: String?, scopes: Map<String, HistoryAccess>): List<ChatMessage> {
         val session = accounts.session ?: return emptyList()
         return accounts.local.historyWindows(session, id).flatMap { (conversation, value) ->
-            if (value.optString("history_scope") == scopes[conversation]) value.historyMessages() else emptyList()
+            val access = scopes[conversation]
+            if (access == null) emptyList()
+            else cachedPages(value, access).flatMap { it.historyMessages() }.filter { access.allows(it.seq) }
         }
     }
 
-    fun cachedHead(id: String, scope: String, anchor: String?, cutoff: Long?): MessageWindow? {
+    fun cachedHead(id: String, access: HistoryAccess, anchor: String?): MessageWindow? {
         val session = accounts.session ?: return null
-        fun cached(kind: String) = accounts.local.entity(session, kind, id)
-            ?.takeIf { it.optString("history_scope") == scope }?.let(MessageWindow::from)
+        val pages = cachedPages(accounts.local.entity(session, "chat_window", id), access)
+        val recent = accounts.local.recentMessages(session, id, access.cutoff)
+        fun recentWindow(rows: List<ChatMessage>): MessageWindow? = rows.lastOrNull()?.let {
+            MessageWindow(messages = rows, older = true, newer = false, latestSeq = it.seq, confirmed = false)
+        }
         if (anchor != null) {
-            val window = cached("chat_window")
-            if (window?.messages?.any { it.id == anchor } == true) return window
+            pages.firstOrNull { it.historyMessages().any { row -> row.id == anchor } }?.let {
+                return MessageWindow.from(it)
+            }
+            if (recent.any { it.id == anchor }) return recentWindow(recent)
         }
-        cached("chat_head")?.let { return it }
-        val recent = accounts.local.recentMessages(session, id, cutoff)
-        return recent.lastOrNull()?.let {
-            MessageWindow(messages = recent, older = true, newer = false, latestSeq = it.seq, confirmed = false)
+        val head = pages.firstOrNull { it.optBoolean("head") }?.let(MessageWindow::from)
+        if (head == null) return recentWindow(recent)
+        if (recent.any { it.seq > head.latestSeq }) {
+            return recentWindow(mergeMessageRows(head.messages, recent))
         }
+        return head
     }
 
-    suspend fun history(id: String, scope: String, before: Long?, after: Long?, anchor: String?): MessageWindow {
+    private fun cachedPages(value: JSONObject?, access: HistoryAccess): List<JSONObject> {
+        if (value?.optString("history_scope") != access.cacheKey) return emptyList()
+        val pages = value.getJSONArray("pages")
+        return (0 until pages.length()).map(pages::getJSONObject)
+    }
+
+    suspend fun history(id: String, access: HistoryAccess, before: Long?, after: Long?, anchor: String?): MessageWindow {
         val position = when {
             before != null -> "&before=$before"
             after != null -> "&after=$after"
@@ -62,11 +77,20 @@ internal class ChatHistory(private val accounts: AccountRepository) {
         val value = accounts.command(
             session = session, path = "/v1/conversations/$id/messages?limit=40$position", method = "GET",
         )
-        if (position.isEmpty()) {
-            accounts.local.saveEntity(session, "chat_head", id, JSONObject(value.toString()).put("history_scope", scope))
+        val result = MessageWindow.from(value)
+        accounts.commit(session) {
+            val head = position.isEmpty()
+            val key = position.ifEmpty { "head" }
+            val existing = cachedPages(accounts.local.entity(session, "chat_window", id), access)
+                .filterNot { it.getString("key") == key }
+            val saved = listOf(value.put("key", key).put("head", head)) + existing
+            val pages = saved.filter { it.getBoolean("head") } + saved.filterNot { it.getBoolean("head") }.take(7)
+            accounts.local.saveEntity(
+                session, "chat_window", id,
+                JSONObject().put("history_scope", access.cacheKey).put("pages", JSONArray(pages)),
+            )
         }
-        accounts.local.saveEntity(session, "chat_window", id, value.put("history_scope", scope))
-        return MessageWindow.from(value)
+        return result
     }
 
     suspend fun search(id: String?, query: String, before: Long?): MessageSearch {

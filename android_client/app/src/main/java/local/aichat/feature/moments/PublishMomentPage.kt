@@ -40,6 +40,7 @@ import java.io.IOException
 import java.util.UUID
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
+import local.aichat.data.limitText
 import local.aichat.data.Friend
 import local.aichat.data.MomentDraft
 import local.aichat.data.MomentPhoto
@@ -68,6 +69,7 @@ internal fun PublishMomentPage(
     var showPeople by rememberSaveable { mutableStateOf(false) }
     var exit by rememberSaveable { mutableStateOf(false) }
     var finishing by remember { mutableStateOf(false) }
+    var preview by rememberSaveable { mutableStateOf<String?>(null) }
     val resolver = LocalContext.current.contentResolver
     val friends = state.chat.friends.filter { it.state == "active" }
     val selected = choice?.intersect(friends.map(Friend::id).toSet())
@@ -151,7 +153,7 @@ internal fun PublishMomentPage(
                 val colors = MaterialTheme.colorScheme
                 BasicTextField(
                     value = text,
-                    onValueChange = { text = it.take(4000); id = UUID.randomUUID().toString() },
+                    onValueChange = { text = it.limitText(state.chat.momentTextLimit); id = UUID.randomUUID().toString() },
                     enabled = !state.busy,
                     minLines = 3,
                     maxLines = 9,
@@ -181,7 +183,7 @@ internal fun PublishMomentPage(
                                         if (value == null) Modifier.clickable(enabled = !state.busy) {
                                             val request = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                             if (remaining == 1) singlePhoto.launch(request) else picker.launch(request)
-                                        } else Modifier
+                                        } else Modifier.clickable(onClickLabel = "查看图片") { preview = value.location }
                                     ),
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -221,6 +223,21 @@ internal fun PublishMomentPage(
                     click = if (state.busy) null else ({ showPeople = true }),
                 )
                 HorizontalDivider()
+            }
+        }
+    }
+    preview?.let { location ->
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = { preview = null },
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black), contentAlignment = Alignment.Center) {
+                coil3.compose.AsyncImage(
+                    model = location.toUri(),
+                    contentDescription = "草稿图片",
+                    modifier = Modifier.fillMaxSize().clickable { preview = null },
+                    contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                )
             }
         }
     }

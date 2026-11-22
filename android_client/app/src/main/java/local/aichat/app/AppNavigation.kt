@@ -48,6 +48,7 @@ private sealed interface Page : Serializable {
     data object PublishMoment : Page
     data class Search(val contactsOnly: Boolean = false, val conversationId: String? = null) : Page
     data class Role(val id: String, val fromGroup: Boolean = false) : Page
+    data class RoleRemark(val roleId: String, val before: String) : Page
     data class FriendSettings(val roleId: String) : Page
     data class PrivateChat(val roleId: String, val anchor: String? = null) : Page
     data class HumanChat(val peerId: String, val anchor: String? = null) : Page
@@ -83,6 +84,7 @@ private sealed interface Page : Serializable {
             state.chat.sharedGroups.any { it.id == id && (!activeOnly || it.active) }
         return when (this) {
             is Role -> role(id, showRevoked = fromGroup)
+            is RoleRemark -> role(roleId)
             is FriendSettings -> role(roleId)
             is PrivateChat -> role(roleId)
             is HumanChat -> person(peerId)
@@ -371,7 +373,7 @@ internal fun AppNavigation(
                             )
                             is Page.HumanRemark -> {
                                 val contact = state.chat.contacts.first { it.id == page.peerId }
-                                HumanRemarkPage(contact, busy = state.busy, back = ::back, save = { value ->
+                                ContactRemarkPage(contact.remark, busy = state.busy, back = ::back, save = { value ->
                                     model.changeContact(contact, ContactChange.Remark, remark = value) {
                                         if (stack.last().key == entry.key) back()
                                     }
@@ -419,9 +421,18 @@ internal fun AppNavigation(
                                     chat = { open(Page.PrivateChat(friend.id)) },
                                     edit = { push(Page.FriendSettings(friend.id)) },
                                     memory = { push(Page.Memory(friend.id)) },
+                                    remark = { push(Page.RoleRemark(friend.id, friend.remark)) },
                                     commonGroups = { push(Page.CommonGroups(friend.id)) },
                                 )
                             }
+                            is Page.RoleRemark -> ContactRemarkPage(
+                                initial = page.before, busy = state.busy, back = ::back,
+                                save = { value ->
+                                    model.roleRemark(page.roleId, page.before, value) {
+                                        if (stack.last().key == entry.key) back()
+                                    }
+                                },
+                            )
                             is Page.FriendSettings -> {
                                 val friend = state.chat.friends.first { it.id == page.roleId }
                                 FriendSettings(
@@ -429,7 +440,7 @@ internal fun AppNavigation(
                                     friend = friend,
                                     model = model,
                                     back = ::back,
-                                    edit = { edit(CharacterEditKind.EditRole, friend.config, friend.id, friend.remark) },
+                                    edit = { edit(CharacterEditKind.EditRole, friend.config, friend.id) },
                                 )
                             }
                             is Page.CommonGroups -> CommonGroups(

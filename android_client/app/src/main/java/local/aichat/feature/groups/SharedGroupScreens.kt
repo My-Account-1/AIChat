@@ -275,7 +275,7 @@ internal fun SharedRosterPage(
     LazyColumn(Modifier.imePadding()) {
         if (group.members.size >= 8 || query.isNotEmpty()) item {
             Box(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Field(query, { query = it }, "搜索群成员", enabled = true)
+                CompactSearch(query, { query = it }, "搜索群成员")
             }
         }
         if (shown.isEmpty()) item {
@@ -315,13 +315,18 @@ internal fun SharedRosterPage(
                 confirmButton = { TextButton(onClick = dismiss) { Text("取消") } },
             )
         } else {
+            val name = state.chat.displayName(member.id, member.displayName)
+            val identity = member.person.username
             val caption = if (operation == SharedMemberAction.Transfer) "转让群主" else "移出群聊"
             AlertDialog(
                 onDismissRequest = dismiss,
                 title = { Text(caption) },
                 text = {
-                    Text(if (operation == SharedMemberAction.Transfer) "将群主转让给${member.displayName}？"
-                    else "将${member.displayName}移出群聊？")
+                    Column {
+                        Text(if (operation == SharedMemberAction.Transfer) "将群主转让给$name？"
+                        else "将${name}移出群聊？")
+                        if (identity.isNotBlank()) Text(identity, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 },
                 confirmButton = {
                     TextButton(onClick = {

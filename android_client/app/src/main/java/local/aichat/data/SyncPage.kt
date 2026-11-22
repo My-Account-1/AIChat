@@ -53,3 +53,17 @@ internal enum class SyncKind(val entity: String) {
     @SerialName("activity_limits.upsert") ActivityLimits("activity_limits"),
     @SerialName("defaults.upsert") Defaults("defaults"),
 }
+
+/** 实时通道仅通报同步位置与短暂输入状态。 */
+@Serializable
+internal data class LiveNotice(val type: String, val cursor: Long, val typing: List<String>) {
+    companion object {
+        fun decode(text: String): LiveNotice = try {
+            wireJson.decodeFromString<LiveNotice>(text).also {
+                if (it.type != "sync" || it.cursor < 0) throw IOException("实时事件格式不正确")
+            }
+        } catch (error: SerializationException) {
+            throw IOException("实时事件格式不正确", error)
+        }
+    }
+}

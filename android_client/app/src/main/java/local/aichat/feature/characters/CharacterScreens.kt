@@ -285,35 +285,35 @@ internal fun CharacterEditor(
         preparation?.optJSONArray("capabilities")?.let { array ->
             (0 until array.length()).map { array.getString(it) }
         } ?: emptyList()
-    val preset = mode.preset
+    val editingRole = mode == CharacterEditKind.EditRole
     val canSave = nickname.isNotBlank() && persona.isNotBlank() &&
         (!quiet || quietStart != quietEnd) &&
-        available.any { it.getString("id") == prepare } &&
-        available.any { it.getString("id") == reply } &&
+        (available.any { it.getString("id") == prepare } || editingRole && prepare == initial.optString("prepare_model")) &&
+        (available.any { it.getString("id") == reply } || editingRole && reply == initial.optString("reply_model")) &&
         avatarPath == loadedAvatarPath && !state.busy
     fun submit() {
-    save(
-        JSONObject()
+        val samePreparation = editingRole && prepare == initial.optString("prepare_model")
+        val configuration = JSONObject()
             .put("nickname", nickname.trim())
             .put("persona", persona.trim())
             .put("avatar", avatar ?: JSONObject.NULL)
             .put("prepare_model", prepare)
             .put("reply_model", reply)
-            .put("search_enabled", search && "search" in capabilities)
-            .put("read_url_enabled", readUrl && "read_url" in capabilities)
-            .put("file_reading", fileReading && "files" in capabilities)
+            .put("search_enabled", search && ("search" in capabilities || samePreparation))
+            .put("read_url_enabled", readUrl && ("read_url" in capabilities || samePreparation))
+            .put("file_reading", fileReading && ("files" in capabilities || samePreparation))
             .put(
                 "stt_service",
-                stt.takeIf { id -> sttServices.any { it.getString("id") == id } }
+                stt.takeIf(String::isNotBlank)
                     ?: JSONObject.NULL,
             )
             .put(
                 "tts_service",
-                if (voices.any { it.getString("id") == voice }) tts else JSONObject.NULL,
+                tts.takeIf(String::isNotBlank) ?: JSONObject.NULL,
             )
             .put(
                 "tts_voice",
-                voice.takeIf { id -> voices.any { it.getString("id") == id } }
+                voice.takeIf(String::isNotBlank)
                     ?: JSONObject.NULL,
             )
             .put("memory_budget", budget.toIntOrNull() ?: JSONObject.NULL)
@@ -325,15 +325,23 @@ internal fun CharacterEditor(
                 "quiet_hours",
                 if (quiet) JSONObject().put("start", quietStart).put("end", quietEnd)
                 else JSONObject.NULL,
-            ),
-        remark.trim(),
-    )
+            )
+        val changes = if (editingRole) JSONObject().also { result ->
+            for (field in configuration.keys()) {
+                val before = initial.opt(field) ?: JSONObject.NULL
+                val value = configuration.get(field)
+                if (before.toString() != value.toString()) {
+                    result.put(field, JSONObject().put("before", before).put("value", value))
+                }
+            }
+        } else configuration
+        save(changes, remark.trim())
     }
     Header(
         title =
             when (mode) {
                 CharacterEditKind.NewRole -> "添加好友"
-                CharacterEditKind.EditRole -> "好友设置"
+                CharacterEditKind.EditRole -> "角色配置"
                 CharacterEditKind.NewPreset -> "新建预设"
                 CharacterEditKind.EditPreset -> "编辑预设"
             },
@@ -364,7 +372,7 @@ internal fun CharacterEditor(
         }
         if (imageError) Text("图片读取失败", color = MaterialTheme.colorScheme.error)
         Field(nickname, change = { nickname = it.take(64) }, label = "昵称", enabled = !state.busy)
-        if (!preset)
+        if (mode == CharacterEditKind.NewRole)
             Field(remark, change = { remark = it.take(64) }, label = "备注", enabled = !state.busy)
         OutlinedTextField(
             value = persona,
@@ -478,6 +486,7 @@ internal fun FriendPage(
     chat: () -> Unit,
     edit: () -> Unit,
     memory: () -> Unit,
+    remark: () -> Unit,
     commonGroups: () -> Unit,
 ) {
     Header("好友资料", back)
@@ -521,6 +530,7 @@ internal fun FriendPage(
             SettingRow("该账号已注销")
             return@Column
         }
+        SettingRow("备注", value = friend.remark, click = remark)
         SettingRow("记忆", click = memory)
         SettingRow("好友设置", click = edit)
     }
@@ -544,7 +554,7 @@ internal fun FriendSettings(
     }
     Header("好友设置", back)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        SettingRow("备注与角色配置", click = edit)
+        SettingRow("角色配置", click = edit)
         SwitchRow(
             "消息免打扰",
             checked = friend.conversationId in state.alerts.muted,

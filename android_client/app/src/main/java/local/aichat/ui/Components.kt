@@ -4,7 +4,11 @@ import android.util.Base64
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -174,19 +178,53 @@ internal fun SettingRow(
 
 @Composable
 internal fun OptionSegments(labels: List<String>, selected: Int, select: (Int) -> Unit) {
-    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+    val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(8.dp)
+    Row(
+        Modifier.fillMaxWidth().clip(shape).background(colors.surfaceVariant).padding(3.dp).selectableGroup(),
+    ) {
         labels.forEachIndexed { index, label ->
-            SegmentedButton(
-                selected = selected == index,
-                onClick = { select(index) },
-                shape = SegmentedButtonDefaults.itemShape(index, labels.size),
-                modifier = Modifier.weight(1f),
-                icon = {},
+            val active = selected == index
+            Box(
+                Modifier.weight(1f).heightIn(min = 44.dp).clip(shape)
+                    .background(if (active) colors.surface else Color.Transparent)
+                    .selectable(selected = active, role = Role.Tab, onClick = { select(index) })
+                    .padding(horizontal = 4.dp),
+                contentAlignment = Alignment.Center,
             ) {
-                Text(label, textAlign = TextAlign.Center)
+                Text(label, textAlign = TextAlign.Center, color = if (active) colors.primary else colors.onSurfaceVariant)
             }
         }
     }
+}
+
+@Composable
+internal fun CompactSearch(value: String, onChange: (String) -> Unit, hint: String) {
+    val colors = MaterialTheme.colorScheme
+    BasicTextField(
+        value = value,
+        onValueChange = onChange,
+        singleLine = true,
+        textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
+        cursorBrush = SolidColor(colors.primary),
+        modifier = Modifier.fillMaxWidth(),
+        decorationBox = { input ->
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(8.dp))
+                    .background(colors.surfaceVariant).padding(start = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Outlined.Search, null, Modifier.size(18.dp), colors.onSurfaceVariant)
+                Box(Modifier.padding(start = 8.dp).weight(1f)) {
+                    if (value.isEmpty()) Text(hint, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                    input()
+                }
+                if (value.isNotEmpty()) IconButton(onClick = { onChange("") }) {
+                    Icon(Icons.Outlined.Close, contentDescription = "清除搜索")
+                }
+            }
+        },
+    )
 }
 
 @Composable

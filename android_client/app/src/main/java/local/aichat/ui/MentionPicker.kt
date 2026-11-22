@@ -69,7 +69,7 @@ internal fun MentionPicker(
             Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).imePadding()) {
                 Header(title = title, back = dismiss)
                 Box(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                    Field(search, { search = it }, "搜索成员", enabled = true)
+                    CompactSearch(search, { search = it }, "搜索成员")
                 }
                 rows(Modifier.weight(1f))
             }

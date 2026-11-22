@@ -2,7 +2,7 @@ package local.aichat.app
 
 import android.app.Application
 import android.database.sqlite.SQLiteException
-import android.net.Network
+import androidx.compose.ui.text.TextRange
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.io.IOException
@@ -10,7 +10,6 @@ import java.io.File
 import java.time.Instant
 import java.time.ZoneId
 import java.util.UUID
-import kotlin.random.Random
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
@@ -30,7 +29,7 @@ data class AppState(
     val profile: Profile? = null,
     val address: String = "",
     val busy: Boolean = false,
-    val connected: Boolean = false,
+    val connection: ConnectionState = ConnectionState(),
     val error: String? = null,
     val chat: ChatData = ChatData(),
     val momentDraft: MomentDraft? = null,
@@ -38,7 +37,9 @@ data class AppState(
     val alerts: AlertSettings = AlertSettings(),
     val pendingAlerts: List<MessageAlert> = emptyList(),
     val followingConversation: String? = null,
-)
+) {
+    val connected: Boolean get() = connection.httpReady
+}
 
 /** 应用状态集中协调连接，业务指令由账号和聊天 Repository 承担。 */
 class AppViewModel(application: Application) : AndroidViewModel(application) {
@@ -69,22 +70,33 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val localWrites = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     private val outboxWake = Channel<Unit>(Channel.CONFLATED)
     private val pendingDrafts = mutableMapOf<Pair<String, String>, ChatDraft>()
+    private val draftSelections = mutableMapOf<Pair<String, String>, Pair<String, TextRange>>()
     private val submissions = mutableMapOf<Pair<String, String>, Job>()
     private val mutable = MutableStateFlow(AppState())
     val state = mutable.asStateFlow()
-    private var connection: Job? = null
-    private var networkWatch: Job? = null
-    private var lastNetwork: Network? = null
+    private val connection = ConnectionCoordinator(
+        scope = viewModelScope,
+        accounts = accounts,
+        network = network,
+        sync = ::sync,
+        terminal = { error, session -> failed(error, session) },
+    )
     private var sending: Job? = null
     private var foreground = false
     private var timezoneRefresh = true
 
     init {
         viewModelScope.launch {
+            connection.state.collect { value ->
+                mutable.update { it.copy(connection = value, typing = value.typing) }
+                if (value.httpReady) flushMessages()
+            }
+        }
+        viewModelScope.launch {
             accounts.identityChanges.collect { error ->
-                connection?.cancel()
+                connection.forget()
                 refresh()
-                mutable.update { it.copy(connected = false, typing = emptySet(), error = error.message) }
+                mutable.update { it.copy(error = error.message) }
             }
         }
         viewModelScope.launch {
@@ -118,7 +130,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 }
-            if (accounts.session != session) return@withLock
+            if (accounts.session !== session) return@withLock
             val identity = identity(session)
             val drafts = pendingDrafts.entries.fold(data.first.drafts) { current, (key, draft) ->
                 if (key.first == identity) current.withDraft(key.second, draft) else current
@@ -157,29 +169,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resume() {
         foreground = true
-        accounts.revalidate()
         timezoneRefresh = true
-        lastNetwork = network.active
-        networkWatch = viewModelScope.launch {
-            network.changes().conflate().collect { current ->
-                val previous = lastNetwork
-                lastNetwork = current
-                if (previous != current) {
-                    accounts.revalidate()
-                    connection?.cancelAndJoin()
-                    mutable.update { it.copy(connected = false, typing = emptySet()) }
-                    startConnection()
-                }
-            }
-        }
-        startConnection()
+        connection.resume()
     }
 
     fun pause() {
         foreground = false
-        networkWatch?.cancel()
-        connection?.cancel()
-        mutable.update { it.copy(connected = false, typing = emptySet(), pendingAlerts = emptyList()) }
+        connection.pause()
+        sending?.cancel()
+        mutable.update { it.copy(pendingAlerts = emptyList()) }
     }
 
     fun setPreview(enabled: Boolean) {
@@ -298,7 +296,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun failed(
         error: Exception,
         expected: Session? = accounts.session,
-        connectionLost: Boolean = error is IOException && error !is ApiException,
     ) {
         if (error is ApiException && error.status == 401) {
             val forgotten =
@@ -317,11 +314,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 is IOException -> "连接失败，请检查服务器地址和网络"
                 else -> throw error
             }
-        val disconnected = connectionLost || (error is ApiException && error.status == 401)
-        mutable.update {
-            if (disconnected) it.copy(error = message, connected = false, typing = emptySet())
-            else it.copy(error = message)
-        }
+        if (error is ApiException && error.status == 401) connection.forget()
+        mutable.update { it.copy(error = message) }
     }
 
     private fun action(
@@ -338,9 +332,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val expected = accounts.session
         viewModelScope.launch {
             if (connectionChange) {
-                connection?.cancelAndJoin()
-                connection = null
-                mutable.update { it.copy(connected = false, typing = emptySet()) }
+                connection.suspendConnection()
+                sending?.cancelAndJoin()
             }
             try {
                 withContext(Dispatchers.IO) { block() }
@@ -353,7 +346,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 mutable.update { it.copy(busy = false) }
                 settled()
-                startConnection()
+                if (connectionChange) connection.restart() else connection.start()
             }
         }
     }
@@ -425,9 +418,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     if (isPreset) "/v1/presets" + (presetId?.let { "/$it" } ?: "")
                     else "/v1/roles" + (roleId?.let { "/$it" } ?: "")
                 val body = if (isPreset) JSONObject(config.toString())
-                    else JSONObject().put("config", config).put("remark", remark)
+                    else JSONObject().put("config", config).apply { if (roleId == null) put("remark", remark) }
                 result = if (roleId != null || presetId != null) {
-                    chats.command(path = path, method = "PUT", body = body)
+                    chats.command(path = path, method = if (roleId != null) "PATCH" else "PUT", body = body)
                 } else {
                     chats.create(
                         path = path,
@@ -439,6 +432,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             completed = { saved(result.getString("id")) },
         )
     }
+
+    fun roleRemark(roleId: String, before: String, value: String, saved: () -> Unit) =
+        action(block = {
+            chats.command("/v1/roles/$roleId/remark", "PATCH", JSONObject().put("before", before).put("remark", value))
+        }, completed = saved)
 
     fun contact(roleId: String, active: Boolean) =
         action(
@@ -491,6 +489,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             block = { chats.command("/v1/activity-limits", "PUT", value) },
             completed = saved,
         )
+
+    internal fun draftSelection(conversationId: String, text: String): TextRange =
+        draftSelections[mutable.value.identityKey to conversationId]
+            ?.takeIf { it.first == text }?.second ?: TextRange(text.length)
+
+    internal fun rememberDraftSelection(identity: String, conversationId: String, text: String, selection: TextRange) {
+        val key = identity to conversationId
+        if (text.isEmpty()) draftSelections.remove(key)
+        else draftSelections[key] = text to selection
+    }
 
     fun chatDraft(conversationId: String): ChatDraft = mutable.value.chat.drafts[conversationId] ?: ChatDraft()
 
@@ -588,7 +596,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun flushMessages() {
-        if (!foreground) return
+        if (!foreground || !connection.state.value.httpReady) return
         val session = accounts.session ?: return
         if (sending?.isActive == true) {
             outboxWake.trySend(Unit)
@@ -600,10 +608,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 try {
                     while (foreground && accounts.session === session) {
                         try {
-                            val wait = withContext(Dispatchers.IO) { outbox.flush(session) }
-                            refresh()
-                            if (wait == null) break
-                            withTimeoutOrNull(wait) { outboxWake.receive() }
+                            withContext(Dispatchers.IO) { outbox.drain(session, outboxWake) { withContext(Dispatchers.Main) { refresh() } } }
+                            break
                         } catch (error: IOException) {
                             if (error is SessionChanged) {
                                 if (accounts.session == null) failed(error, session)
@@ -613,10 +619,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                 failed(error, session)
                                 break
                             }
+                            if (error is ApiException && error.code == "device_time") {
+                                connection.deviceTime()
+                                break
+                            }
                             accounts.revalidate()
                             refresh()
                             failures = (failures + 1).coerceAtMost(5)
-                            delay(retryDelay(failures))
+                            delay(connectionRetryDelay(failures))
                         }
                     }
                 } finally {
@@ -811,14 +821,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun dissolveShared(id: String, confirmation: String) =
         action(block = { sharedGroups.dissolve(id, confirmation) })
 
-    suspend fun cachedChatHead(id: String, scope: String, anchor: String?, cutoff: Long?): MessageWindow? =
-        withContext(Dispatchers.IO) { history.cachedHead(id, scope, anchor, cutoff) }
+    suspend fun cachedChatHead(id: String, scope: HistoryAccess, anchor: String?): MessageWindow? =
+        withContext(Dispatchers.IO) { history.cachedHead(id, scope, anchor) }
 
-    suspend fun cachedSearchMessages(id: String?, scopes: Map<String, String>): List<ChatMessage> =
+    suspend fun cachedSearchMessages(id: String?, scopes: Map<String, HistoryAccess>): List<ChatMessage> =
         withContext(Dispatchers.IO) { history.cachedSearch(id, scopes) }
 
     suspend fun chatHistory(
-        id: String, scope: String, before: Long? = null, after: Long? = null, anchor: String? = null,
+        id: String, scope: HistoryAccess, before: Long? = null, after: Long? = null, anchor: String? = null,
     ): MessageWindow = withContext(Dispatchers.IO) { history.history(id, scope, before, after, anchor) }
 
     suspend fun searchMessages(id: String?, query: String, before: Long?): MessageSearch =
@@ -888,56 +898,4 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         flushMessages()
     }
 
-    private fun retryDelay(failures: Int) =
-        (1000L shl failures).coerceAtMost(30_000L) + Random.nextLong(0, 700)
-
-    private fun startConnection() {
-        if (
-            !foreground ||
-                mutable.value.busy ||
-                accounts.session == null ||
-                connection?.isActive == true
-        )
-            return
-        connection =
-            viewModelScope.launch {
-                var failures = 0
-                while (isActive && accounts.session != null) {
-                    val expected = accounts.session ?: break
-                    try {
-                        sync(expected)
-                        accounts.requireCurrent(expected)
-                        accounts.changes(expected).collect { notice ->
-                            accounts.requireCurrent(expected)
-                            val values = notice.optJSONArray("typing")
-                            val typing =
-                                if (values == null) emptySet()
-                                else (0 until values.length()).map { values.getString(it) }.toSet()
-                            mutable.update { it.copy(typing = typing) }
-                            sync(expected, notifiedCursor = notice.getLong("cursor"))
-                            failures = 0
-                            mutable.update { it.copy(connected = true) }
-                        }
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: IOException) {
-                        if (error is SessionChanged) {
-                            if (accounts.session == null) failed(error, expected, connectionLost = true)
-                            break
-                        }
-                        if ((error is ApiException && error.status == 401) || error is ConnectionConfiguration) {
-                            failed(error, expected, connectionLost = true)
-                            break
-                        }
-                        accounts.revalidate()
-                        mutable.update { it.copy(connected = false, typing = emptySet()) }
-                        failures = (failures + 1).coerceAtMost(5)
-                        delay(retryDelay(failures))
-                    } catch (error: IllegalArgumentException) {
-                        failed(error, connectionLost = true)
-                        break
-                    }
-                }
-            }
-    }
 }

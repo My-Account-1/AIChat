@@ -12,10 +12,14 @@ internal class DefaultNetwork(context: Context) {
 
     val active: Network? get() = connectivity.activeNetwork
 
-    fun changes() = callbackFlow {
+    fun changes() = callbackFlow<Network?> {
         val listener = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 trySend(network)
+            }
+
+            override fun onLost(network: Network) {
+                trySend(active?.takeUnless { it == network })
             }
         }
         connectivity.registerDefaultNetworkCallback(listener)

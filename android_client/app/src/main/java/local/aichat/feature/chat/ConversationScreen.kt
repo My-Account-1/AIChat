@@ -11,6 +11,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -29,6 +30,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
+import local.aichat.data.fitsTextLimit
 import local.aichat.data.ChatDraft
 import local.aichat.data.ChatMessage
 import local.aichat.data.Friend
@@ -93,7 +95,6 @@ internal sealed interface ConversationTarget {
     }
 }
 
-private const val MessageLimit = 8000
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -134,6 +135,8 @@ internal fun ConversationPage(
                 detail = if (it.isRole) "AI 角色" else null,
                 avatarId = it.avatarId,
                 identity = it.person.username.takeIf { name -> name.isNotBlank() }
+                    ?: friends[it.id]?.remark?.takeIf(String::isNotBlank)
+                    ?: it.creatorId?.let { creator -> people[creator]?.displayName }?.takeIf(String::isNotBlank)
                     ?: it.person.nickname.takeIf { original -> original != it.displayName },
             )
         }
@@ -168,9 +171,10 @@ internal fun ConversationPage(
 
     val draft = state.chat.drafts[conversationId] ?: ChatDraft()
     var editor by
-        remember(state.identityKey, conversationId) {
-            mutableStateOf(TextFieldValue(draft.text, TextRange(draft.text.length)))
+        rememberSaveable(state.identityKey, conversationId, stateSaver = TextFieldValue.Saver) {
+            mutableStateOf(TextFieldValue(draft.text, model.draftSelection(conversationId, draft.text)))
         }
+    SideEffect { model.rememberDraftSelection(state.identityKey, conversationId, editor.text, editor.selection) }
     fun edit(value: ChatDraft) {
         if (!restoringDraft) model.draft(conversationId, value)
     }
@@ -191,7 +195,7 @@ internal fun ConversationPage(
                 name = person.name,
                 start = editor.selection.min,
                 end = editor.selection.max,
-                maxLength = MessageLimit,
+                maxLength = state.chat.messageTextLimit,
             )
         if (updated != current) {
             editor = TextFieldValue(updated.text, TextRange(updated.mentions.last().end + 1))
@@ -303,9 +307,11 @@ internal fun ConversationPage(
         }
     }
     BackHandler(enabled = mediaPanel != null && target.state == "active") { mediaPanel = null }
-    LaunchedEffect(initialIndex) {
+    LaunchedEffect(initialIndex, paging.anchorSettled) {
         if (pendingAnchor && initialIndex >= 0) {
             list.scrollToItem(initialIndex, initialScrollOffset)
+            pendingAnchor = false
+        } else if (paging.anchorSettled) {
             pendingAnchor = false
         }
     }
@@ -433,7 +439,12 @@ internal fun ConversationPage(
         if (state.connected && !paging.newer && !paging.canReadToTail && (summary?.unread ?: 0) > 0 &&
             latest > (summary?.readSeq ?: 0) && bottomVisible && !pendingAnchor
         ) {
-            TextButton(onClick = { model.markRead(conversationId, latest) }) { Text("标为已读") }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(
+                    onClick = { model.markRead(conversationId, latest) },
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                ) { Text("标为已读", style = MaterialTheme.typography.labelMedium) }
+            }
         }
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -567,7 +578,7 @@ internal fun ConversationPage(
                         }),
                 value = editor,
                 change = { value ->
-                    if (!restoringDraft && value.text.length <= MessageLimit) {
+                    if (!restoringDraft && value.text.fitsTextLimit(state.chat.messageTextLimit)) {
                         editor = value
                         val current = model.chatDraft(conversationId)
                         if (value.text != current.text) {

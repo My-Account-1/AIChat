@@ -8,6 +8,7 @@ import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.data.ApiException
 import local.aichat.data.ChatMessage
+import local.aichat.data.HistoryAccess
 import local.aichat.data.MessageWindow
 import local.aichat.data.mergeMessageRows
 
@@ -16,6 +17,7 @@ internal data class ChatPaging(
     val older: Boolean,
     val newer: Boolean,
     val canReadToTail: Boolean,
+    val anchorSettled: Boolean,
     val loading: Boolean,
     val error: String?,
     val loadOlder: () -> Unit,
@@ -35,11 +37,7 @@ internal fun PagedConversation(
     back: () -> Unit, info: () -> Unit, search: () -> Unit, locate: (String) -> Unit,
     latest: () -> Unit, memberProfile: (String, String, Boolean) -> Unit = { _, _, _ -> },
 ) {
-    val group = (target as? ConversationTarget.Shared)?.group
-    val human = (target as? ConversationTarget.Human)?.contact
-    val historyScope = group?.let { "${it.membershipId}:${it.cutoff}" }
-        ?: human?.let { "${it.friendshipId}:${target.state}" }
-        ?: target.state
+    val historyScope = state.chat.historyAccess[target.id] ?: return
     key(state.identityKey, target.id, historyScope, anchor) {
         ConversationWindow(state, target, model, anchor, back, info, search, locate, latest, memberProfile, historyScope)
     }
@@ -49,9 +47,8 @@ internal fun PagedConversation(
 private fun ConversationWindow(
     state: AppState, target: ConversationTarget, model: AppViewModel, anchor: String?,
     back: () -> Unit, info: () -> Unit, search: () -> Unit, locate: (String) -> Unit,
-    latest: () -> Unit, memberProfile: (String, String, Boolean) -> Unit, historyScope: String,
+    latest: () -> Unit, memberProfile: (String, String, Boolean) -> Unit, historyScope: HistoryAccess,
 ) {
-    val group = (target as? ConversationTarget.Shared)?.group
     var savedId by rememberSaveable { mutableStateOf<String?>(null) }
     var savedOffset by rememberSaveable { mutableIntStateOf(0) }
     var positionCaptured by rememberSaveable { mutableStateOf(false) }
@@ -61,6 +58,8 @@ private fun ConversationWindow(
     var loaded by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var failedEpoch by remember { mutableLongStateOf(-1) }
+    val connection by rememberUpdatedState(state.connection)
     var failed by remember { mutableStateOf(Load.Initial) }
     val scope = rememberCoroutineScope()
     val summary = state.chat.conversations.firstOrNull { it.id == target.id }
@@ -70,13 +69,19 @@ private fun ConversationWindow(
         loading = true
         error = null
         val current = window
+        val epoch = connection.httpEpoch
         try {
-            val result = model.chatHistory(
-                id = target.id, scope = historyScope,
-                before = if (direction == Load.Older) current?.messages?.firstOrNull()?.seq else null,
-                after = if (direction == Load.Newer) current?.messages?.lastOrNull()?.seq ?: 0 else null,
-                anchor = if (direction == Load.Initial) restoreId else null,
-            )
+            val result = try {
+                model.chatHistory(
+                    id = target.id, scope = historyScope,
+                    before = if (direction == Load.Older) current?.messages?.firstOrNull()?.seq else null,
+                    after = if (direction == Load.Newer) current?.messages?.lastOrNull()?.seq ?: 0 else null,
+                    anchor = if (direction == Load.Initial) restoreId else null,
+                )
+            } catch (failure: ApiException) {
+                if (direction != Load.Initial || restoreId == null || failure.status != 404) throw failure
+                model.chatHistory(id = target.id, scope = historyScope)
+            }
             window = when {
                 current == null || direction == Load.Initial -> result
                 direction == Load.Older -> current.copy(
@@ -89,6 +94,7 @@ private fun ConversationWindow(
             loaded = true
         } catch (failure: IOException) {
             failed = direction
+            failedEpoch = epoch
             error = when {
                 failure is ApiException -> failure.message
                 current != null -> "已显示本机记录"
@@ -100,15 +106,18 @@ private fun ConversationWindow(
     }
 
     LaunchedEffect(Unit) {
-        window = model.cachedChatHead(target.id, historyScope, restoreId, group?.cutoff)
-        read(Load.Initial)
+        window = model.cachedChatHead(target.id, historyScope, restoreId)
+        if (connection.httpReady) read(Load.Initial)
+        else error = if (window != null) "已显示本机记录" else "聊天记录加载失败"
     }
-    LaunchedEffect(state.connected) {
-        if (state.connected && !loaded && error != null) read(Load.Initial)
+    LaunchedEffect(connection.httpReady, connection.httpEpoch, loading, error) {
+        if (connection.httpReady && !loading && error != null && connection.httpEpoch > failedEpoch) {
+            scope.launch { read(failed) }
+        }
     }
 
     val current = window
-    val live = state.chat.messagesByConversation[target.id].orEmpty().filter { group?.allows(it.seq) != false }
+    val live = state.chat.messagesByConversation[target.id].orEmpty().filter { historyScope.allows(it.seq) }
     val knownTail = maxOf(current?.latestSeq ?: 0, summary?.lastSeq ?: 0, live.lastOrNull()?.seq ?: 0)
     val loadedTail = current?.messages?.lastOrNull()?.seq ?: 0
     val newer = current?.newer == true || knownTail > loadedTail
@@ -117,9 +126,13 @@ private fun ConversationWindow(
             scope.launch { read(Load.Newer) }
         }
     }
-    val rows = remember(current, live, group?.cutoff) {
-        val changed = live.associateBy(ChatMessage::id)
-        current?.messages.orEmpty().filter { group?.allows(it.seq) != false }.map { changed[it.id] ?: it }
+    val rows = remember(current, live, historyScope) {
+        val retained = current?.messages.orEmpty().filter { historyScope.allows(it.seq) }
+        if (current?.newer == false) mergeMessageRows(retained, live.filter { it.seq >= loadedTail })
+        else {
+            val changed = live.associateBy(ChatMessage::id)
+            retained.map { changed[it.id] ?: it }
+        }
     }
     val readSeq = summary?.readSeq ?: 0
     val canReadToTail = current?.confirmed == true && !newer && (
@@ -141,6 +154,7 @@ private fun ConversationWindow(
             older = state.connected && current?.older == true,
             newer = current != null && newer,
             canReadToTail = canReadToTail,
+            anchorSettled = loaded || (!connection.httpReady && !loading && error != null),
             loading = loading,
             error = error,
             loadOlder = { scope.launch { read(Load.Older) } },

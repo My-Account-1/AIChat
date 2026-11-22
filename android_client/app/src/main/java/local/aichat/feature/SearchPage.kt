@@ -60,15 +60,11 @@ private class SearchIndex(private val chat: ChatData) {
     val groups = chat.groups.filter { it.state != "dissolved" }.associateBy(GroupInfo::id)
     val sharedGroups = chat.sharedGroups.associateBy { it.id }
     val messagesByConversation = chat.messagesByConversation
-    val historyScopes =
-        groups.mapValues { (_, group) -> group.state } +
-            privateChats.mapValues { (_, friend) -> friend.state } +
-            humanChats.mapNotNull { (id, person) -> id?.let { it to "${person.friendshipId}:${person.state}" } }.toMap() +
-            sharedGroups.mapValues { (_, group) -> "${group.membershipId}:${group.cutoff}" }
+    val historyScopes = chat.historyAccess
 
     fun title(id: String) = groups[id]?.title ?: sharedGroups[id]?.title ?: privateChats[id]?.displayName ?: humanChats[id]?.displayName
     fun allowed(message: ChatMessage) =
-        title(message.conversationId) != null && sharedGroups[message.conversationId]?.allows(message.seq) != false
+        historyScopes[message.conversationId]?.allows(message.seq) == true
 
     fun sender(message: ChatMessage): String {
         val member = sharedGroups[message.conversationId]?.members?.firstOrNull { it.id == message.senderId }
@@ -134,10 +130,8 @@ internal fun SearchPage(
     val term = query.trim()
     val folded = remember(term) { term.searchFold() }
     val remoteSearch = !contactsOnly && term.isNotEmpty()
-    val membership = remember(state.chat.sharedGroups, conversationId) {
-        state.chat.sharedGroups.filter { conversationId == null || it.id == conversationId }
-            .associate { it.id to (it.membershipId to it.cutoff) }
-    }
+    val membership = if (conversationId == null) index.historyScopes
+        else index.historyScopes.filterKeys { it == conversationId }
     var remoteRows by remember(term, membership) { mutableStateOf(emptyList<ChatMessage>()) }
     var remoteBefore by remember(term, membership) { mutableStateOf<Long?>(null) }
     var remoteLoading by remember(term, membership) { mutableStateOf(false) }
@@ -175,9 +169,9 @@ internal fun SearchPage(
         if (term.isEmpty() || contactsOnly || conversationId != null) emptyList()
         else index.sharedGroups.values.filter { folded in it.title.searchFold() }.sortedBy { it.title }
     }
-    val people = remember(index, term, conversationId) {
+    val people = remember(index, term, conversationId, contactsOnly) {
         if (term.isEmpty() || conversationId != null) emptyList()
-        else index.humanChats.values.filter { it.active && it.matchesName(term) }.sortedBy(HumanContact::displayName)
+        else index.humanChats.values.filter { (it.active || !contactsOnly) && it.matchesName(term) }.sortedBy(HumanContact::displayName)
     }
     val matches by produceState<List<ChatMessage>?>(emptyList(), index, term, conversationId, contactsOnly) {
         if (term.isEmpty() || contactsOnly) {
@@ -195,9 +189,9 @@ internal fun SearchPage(
             }
         }
     }
-    val visibleMatches = remember(matches, remoteRows, index, term) {
+    val visibleMatches = remember(matches, remoteRows, index, term, state.connected) {
         if (term.isEmpty()) emptyList()
-        else (matches.orEmpty() + remoteRows).filter(index::allowed)
+        else (matches.orEmpty() + remoteRows.takeIf { state.connected }.orEmpty()).filter(index::allowed)
             .filter { it.matchesText(folded) }
             .associateBy(ChatMessage::id).values.sortedByDescending(ChatMessage::seq)
     }
@@ -300,7 +294,7 @@ internal fun SearchPage(
             )
         }
         if (remoteSearch && !remoteLoading && !state.connected) item {
-            SearchHeading("离线 · 显示本机记录")
+            SearchHeading(if (state.connection.httpEpoch == 0L) "显示本机记录" else "离线 · 显示本机记录")
         } else if (remoteSearch && !remoteLoading && remoteError) item {
             SettingRow("服务器结果加载失败", value = "重试", click = { jobs.launch { fetch(remoteBefore) } })
         } else if (remoteSearch && !remoteLoading && remoteBefore != null) item {

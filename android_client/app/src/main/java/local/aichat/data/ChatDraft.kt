@@ -46,7 +46,7 @@ data class ChatDraft(
         val begin = if (start == end && text.getOrNull(start - 1) == '@') start - 1 else start
         val token = "@$name "
         val updated = text.replaceRange(begin, end, token)
-        if (updated.length > maxLength) return this
+        if (!updated.fitsTextLimit(maxLength)) return this
         val edited = replace(updated, begin, end)
         return edited.copy(
             mentions =
@@ -77,10 +77,11 @@ data class ChatDraft(
         internal fun from(text: String, links: JSONObject?): ChatDraft {
             if (links == null) return ChatDraft(text = text)
             val mentions = links.getJSONArray("mentions")
+            val preview = links.optJSONObject("reference_preview")
             return ChatDraft(
                 text = text,
                 reference = links.optionalString("reference"),
-                referencePreview = links.optJSONObject("reference_preview")?.let(ReferencePreview::from),
+                referencePreview = if (preview == null) null else ReferencePreview.from(preview),
                 updatedAt = links.optLong("updated_at"),
                 mentions =
                     List(mentions.length()) { index ->

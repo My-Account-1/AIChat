@@ -26,6 +26,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         private set
 
     private val networkGeneration = AtomicLong()
+    private var selection = 0L
     private data class Verified(val session: Session, val generation: Long, val server: ServerIdentity)
     @Volatile
     private var verified: Verified? = null
@@ -39,8 +40,10 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
 
     suspend fun selectServer(input: String) {
         val address = serverAddress(input)
+        val attempt = synchronized(this) { ++selection }
         val server = identify(address)
         synchronized(this) {
+            checkSelection(attempt)
             val previous = local.session(serverId = server.id)?.takeIf { it.address == address }
             local.address = address
             local.clearActive()
@@ -51,7 +54,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
     }
 
     suspend fun login(username: String, password: String) {
-        val address = local.address
+        val (address, attempt) = synchronized(this) { local.address to ++selection }
         val server = identify(address)
         val generation = networkGeneration.get()
         val alias = "aichat.device.${UUID.randomUUID()}"
@@ -82,6 +85,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
                 keyAlias = alias,
             )
             synchronized(this) {
+                checkSelection(attempt)
                 val previous = local.session(server.id, signedIn.accountId)
                 local.saveProfile(signedIn, account)
                 local.saveSession(signedIn)
@@ -92,6 +96,10 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         } finally {
             if (session?.keyAlias != alias) DeviceKeys.delete(alias)
         }
+    }
+
+    private fun checkSelection(attempt: Long) {
+        if (selection != attempt) throw SessionChanged("登录操作已变化")
     }
 
     private suspend fun identify(address: String): ServerIdentity {
@@ -152,10 +160,8 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
     /** 每次建立连接时确认身份，并更新可选服务。 */
     internal suspend fun sync(current: Session) {
         pullEvents(current)
-        local.saveCatalog(
-            current,
-            command(session = current, path = "/v1/catalog", method = "GET"),
-        )
+        val catalog = command(session = current, path = "/v1/catalog", method = "GET")
+        commit(current) { local.saveCatalog(current, catalog) }
     }
 
     suspend fun pullEvents(current: Session = current()) = eventsLock.withLock {
@@ -186,10 +192,14 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         }
     }
 
+    private fun applyPage(expected: Session, page: SyncPage, replace: Boolean = false) =
+        commit(expected) { local.applyPage(expected, page, replace) }
+
+    /** 连接变更与旧请求的本地提交共用同一个会话检查。 */
     @Synchronized
-    private fun applyPage(expected: Session, page: SyncPage, replace: Boolean = false) {
+    internal fun <T> commit(expected: Session, write: () -> T): T {
         requireCurrent(expected)
-        local.applyPage(expected, page, replace)
+        return write()
     }
 
     /** 写操作已获确认，实时连接仍会补收暂时取不到的事件。 */
@@ -222,13 +232,14 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
     @Synchronized
     fun forgetSession(expected: Session? = session): Boolean {
         if (session !== expected) return false
+        selection++
         session?.let(local::forget)
         session = null
         verified = null
         return true
     }
 
-    fun changes(expected: Session) = flow {
+    internal fun changes(expected: Session) = flow {
         val server = withContext(Dispatchers.IO) { authenticate(expected, fresh = true) }
         try {
             emitAll(remote.changes(expected, server))

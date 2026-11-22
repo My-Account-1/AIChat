@@ -333,18 +333,28 @@ internal fun HomePage(
         1 -> {
             val incoming = state.chat.contacts.count { it.incoming }
             val collator = remember { java.text.Collator.getInstance(java.util.Locale.SIMPLIFIED_CHINESE) }
-            val people = state.chat.contacts.filter { it.active && it.visible }
-                .sortedWith { a, b -> collator.compare(a.displayName, b.displayName) }
             val alphabet = remember {
                 AlphabeticIndex<String>(java.util.Locale.SIMPLIFIED_CHINESE).buildImmutableIndex()
             }
-            val useAlphabet = contactFilter != 2 && people.size >= 40
-            val sections = if (useAlphabet) people.groupBy { person ->
-                alphabet.getBucket(alphabet.getBucketIndex(person.displayName))?.label ?: "#"
+            val rows = buildList {
+                if (contactFilter != 2) {
+                    for (person in state.chat.contacts.filter { it.active && it.visible }) {
+                        add(DirectoryEntry(person.id, person.displayName, person.peer.avatar, false, person.stopped))
+                    }
+                }
+                if (contactFilter != 1) {
+                    for (friend in friends.values) {
+                        add(DirectoryEntry(friend.id, friend.displayName, friend.avatar, true, friend.state == "inactive"))
+                    }
+                }
+            }.sortedWith { a, b -> collator.compare(a.name, b.name) }
+            val sections = if (rows.size >= 24) rows.groupBy {
+                alphabet.getBucket(alphabet.getBucketIndex(it.name))?.label ?: "#"
             }.toSortedMap(compareBy({ it.length != 1 || !it[0].isLetter() }, { it }))
-            else mapOf("" to people)
+            else mapOf("" to rows)
             var jump by remember { mutableStateOf(false) }
             val scope = rememberCoroutineScope()
+            val scroll = contactScroll[contactFilter]
             Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
                 SettingRow(
                     title = "新的朋友",
@@ -359,59 +369,23 @@ internal fun HomePage(
                         select = { contactFilter = it },
                     )
                 }
-                if (useAlphabet) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (contactFilter == 0) Text("真人好友", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Spacer(Modifier.weight(1f))
-                        TextButton(onClick = { jump = true }) { Text("按字母跳转") }
-                        DropdownMenu(expanded = jump, onDismissRequest = { jump = false }) {
-                            var position = 0
-                            for ((letter, members) in sections) {
-                                val row = position
-                                DropdownMenuItem(text = { Text(letter) }, onClick = {
-                                    jump = false
-                                    scope.launch { contactScroll[contactFilter].scrollToItem(row) }
-                                })
-                                position += members.size + 1
-                            }
-                        }
+                if (sections.size > 1) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        TextButton(onClick = { jump = true }) { Text("按字母定位") }
                     }
                 }
-                LazyColumn(state = contactScroll[contactFilter], modifier = Modifier.fillMaxWidth().weight(1f)) {
-                    if (contactFilter != 2) {
-                        if (!useAlphabet && contactFilter == 0 && people.isNotEmpty()) item { ContactSection("真人好友") }
-                        for ((letter, members) in sections) {
-                            if (useAlphabet) item(key = "letter:$letter") { ContactSection(letter) }
-                            items(members, key = { "human:" + it.id }) { person ->
-                                PersonRow(
-                                    name = person.displayName,
-                                    avatar = person.peer.avatar,
-                                    open = { openHuman(person.id, false) },
-                                ) {
-                                    if (person.stopped) Text(
-                                        "已停用",
-                                        fontSize = 13.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    if (contactFilter != 1) {
-                        if (contactFilter == 0 && friends.isNotEmpty()) item { ContactSection("AI 好友") }
-                        items(friends.values.sortedWith { a, b -> collator.compare(a.displayName, b.displayName) },
-                              key = { it.id }) { friend ->
+                LazyColumn(state = scroll, modifier = Modifier.fillMaxWidth().weight(1f)) {
+                    for ((letter, entries) in sections) {
+                        if (letter.isNotEmpty()) item(key = "letter:$letter") { ContactSection(letter) }
+                        items(entries, key = DirectoryEntry::id) { entry ->
                             PersonRow(
-                                name = friend.displayName,
-                                avatar = friend.avatar,
-                                open = { open(friend.id, false) },
+                                name = entry.name,
+                                avatar = entry.avatar,
+                                detail = "AI 好友".takeIf { contactFilter == 0 && entry.role },
+                                open = { if (entry.role) open(entry.id, false) else openHuman(entry.id, false) },
                             ) {
-                                if (friend.state == "inactive") Text(
+                                if (entry.stopped) Text(
                                     "已停用",
-                                    modifier = Modifier.padding(start = 8.dp),
                                     fontSize = 13.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -419,6 +393,34 @@ internal fun HomePage(
                         }
                     }
                 }
+            }
+            if (jump) {
+                var position = 0
+                val choices = sections.map { (letter, entries) ->
+                    (letter to position).also { position += entries.size + 1 }
+                }
+                AlertDialog(
+                    onDismissRequest = { jump = false },
+                    title = { Text("按字母定位") },
+                    text = {
+                        Column {
+                            for (line in choices.chunked(6)) Row(Modifier.fillMaxWidth()) {
+                                for ((letter, index) in line) {
+                                    TextButton(
+                                        onClick = {
+                                            jump = false
+                                            scope.launch { scroll.scrollToItem(index) }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(0.dp),
+                                    ) { Text(letter) }
+                                }
+                                repeat(6 - line.size) { Spacer(Modifier.weight(1f)) }
+                            }
+                        }
+                    },
+                    confirmButton = { TextButton(onClick = { jump = false }) { Text("取消") } },
+                )
             }
         }
         2 -> {
@@ -485,3 +487,8 @@ private fun EmptyFriends(add: () -> Unit) {
         TextButton(onClick = add) { Text("添加好友") }
     }
 }
+
+
+private data class DirectoryEntry(
+    val id: String, val name: String, val avatar: String?, val role: Boolean, val stopped: Boolean,
+)

@@ -161,7 +161,7 @@ internal class SharedGroupRepository(private val accounts: AccountRepository) {
         val cached = accounts.local.entity(session, "shared_avatar", avatarId)
         if (cached != null) return@withLock cached.getString("avatar")
         val value = accounts.command(session, url(groupId) + "/avatars/$avatarId", "GET")
-        accounts.local.saveEntity(session, "shared_avatar", avatarId, value)
+        accounts.commit(session) { accounts.local.saveEntity(session, "shared_avatar", avatarId, value) }
         value.getString("avatar")
     }
 }

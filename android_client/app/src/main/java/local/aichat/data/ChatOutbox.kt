@@ -6,7 +6,10 @@ import java.net.ConnectException
 import java.net.UnknownHostException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -45,29 +48,49 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
         }
     }
 
-    suspend fun flush(session: Session): Long? = coroutineScope {
-        val rows = synchronized(staging) {
-            val queued = local.outbox(session)
-            media.cleanStaged(session, queued.mapNotNullTo(stagingIds.toMutableSet()) { it.links.asset?.id })
-            queued
-        }
+    /** 新会话获得空闲并发位，正在传输的附件仅阻塞本会话。 */
+    suspend fun drain(session: Session, wake: Channel<Unit>, changed: suspend () -> Unit) = coroutineScope {
         if (runningSession !== session) {
             backoff.clear()
             runningSession = session
         }
-        val queues = rows.filter { it.status == "pending" }.groupBy(ChatMessage::conversationId)
-        backoff.keys.retainAll(queues.keys)
         val workers = Semaphore(3)
-        for ((conversation, messages) in queues) {
-            launch {
-                for (message in messages) {
-                    ensureActive()
-                    if (!workers.withPermit { send(session, conversation, message) }) break
+        val active = mutableSetOf<String>()
+        val finished = Channel<String>(Channel.UNLIMITED)
+        while (true) {
+            ensureActive()
+            val rows = synchronized(staging) {
+                val queued = local.outbox(session)
+                media.cleanStaged(session, queued.mapNotNullTo(stagingIds.toMutableSet()) { it.links.asset?.id })
+                queued
+            }
+            val queues = rows.filter { it.status == "pending" }.groupBy(ChatMessage::conversationId)
+            for ((conversation, messages) in queues) {
+                if (!active.add(conversation)) continue
+                launch {
+                    try {
+                        for (message in messages) {
+                            while (true) {
+                                ensureActive()
+                                val wait = (backoff[conversation]?.until ?: 0) - SystemClock.elapsedRealtime()
+                                if (wait > 0) delay(wait)
+                                val sent = workers.withPermit { send(session, conversation, message) }
+                                changed()
+                                if (sent) break
+                            }
+                        }
+                    } finally {
+                        finished.trySend(conversation)
+                    }
                 }
             }
+            if (active.isEmpty()) break
+            select<Unit> {
+                finished.onReceive { active.remove(it) }
+                wake.onReceive { }
+            }
         }
-        // 子任务完成后再读取各会话的退避位置。
-    }.let { backoff.values.minOfOrNull { (it.until - SystemClock.elapsedRealtime()).coerceAtLeast(1) } }
+    }
 
     private suspend fun send(session: Session, conversation: String, message: ChatMessage): Boolean {
         val previous = backoff[conversation]
@@ -79,14 +102,14 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
                 val input = media.stagedInput(session, staged)
                 val uploaded = media.upload(staged.kind, input, staged.id, session)
                 links = links.copy(asset = uploaded)
-                local.confirmUpload(session, message.id, links)
+                accounts.commit(session) { local.confirmUpload(session, message.id, links) }
             }
             val body = links.applyTo(
                 JSONObject().put("id", message.id).put("text", message.text)
                     .put("membership_id", message.membershipId ?: JSONObject.NULL),
             )
             val value = accounts.command(session, "/v1/conversations/$conversation/messages", "POST", body)
-            local.confirmSent(session, value)
+            accounts.commit(session) { local.confirmSent(session, value) }
             links.asset?.takeIf { it.id == message.id }?.let { media.releaseStaged(session, it) }
             backoff.remove(conversation)
             return true

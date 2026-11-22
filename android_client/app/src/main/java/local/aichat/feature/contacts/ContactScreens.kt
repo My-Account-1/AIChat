@@ -231,8 +231,8 @@ internal fun HumanProfilePage(
 }
 
 @Composable
-internal fun HumanRemarkPage(contact: HumanContact, busy: Boolean, save: (String) -> Unit, back: () -> Unit) {
-    var text by rememberSaveable { mutableStateOf(contact.remark) }
+internal fun ContactRemarkPage(initial: String, busy: Boolean, save: (String) -> Unit, back: () -> Unit) {
+    var text by rememberSaveable { mutableStateOf(initial) }
     Header(title = "备注", back = back)
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).padding(24.dp).imePadding()) {
         Field(value = text, change = { text = it.take(64) }, label = "备注", enabled = !busy)

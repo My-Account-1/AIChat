@@ -112,7 +112,7 @@ internal fun SettingsPage(
             value = Uri.parse(state.address).authority.orEmpty(),
             click = if (state.busy) null else server,
         )
-        SettingRow(title = "连接状态", value = if (state.connected) "已连接" else "连接中")
+        SettingRow(title = "连接状态", value = state.connection.status.label)
         Spacer(Modifier.height(20.dp))
         TextButton(
             onClick = logout,
