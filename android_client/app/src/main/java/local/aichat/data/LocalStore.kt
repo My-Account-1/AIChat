@@ -214,14 +214,17 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             arrayOf(session.serverId, session.accountId, kind, id),
         ).use { row -> if (row.moveToFirst()) row.getString(0)?.let(::JSONObject) else null }
 
-    internal fun historyWindows(session: Session, conversationId: String?): List<Pair<String, JSONObject>> =
-        readableDatabase.rawQuery(
+    internal fun historyWindows(session: Session, conversationId: String?): List<Pair<String, JSONObject>> {
+        val scope = if (conversationId == null) "" else " AND id = ?"
+        val arguments = listOfNotNull(session.serverId, session.accountId, conversationId).toTypedArray()
+        return readableDatabase.rawQuery(
             """SELECT id, payload FROM entities WHERE server_id = ? AND account_id = ?
-               AND kind = 'chat_window' AND (? IS NULL OR id = ?)""",
-            arrayOf(session.serverId, session.accountId, conversationId, conversationId),
+               AND kind = 'chat_window'$scope""",
+            arguments,
         ).use { rows ->
             buildList { while (rows.moveToNext()) add(rows.getString(0) to JSONObject(rows.getString(1))) }
         }
+    }
 
     /** 写入回执可能先于较旧的同步页到达，采用服务端较新的投影。 */
     internal fun saveRevisionedEntity(session: Session, kind: String, value: JSONObject) {
