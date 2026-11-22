@@ -16,7 +16,7 @@ from aichat.modules.activity.billing import ActivityBilling
 from aichat.storage.database import Database
 from aichat.storage.groups import GroupInput, GroupMember, GroupRoom
 from aichat.storage.tables import (
-    OPEN_REPLY_STATES, Account, Appointment, Conversation, Message, ReplyTask, Role,
+    OPEN_REPLY_STATES, RUNNING_REPLY_STATES, Account, Appointment, Conversation, Message, ReplyTask, Role,
 )
 
 
@@ -50,6 +50,17 @@ def quiet_until(*, config: dict, timezone: str, now: float) -> float:
     day = local.date() + timedelta(days = int(start > end and minute >= start))
     ending = datetime.combine(day, day_time(end // 60, end % 60), tzinfo = zone)
     return ending.replace(fold = local.fold if day == local.date() else 0).timestamp()
+
+
+def role_slot_available(*, session: Session, task: ReplyTask) -> bool:
+    """聊天和朋友圈共用角色执行位置，在任务认领事务内检查。"""
+    if task.status != 'queued':
+        return False
+    running = select(ReplyTask.id).where(
+        ReplyTask.role_id == task.role_id,
+        ReplyTask.status.in_(RUNNING_REPLY_STATES),
+    )
+    return session.scalar(statement = running.limit(1)) is None
 
 
 class ActivitySchedule:

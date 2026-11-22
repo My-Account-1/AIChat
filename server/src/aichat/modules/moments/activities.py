@@ -19,7 +19,7 @@ from aichat.adapters.credentials import CredentialFailure
 from aichat.adapters.request_scope import ReplyScopeChanged, guard_requests
 from aichat.config import ModelService, Settings
 from aichat.modules.accounts import AccountError
-from aichat.modules.activity.schedule import ActivitySchedule
+from aichat.modules.activity.schedule import ActivitySchedule, role_slot_available
 from aichat.modules.chat.recall import Recall
 from aichat.modules.media.processing import MediaProcessor, frames, text_block
 from aichat.modules.memory.search import Memory, MemoryScope, SearchRequest
@@ -28,7 +28,7 @@ from aichat.modules.moments.memory import SOURCE, body
 from aichat.modules.moments.store import Moments, record_payload
 from aichat.modules.schemas import NextAction
 from aichat.storage.moments import MomentClock, MomentEvent, MomentRecord, MomentSeen
-from aichat.storage.tables import OPEN_REPLY_STATES, RUNNING_REPLY_STATES, Account, ReplyTask, Role
+from aichat.storage.tables import OPEN_REPLY_STATES, Account, ReplyTask, Role
 
 CLOCK_SETTINGS = {'browse': 'browse_moments', 'publish': 'publish_moments'}
 
@@ -184,12 +184,9 @@ class MomentActivity:
         with self.database.session(write = True) as session:
             task = session.get(entity = ReplyTask, ident = task_id)
             role = session.get(entity = Role, ident = task.role_id)
-            if task.status != 'queued' or role.state == 'revoked':
-                return False
-            busy = session.scalar(statement = select(ReplyTask.id).where(
-                ReplyTask.role_id == role.id, ReplyTask.status.in_(RUNNING_REPLY_STATES),
-            ).limit(1))
-            if busy or task.activity_after > now:
+            if role.state == 'revoked' or task.activity_after > now or not role_slot_available(
+                session = session, task = task,
+            ):
                 return False
             if task.config_snapshot is None:
                 kind = task.activity_kind

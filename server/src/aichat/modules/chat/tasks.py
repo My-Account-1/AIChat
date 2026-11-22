@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from aichat.adapters.request_scope import ReplyScopeChanged
 from aichat.config import ChatOptions
-from aichat.modules.activity.schedule import ActivitySchedule
+from aichat.modules.activity.schedule import ActivitySchedule, role_slot_available
 from aichat.modules.chat.conversations import (
     ChatStore,
     now_text,
@@ -192,17 +192,9 @@ class ReplyStore:
         with self.database.session(write = True) as session:
             task = session.get(entity = ReplyTask, ident = task_id)
             role = session.get(entity = Role, ident = task.role_id)
-            if task.status != 'queued' or not self._eligible(session = session, task = task):
-                return False
-            running = session.scalar(
-                statement = select(ReplyTask.id)
-                .where(
-                    ReplyTask.role_id == task.role_id,
-                    ReplyTask.status.in_(RUNNING_REPLY_STATES),
-                )
-                .limit(1)
-            )
-            if running is not None:
+            if not role_slot_available(session = session, task = task) or not self._eligible(
+                session = session, task = task,
+            ):
                 return False
             room = session.get(entity = GroupRoom, ident = task.conversation_id)
             if not self.activity.claim(
