@@ -10,6 +10,7 @@ from pydantic import BaseModel, JsonValue
 from starlette.concurrency import run_in_threadpool
 
 from aichat.api.dependencies import ApiServices, CurrentAccount
+from aichat.contract import SyncKind
 from aichat.modules.accounts import AccountError
 
 class SyncEventView(BaseModel):
@@ -18,7 +19,7 @@ class SyncEventView(BaseModel):
     seq: int
     id: str
     account_id: str
-    kind: str
+    kind: SyncKind
     entity_id: str
     payload: dict[str, JsonValue]
     created_at: str

@@ -11,7 +11,7 @@ from sqlite_vec import serialize_float32
 from sqlalchemy.orm import Session
 
 from aichat.adapters.credentials import CredentialFailure, Credentials, check_response
-from aichat.adapters.request_scope import check_reply_scope
+from aichat.adapters.request_scope import admit_call
 from aichat.config import SemanticSearch
 from aichat.storage.activity import RetrievalCall
 from aichat.storage.database import Database
@@ -53,10 +53,9 @@ class DashScope:
         )
         call_id = str(uuid4())
         with self.database.session(write = True) as session:
-            check_reply_scope(session = session)
             if current is not None and not current(session):
                 raise IndexBatchChanged()
-            session.add(instance = RetrievalCall(
+            admit_call(session = session, record = RetrievalCall(
                 id = call_id, account_id = account_id, task_id = task_id,
                 operation = operation, model_id = body['model'],
                 price = {

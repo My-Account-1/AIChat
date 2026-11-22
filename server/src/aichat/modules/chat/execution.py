@@ -115,8 +115,9 @@ class ReplyWorker:
                 with guard_requests(lambda session, round_number = generation: self.store.check_request(
                     session = session, task_id = task_id, generation = round_number,
                 )):
+                    prepared = context
                     preparation = await self.engine.prepare(
-                        task_id = task_id, account_id = task.account_id, context = context
+                        task_id = task_id, account_id = task.account_id, context = prepared,
                     )
                     if not self.store.permitted(task_id = task_id):
                         return
@@ -128,10 +129,11 @@ class ReplyWorker:
                         latest = self.store.context(task_id = task_id)
                         if latest['memory_revision'] != context['memory_revision']:
                             continue
+                        prepared = latest
                         preparation = await self.engine.prepare(
                             task_id = task_id,
                             account_id = task.account_id,
-                            context = latest,
+                            context = prepared,
                             previous = preparation,
                         )
                     if not self.store.permitted(task_id = task_id):
@@ -139,7 +141,7 @@ class ReplyWorker:
                     latest = self.store.context(task_id = task_id)
                     if latest['memory_revision'] != context['memory_revision']:
                         continue
-                    context = latest
+                    context = self.engine.reply_context(prepared = prepared, latest = latest)
                     self.store.save_preparation(
                         task_id = task_id, generation = generation, preparation = preparation.text
                     )
@@ -179,6 +181,12 @@ class ReplyWorker:
                             return
                         voice = None
                         if isinstance(text, DirectedBubble) and text.voice:
+                            gate = self.store.before_voice(task_id = task_id, generation = generation, index = index)
+                            if gate == 'paused':
+                                return
+                            if gate == 'reorganize':
+                                reorganize = True
+                                break
                             voice = await self.engine.media.voice(
                                 task_id = task.id, account_id = task.account_id,
                                 role = context['snapshot']['role'], text = text.text,

@@ -10,7 +10,9 @@ from sqlalchemy.orm import Session
 
 from aichat.modules.accounts import AccountError
 from aichat.modules.activity.schedule import ActivitySchedule, cancel_wakes
-from aichat.modules.chat.access import shared_roster
+from aichat.modules.chat.access import (
+    check_shared_generation, require_active_shared, require_shared_member, shared_roster,
+)
 from aichat.modules.chat.conversations import ChatStore, now_text
 from aichat.modules.groups.relations import enter, last_sequence, leave, members
 from aichat.modules.memory.scope import invalidate_memory
@@ -35,21 +37,11 @@ class SharedGroups:
         self.activity = activity
 
     def _access(self, *, session: Session, group_id: str, account_id: str) -> tuple[SharedRoom, SharedMember]:
-        member = session.get(entity = SharedMember, ident = (group_id, account_id))
-        if member is None:
-            raise AccountError(message = '群聊不存在', status = 404)
+        member = require_shared_member(session = session, group_id = group_id, account_id = account_id)
         return session.get(entity = SharedRoom, ident = group_id), member
 
-    def _active(self, member: SharedMember) -> None:
-        if member.cutoff is not None:
-            raise AccountError(message = '当前群聊为只读历史', status = 409)
-
-    def _generation(self, *, member: SharedMember, membership_id: str) -> None:
-        if member.membership_id != membership_id:
-            raise AccountError(message = '群成员关系已更新', status = 409)
-
     def _owner(self, *, room: SharedRoom, member: SharedMember) -> None:
-        self._active(member)
+        require_active_shared(member)
         if room.owner_id != member.account_id:
             raise AccountError(message = '此操作由群主处理', status = 403)
 
@@ -216,8 +208,8 @@ class SharedGroups:
     ) -> dict:
         with self.database.session(write = True) as session:
             room, actor = self._access(session = session, group_id = group_id, account_id = account_id)
-            self._active(actor)
-            self._generation(member = actor, membership_id = membership_id)
+            require_active_shared(actor)
+            check_shared_generation(member = actor, membership_id = membership_id)
             self._add_roles(session = session, room = room, account_id = account_id, role_ids = role_ids)
             self._publish(session = session, room = room)
             return self._current(session = session, room = room, member = actor)
@@ -229,7 +221,7 @@ class SharedGroups:
     ) -> dict:
         with self.database.session(write = True) as session:
             room, actor = self._access(session = session, group_id = group_id, account_id = account_id)
-            self._active(actor)
+            require_active_shared(actor)
             row = session.get(entity = GroupMember, ident = (group_id, role_id))
             if row is None or not row.active:
                 raise AccountError(message = '该角色不在群中', status = 404)
@@ -322,8 +314,8 @@ class SharedGroups:
                 if receipt.account_id != account_id or set(receipt.invitees) != friend_ids:
                     raise AccountError(message = '邀请标识已使用', status = 409)
                 return self._current(session = session, room = room, member = member)
-            self._active(member)
-            self._generation(member = member, membership_id = membership_id)
+            require_active_shared(member)
+            check_shared_generation(member = member, membership_id = membership_id)
             self._invite(session = session, room = room, account_id = account_id, friend_ids = friend_ids)
             session.add(instance = SharedInvitation(
                 group_id = group_id, id = invitation_id, account_id = account_id, invitees = sorted(friend_ids),
@@ -337,8 +329,8 @@ class SharedGroups:
     ) -> dict:
         with self.database.session(write = True) as session:
             room, member = self._access(session = session, group_id = group_id, account_id = account_id)
-            self._active(member)
-            self._generation(member = member, membership_id = membership_id)
+            require_active_shared(member)
+            check_shared_generation(member = member, membership_id = membership_id)
             if title is not None:
                 self._owner(room = room, member = member)
                 room.group.title = title
@@ -362,7 +354,7 @@ class SharedGroups:
         """退群、移除及转让按目标的成员代次执行。"""
         with self.database.session(write = True) as session:
             room, actor = self._access(session = session, group_id = group_id, account_id = account_id)
-            self._generation(member = actor, membership_id = actor_membership_id)
+            check_shared_generation(member = actor, membership_id = actor_membership_id)
             if action == 'leave':
                 target = actor
                 if actor.account_id == room.owner_id:
@@ -372,10 +364,10 @@ class SharedGroups:
                 target = session.get(entity = SharedMember, ident = (group_id, target_id))
                 if target is None or target.account_id == actor.account_id:
                     raise AccountError(message = '请选择其他群成员', status = 404)
-            self._generation(member = target, membership_id = membership_id)
+            check_shared_generation(member = target, membership_id = membership_id)
             if target.cutoff is not None and action != 'transfer':
                 return self._current(session = session, room = room, member = actor)
-            self._active(target)
+            require_active_shared(target)
             if action == 'transfer':
                 room.owner_id = target.account_id
                 room.confirmation_id = room.confirmation_after = None

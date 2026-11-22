@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from aichat.config import GroupOptions
 from aichat.modules.chat.messages import directed_targets, read_links
+from aichat.modules.groups.inputs import DIRECT, EXPLICIT_ONLY
 from aichat.modules.groups.relations import members
 from aichat.storage.database import Database
 from aichat.storage.groups import GroupInput, GroupMember, GroupRoom
@@ -211,37 +212,40 @@ class GroupRouter:
                     row for row in usable
                     if events.points_to(row = row, role = role, allow_direct = member.allow_direct)
                 ]
-                ordinary = usable
-                if explicit:
-                    participants.append((role.id, ordinary, explicit, 1))
-                elif ordinary and member.silent_until <= now:
+                priority = None
+                if usable and member.silent_until <= now:
                     if (
                         role.id in in_progress
                         or member.waiting
                         or now - member.last_spoke <= self.options.participation_seconds
                     ):
-                        priority = 2 if any(row.sender_kind == 'user' for row in ordinary) else 1
-                        participants.append((role.id, ordinary, [], priority))
+                        priority = 2 if any(row.sender_kind == 'user' for row in usable) else 1
                     else:
-                        peripherals.append((role.id, ordinary))
+                        peripherals.append((role.id, usable, explicit))
+                        continue
+                if explicit or priority is not None:
+                    participants.append((role.id, usable, explicit, priority))
             if peripherals:
-                chance = min(1, self.options.expected_extra / len(peripherals))
-                participants.extend(
-                    (role_id, ordinary, [], 3)
-                    for role_id, ordinary in peripherals
-                    if random.random() < chance
-                )
+                optional = sum(not explicit for _, _, explicit in peripherals)
+                chance = min(1, self.options.expected_extra / max(1, optional))
+                for role_id, usable, explicit in peripherals:
+                    priority = 3 if random.random() < chance else None
+                    if explicit or priority is not None:
+                        participants.append((role_id, usable, explicit, priority))
             for role_id, ordinary, explicit, priority in participants:
                 direct = {row.id for row in explicit}
-                for row in {row.id: row for row in ordinary + explicit}.values():
+                rows = ordinary if priority is not None else explicit
+                for row in rows:
+                    rank = priority if priority is not None else EXPLICIT_ONLY
+                    if row.id in direct:
+                        rank += DIRECT
                     session.add(
                         instance = GroupInput(
                             group_id = group_id,
                             role_id = role_id,
                             message_id = row.id,
-                            priority = 0 if row.id in direct and row.sender_kind == 'user'
-                            else 1 if row.id in direct else priority,
-                        )
+                            priority = rank,
+                        ),
                     )
                 assigned.add(role_id)
             room.routed_seq = batch[-1].seq

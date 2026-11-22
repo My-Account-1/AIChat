@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from aichat.config import ActivityOptions
 from aichat.modules.activity.billing import ActivityBilling
+from aichat.modules.groups.inputs import input_rank, revoke_direct_inputs
 from aichat.storage.database import Database
 from aichat.storage.groups import GroupInput, GroupMember, GroupRoom
 from aichat.storage.tables import (
@@ -178,13 +179,15 @@ class ActivitySchedule:
             spread = self.spread(key = wake.id)
             if kind in ('private_default', 'group_default'):
                 scene = 'group' if kind == 'group_default' else 'private'
-                wake.due_at = now + self.interval(scene = scene) + spread
-                wake.decision = {'kind': kind}
-                # 已开始的默认批次按原任务恢复，新的周期由完成后重新决定。
-                running = session.scalar(statement = self._active(conversation_id = wake.conversation_id)
-                    .where(ReplyTask.wake_id == wake.id, ReplyTask.config_snapshot.is_not(None)).limit(1))
-                if running is not None:
-                    running.wake_id = None
+                running = session.scalar(
+                    statement = self._active(conversation_id = wake.conversation_id).where(
+                        ReplyTask.wake_id == wake.id, ReplyTask.config_snapshot.is_not(None),
+                    ).limit(1),
+                )
+                if running is None:
+                    wake.due_at = now + self.interval(scene = scene) + spread
+                    wake.decision = {'kind': kind}
+                else:
                     running.activity_after = now + spread
             else:
                 wake.deferred_until = max(wake.deferred_until, now + spread)
@@ -211,7 +214,20 @@ class ActivitySchedule:
         ).first()
         return tuple(row) if row else (0, 0.0)
 
-    def _seed_defaults(self, *, session: Session, now: float) -> None:
+    @staticmethod
+    def _blocks_group_default(*, now: float, unavailable: set[str]):
+        """只有已运行或具备当前席位的到期任务会占用群的检查机会。"""
+        running_roles = select(ReplyTask.role_id).where(ReplyTask.status.in_(RUNNING_REPLY_STATES)).correlate(None)
+        return or_(
+            ReplyTask.status.in_(RUNNING_REPLY_STATES),
+            and_(
+                ReplyTask.status == 'queued', ReplyTask.claim_after <= now,
+                ReplyTask.activity_after <= now, ReplyTask.role_id.not_in(unavailable),
+                ReplyTask.role_id.not_in(running_roles),
+            ),
+        )
+
+    def _seed_defaults(self, *, session: Session, now: float, unavailable: set[str]) -> None:
         work = select(ReplyTask.id).where(
             ReplyTask.conversation_id == Conversation.id,
             ReplyTask.status.in_(OPEN_REPLY_STATES),
@@ -241,7 +257,7 @@ class ActivitySchedule:
             .where(
                 GroupRoom.state == 'active', GroupRoom.allow_autonomy.is_(True),
                 ~positions.where(Appointment.role_id.is_(None)).exists(),
-                ~work.where(or_(ReplyTask.status != 'queued', ReplyTask.claim_after <= now)).exists(),
+                ~work.where(self._blocks_group_default(now = now, unavailable = unavailable)).exists(),
                 select(GroupMember.role_id).where(
                     GroupMember.group_id == GroupRoom.id, GroupMember.active.is_(True),
                     GroupMember.allow_autonomy.is_(True),
@@ -262,7 +278,7 @@ class ActivitySchedule:
         self.next_scan = now + self.options.scan_seconds
         unavailable = set(busy_roles or ())
         with self.database.session(write = True) as session:
-            self._seed_defaults(session = session, now = now)
+            self._seed_defaults(session = session, now = now, unavailable = unavailable)
             due = list(session.scalars(
                 statement = select(Appointment).where(
                     Appointment.status == 'scheduled', Appointment.due_at <= now,
@@ -281,6 +297,9 @@ class ActivitySchedule:
                         wake.role_id is not None or pending.status != 'queued'
                         or pending.config_snapshot is not None or pending.role_id not in unavailable
                     ):
+                        continue
+                    alternatives = set(wake.decision['candidates']) - unavailable - {pending.role_id}
+                    if not alternatives:
                         continue
                     group_input = session.scalar(statement = select(GroupInput.message_id).where(
                         GroupInput.group_id == wake.conversation_id, GroupInput.role_id == pending.role_id,
@@ -319,10 +338,7 @@ class ActivitySchedule:
             return None
         active = self._active(conversation_id = room.id)
         if session.scalar(statement = active.where(
-            or_(
-                ReplyTask.status != 'queued',
-                and_(ReplyTask.claim_after <= now, ReplyTask.role_id.not_in(unavailable)),
-            ),
+            self._blocks_group_default(now = now, unavailable = unavailable),
         ).limit(1)):
             return None
         candidates = wake.decision.get('candidates')
@@ -385,9 +401,15 @@ class ActivitySchedule:
         user = self._last_user(session = session, conversation_id = task.conversation_id)
         wake = session.get(entity = Appointment, ident = task.wake_id) if task.wake_id else None
         inputs = []
+        member = None
         if room:
+            member = session.get(entity = GroupMember, ident = (room.id, role.id))
+            if room.shared and not member.allow_direct and task.config_snapshot is None:
+                revoke_direct_inputs(
+                    session = session, group_id = room.id, role_id = role.id, creator_id = role.account_id,
+                )
             inputs = list(session.execute(
-                statement = select(Message.sender_kind, GroupInput.priority)
+                statement = select(Message.sender_kind, input_rank())
                 .join(GroupInput, GroupInput.message_id == Message.id)
                 .where(
                     GroupInput.group_id == room.id, GroupInput.role_id == role.id,
@@ -411,11 +433,10 @@ class ActivitySchedule:
         if wake and wake.status != 'scheduled':
             task.wake_id = None
             wake = None
-        if not (wake or inputs or task.config_snapshot):
+        if not (wake or inputs):
             task.status = 'paused'
             return False
         if room:
-            member = session.get(entity = GroupMember, ident = (room.id, role.id))
             if not (room.allow_autonomy and member.allow_autonomy):
                 if wake and wake.role_id is None:
                     self._advance_probe(wake = wake, now = now, spoke = False)
@@ -473,7 +494,17 @@ class ActivitySchedule:
             task.wake_id = None
         task.autonomous = True if task.autonomous is None else task.autonomous
         task.claim_after = 0
+        if task.wake_id is not None:
+            task.trigger = self._trigger(wake = wake)
         return True
+
+    @staticmethod
+    def _trigger(*, wake: Appointment) -> dict:
+        return {
+            'kind': wake.decision['kind'],
+            'intent': wake.decision.get('intent', ''),
+            'intent_revision': wake.intent_revision,
+        }
 
     def input_context(self, *, session: Session, task: ReplyTask, memory_revision: int) -> dict | None:
         """预约的自由文本和产生它的记忆授权一同失效。"""
@@ -486,11 +517,7 @@ class ActivitySchedule:
                     return None
             elif wake.status != 'scheduled':
                 return None
-            trigger = {
-                'kind': wake.decision['kind'],
-                'intent': wake.decision.get('intent', ''),
-                'intent_revision': wake.intent_revision,
-            }
+            trigger = self._trigger(wake = wake)
         if trigger is None:
             return None
         return {

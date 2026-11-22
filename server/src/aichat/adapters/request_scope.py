@@ -28,3 +28,9 @@ def check_reply_scope(*, session: Session) -> None:
     """后台索引和管理操作独立于聊天回合。"""
     if check := _reply_scope.get():
         check(session)
+
+
+def admit_call(*, session: Session, record) -> None:
+    """提交调用记录的事务授予派发许可，结果写回时重新核对授权。"""
+    check_reply_scope(session = session)
+    session.add(instance = record)

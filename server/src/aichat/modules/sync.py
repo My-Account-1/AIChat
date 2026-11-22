@@ -9,15 +9,17 @@ from sqlalchemy import delete, func, select, tuple_
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
+from aichat.contract import SyncKind
 from aichat.storage.database import Database
 from aichat.storage.tables import Conversation, ConversationKind, Message, SyncEvent, SyncFloor, SyncProjection
 
 
-CURRENT_FAMILIES = frozenset({'conversation', 'moment'})
+CURRENT_FAMILIES = frozenset({'conversation', 'contact', 'shared_group', 'moment'})
 
 
 def emit(*, session: Session, account_id: str, kind: str, entity_id: str, payload: dict) -> None:
     """业务实体、轻量收件事件和当前投影共用一次事务。"""
+    kind = SyncKind(kind).value
     family = kind.partition('.')[0]
     event = SyncEvent(
         id = str(uuid4()),

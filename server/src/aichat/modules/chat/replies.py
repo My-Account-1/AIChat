@@ -122,6 +122,36 @@ class ReplyEngine:
             raise ModelFailure('当前角色的模型已从服务目录移除，请修改好友设置')
         return ModelService.model_validate(obj = stored)
 
+    def reply_context(self, *, prepared: dict, latest: dict) -> dict:
+        """准备阶段之后新增的待解析输入留在队列，文本可直接合入回复。"""
+        model = self.model(context = latest, stage = 'prepare')
+        if not (latest['snapshot']['role'].get('file_reading') and 'files' in model.capabilities):
+            return latest
+        files = {
+            message['id'] for message in latest['messages']
+            if message['asset'] and message['asset']['kind'] == 'file'
+        }
+        prepared_inputs = set(prepared['input_ids'])
+        pending = set(latest['input_ids']) - prepared_inputs
+        deferred = {
+            message['id'] for message in latest['messages']
+            if message['id'] in pending
+            and (message['id'] in files or message['reference_id'] in files)
+        }
+        if not deferred:
+            return latest
+        messages = [message for message in latest['messages'] if message['id'] not in deferred]
+        input_ids = [message_id for message_id in latest['input_ids'] if message_id not in deferred]
+        included = set(input_ids)
+        return latest | {
+            'messages': messages,
+            'input_ids': input_ids,
+            'input_until': max(
+                (message['seq'] for message in messages if message['id'] in included),
+                default = prepared['input_until'],
+            ),
+        }
+
     async def prepare(
         self, *, task_id: str, account_id: str, context: dict, previous: Preparation | None = None
     ) -> Preparation:

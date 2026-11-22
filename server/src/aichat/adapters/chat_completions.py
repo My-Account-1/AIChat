@@ -8,7 +8,7 @@ import httpx
 
 from aichat.adapters.credentials import CredentialFailure, Credentials, check_response
 from aichat.config import ModelService
-from aichat.adapters.request_scope import check_reply_scope
+from aichat.adapters.request_scope import admit_call
 from aichat.storage.database import Database
 from aichat.storage.media import MediaCall
 from aichat.storage.tables import ModelCall
@@ -166,8 +166,7 @@ class CompletionGateway:
                 request = request | {'messages': recorded_messages}, status = 'calling', created_at = created,
             )
         with self.database.session(write = True) as session:
-            check_reply_scope(session = session)
-            session.add(instance = record)
+            admit_call(session = session, record = record)
         try:
             response = await self.client.post(
                 url = model.base_url.rstrip('/') + '/chat/completions',

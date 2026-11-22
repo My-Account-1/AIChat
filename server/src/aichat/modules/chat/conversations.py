@@ -95,7 +95,7 @@ class ChatStore:
         elif role is not None and conversation.failed_task_id is not None:
             task = session.get(entity = ReplyTask, ident = conversation.failed_task_id)
             value['reply_failures'] = self._failure_projection(
-                failures = [(role.id, role.account_id, role.config['nickname'], task.error)],
+                failures = [(role.id, role.account_id, role.config['nickname'], task)],
                 account_id = conversation.account_id,
             )
         return value
@@ -200,7 +200,7 @@ class ChatStore:
 
     def _group_failures(self, *, session: Session, group_id: str) -> list:
         return list(session.execute(statement = select(
-            GroupMember.role_id, Role.account_id, Role.config['nickname'].as_string(), ReplyTask.error,
+            GroupMember.role_id, Role.account_id, Role.config['nickname'].as_string(), ReplyTask,
         ).select_from(ReplyTask).join(
             GroupMember, GroupMember.failed_task_id == ReplyTask.id,
         ).join(Role, Role.id == GroupMember.role_id).where(
@@ -210,10 +210,18 @@ class ChatStore:
     @staticmethod
     def _failure_projection(*, failures: list, account_id: str) -> list[dict]:
         return [
-            {'role_id': role_id, 'name': name,
-             'error': error if creator == account_id else '角色暂时无法回复', 'retry': creator == account_id}
-            for role_id, creator, name, error in failures
+            {
+                'role_id': role_id,
+                'name': name,
+                'error': task.error if creator == account_id else '角色暂时无法回复',
+                'retry': creator == account_id,
+            } | ({'failure_id': ChatStore._failure_id(task = task)} if creator == account_id else {})
+            for role_id, creator, name, task in failures
         ]
+
+    @staticmethod
+    def _failure_id(*, task: ReplyTask) -> str:
+        return f'{task.id}:{task.generation}'
 
     def shared_summary(
         self, *, session: Session, room: SharedRoom, member: SharedMember, publish: bool = True,
@@ -448,11 +456,15 @@ class ChatStore:
                 session = session, account_id = account_id, query = query, before = before, limit = limit,
             )
 
-    def mark_read(self, *, account_id: str, conversation_id: str, seq: int) -> dict:
+    def mark_read(
+        self, *, account_id: str, conversation_id: str, seq: int, membership_id: str | None = None,
+    ) -> dict:
         with self.database.session(write = True) as session:
             access = require_chat(
                 session = session, conversation_id = conversation_id, account_id = account_id
             )
+            if membership_id is not None:
+                access.check_generation(membership_id = membership_id)
             conversation = access.conversation
             latest = session.scalar(statement = access.records().with_only_columns(func.max(Message.seq))) or 0
             target = min(seq, latest)
@@ -483,7 +495,9 @@ class ChatStore:
             conversation.read_seq = target
             return self.emit_conversation(session = session, conversation_id = conversation_id)
 
-    def retry(self, *, account_id: str, conversation_id: str, role_id: str | None = None) -> None:
+    def retry(
+        self, *, account_id: str, conversation_id: str, failure_id: str, role_id: str | None = None,
+    ) -> None:
         with self.database.session(write = True) as session:
             access = require_chat(
                 session = session, conversation_id = conversation_id, account_id = account_id
@@ -507,15 +521,16 @@ class ChatStore:
                 source = session.get(entity = GroupMember, ident = (conversation_id, identity))
                 if source is None or not source.active:
                     raise AccountError(message = '当前会话没有该角色', status = 404)
-            if source.failed_task_id is None:
-                return
+            failed = session.get(entity = ReplyTask, ident = source.failed_task_id) if source.failed_task_id else None
+            if failed is None or self._failure_id(task = failed) != failure_id:
+                raise AccountError(message = '回复失败状态已更新', status = 409, code = 'reply_failure_changed')
             opened = session.scalar(statement = select(ReplyTask.id).where(
                 ReplyTask.conversation_id == conversation_id, ReplyTask.role_id == identity,
                 ReplyTask.status.in_(OPEN_REPLY_STATES),
             ))
             if opened is not None:
                 raise AccountError(message = '该角色正在处理新消息', status = 409)
-            failed = session.get(entity = ReplyTask, ident = source.failed_task_id)
+            failed.generation += 1
             failed.status = 'queued'
             failed.error = None
             failed.config_snapshot = None

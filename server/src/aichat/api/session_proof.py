@@ -14,11 +14,12 @@ from cryptography.hazmat.primitives.asymmetric import ec, utils
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 from starlette.requests import HTTPConnection
 
+from aichat.contract import SIGNED_SESSION_CAPABILITY as CAPABILITY
 from aichat.modules.accounts import AccountError, Accounts
 from aichat.storage.tables import DeviceSession
 
 
-CAPABILITY = 'device-signature-v1'
+
 SIGNED_HEADERS = ('x-aichat-server', 'x-aichat-instance', 'x-aichat-session')
 INPUT = re.compile(
     r'sig1=(\([^()]+\);created=(\d{1,12});nonce="([a-f0-9-]{36})";alg="ecdsa-p256-sha256")',

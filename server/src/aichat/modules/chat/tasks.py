@@ -16,6 +16,7 @@ from aichat.modules.chat.conversations import (
     pending_messages,
 )
 from aichat.modules.chat.messages import Links, message_payloads
+from aichat.modules.groups.inputs import input_rank
 from aichat.modules.groups.relations import model_roster, shared_groups
 from aichat.modules.groups.routing import GroupRouter, ensure_group_task, inbox
 from aichat.modules.media.assets import resolve_asset
@@ -79,7 +80,8 @@ class ReplyStore:
     def ready(self) -> list[ReplyTask]:
         now = time.time()
         priority = (
-            select(func.min(GroupInput.priority))
+            select(func.min(input_rank()))
+            .join(Message, Message.id == GroupInput.message_id)
             .where(
                 GroupInput.group_id == ReplyTask.conversation_id,
                 GroupInput.role_id == ReplyTask.role_id,
@@ -237,8 +239,8 @@ class ReplyStore:
             if room:
                 # 等待额度时可能积攒 AI 输入，用户的新发言要进入实际回复窗口。
                 incoming = incoming.order_by(
-                    case((GroupInput.priority == 0, 0), (Message.sender_kind == 'user', 1), else_ = 2),
-                    GroupInput.priority,
+                    case((input_rank() == 0, 0), (Message.sender_kind == 'user', 1), else_ = 2),
+                    input_rank(),
                 )
             pending = list(
                 session.scalars(
@@ -375,6 +377,56 @@ class ReplyStore:
             if task.status == 'replying':
                 task.status = 'publishing'
 
+    def _interrupted(
+        self, *, session: Session, task: ReplyTask, round_record: ReplyRound, index: int,
+    ) -> bool:
+        """在合成和发布前使用同一个气泡打断规则。"""
+        room = session.get(entity = GroupRoom, ident = task.conversation_id)
+        if room:
+            interrupted = self.groups.interrupted(
+                session = session,
+                group_id = room.id,
+                role_id = task.role_id,
+                after = round_record.context['routed_until'],
+                seen = {message['id'] for message in round_record.context['messages']},
+            )
+            if not interrupted and self.activity.searching(session = session, task = task):
+                interrupted = session.scalar(
+                    statement = select(Message.id).where(
+                        Message.conversation_id == room.id,
+                        Message.seq > task.observed_until,
+                        Message.sender_id != task.role_id,
+                    ).limit(1),
+                ) is not None
+        else:
+            interrupted = (
+                session.scalar(
+                    statement = select(Message.id)
+                    .where(
+                        Message.conversation_id == task.conversation_id,
+                        Message.sender_kind == 'user',
+                        Message.seq > task.observed_until,
+                    )
+                    .limit(1)
+                )
+                is not None
+            )
+        if interrupted and not (index == 0 and task.protect_first):
+            task.protect_first = True
+            return True
+        return False
+
+    def before_voice(self, *, task_id: str, generation: int, index: int) -> str | None:
+        """等待过的气泡先确认仍需要合成。"""
+        with self.database.session(write = True) as session:
+            task = session.get(entity = ReplyTask, ident = task_id)
+            if task.status != 'publishing' or not self._eligible(session = session, task = task):
+                return 'paused'
+            record = self._require_round(session = session, task = task, generation = generation)
+            if self._interrupted(session = session, task = task, round_record = record, index = index):
+                return 'reorganize'
+        return None
+
     def publish(
         self, *, task_id: str, generation: int, index: int, text: str | DirectedBubble,
         voice_id: str | None = None,
@@ -389,39 +441,9 @@ class ReplyStore:
             message_id = str(uuid5(namespace = UUID(task_id), name = f'{generation}:{index}'))
             if session.scalar(statement = select(Message.id).where(Message.id == message_id)):
                 return 'published'
-            room = session.get(entity = GroupRoom, ident = task.conversation_id)
-            if room:
-                interrupted = self.groups.interrupted(
-                    session = session,
-                    group_id = room.id,
-                    role_id = role.id,
-                    after = round_record.context['routed_until'],
-                    seen = {message['id'] for message in round_record.context['messages']},
-                )
-                if not interrupted and self.activity.searching(session = session, task = task):
-                    interrupted = session.scalar(
-                        statement = select(Message.id).where(
-                            Message.conversation_id == room.id,
-                            Message.seq > task.observed_until,
-                            Message.sender_id != role.id,
-                        ).limit(1),
-                    ) is not None
-            else:
-                interrupted = (
-                    session.scalar(
-                        statement = select(Message.id)
-                        .where(
-                            Message.conversation_id == task.conversation_id,
-                            Message.sender_kind == 'user',
-                            Message.seq > task.observed_until,
-                        )
-                        .limit(1)
-                    )
-                    is not None
-                )
-            if interrupted and not (index == 0 and task.protect_first):
-                task.protect_first = True
+            if self._interrupted(session = session, task = task, round_record = round_record, index = index):
                 return 'reorganize'
+            room = session.get(entity = GroupRoom, ident = task.conversation_id)
             links = Links()
             bubble = text if isinstance(text, DirectedBubble) else None
             asset = None
@@ -539,7 +561,7 @@ class ReplyStore:
                     .where(
                         Message.conversation_id == task.conversation_id,
                         Message.sender_kind == 'user',
-                        Message.seq <= task.input_until,
+                        Message.id.in_(round_record.context['input_ids']),
                         Message.handled_by.is_(None),
                     )
                     .values(handled_by = task_id)

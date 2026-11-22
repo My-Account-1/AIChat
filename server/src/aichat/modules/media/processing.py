@@ -20,7 +20,7 @@ from sqlalchemy import select, update
 from aichat.adapters.chat_completions import CompletionGateway, ModelFailure
 from aichat.adapters.credentials import BoundKey, CredentialFailure, Credentials
 from aichat.adapters.media import MediaFailure, MediaGateway
-from aichat.adapters.request_scope import check_reply_scope
+from aichat.adapters.request_scope import admit_call, check_reply_scope
 from aichat.config import PLAIN_FORMATS, ModelService, Settings
 from aichat.modules.accounts import AccountError
 from aichat.modules.chat.access import message_audience
@@ -99,9 +99,9 @@ class MediaProcessor:
     ):
         call_id = str(uuid4())
         with self.database.session(write = True) as session:
-            check_reply_scope(session = session)
-            session.add(
-                instance = MediaCall(
+            admit_call(
+                session = session,
+                record = MediaCall(
                     id = call_id,
                     account_id = account_id,
                     task_id = task_id,

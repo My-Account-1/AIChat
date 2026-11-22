@@ -14,6 +14,7 @@ class ReadPosition(BaseModel):
     """已读位置在账号设备间单调前进。"""
 
     seq: int = Field(ge = 0)
+    membership_id: str | None = None
 
 
 router = APIRouter(prefix = '/v1/conversations')
@@ -81,15 +82,18 @@ async def mark_read(
     conversation_id: str, body: ReadPosition, account_id: CurrentAccount, service: ApiServices
 ):
     value = await run_in_threadpool(
-        service.chat.mark_read, account_id = account_id, conversation_id = conversation_id, seq = body.seq
+        service.chat.mark_read,
+        account_id = account_id, conversation_id = conversation_id, seq = body.seq,
+        membership_id = body.membership_id,
     )
     return value
 
 
 @router.post('/{conversation_id}/retry', status_code = 204)
 async def retry(
-    conversation_id: str, account_id: CurrentAccount, service: ApiServices, role_id: str | None = None,
+    conversation_id: str, account_id: CurrentAccount, service: ApiServices, failure_id: str, role_id: str | None = None,
 ):
     await run_in_threadpool(
-        service.chat.retry, account_id = account_id, conversation_id = conversation_id, role_id = role_id,
+        service.chat.retry, account_id = account_id, conversation_id = conversation_id,
+        failure_id = failure_id, role_id = role_id,
     )

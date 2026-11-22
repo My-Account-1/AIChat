@@ -40,26 +40,46 @@ class ChatAccess:
 
     def require_send(self, *, session: Session, membership_id: str | None) -> None:
         """新消息在写入事务内使用当前成员代次与发言资格。"""
+        if self.shared is not None:
+            require_active_shared(self.shared)
         state = self.interaction_state(session = session)
-        if state == 'archived':
-            raise AccountError(message = '当前群聊为只读历史', status = 409)
-        self._check_send_generation(membership_id = membership_id)
+        self.check_generation(membership_id = membership_id)
         if state != 'active':
             detail = '请重新添加好友后发送消息' if state == 'removed' else '当前会话已停用'
             raise AccountError(message = detail, status = 409)
 
-    def _check_send_generation(self, *, membership_id: str | None) -> None:
-        """在确认旧回执后，校验新写入所属的关系代次。"""
-        if self.shared is not None and self.shared.membership_id != membership_id:
-            raise AccountError(message = '群成员关系已更新，请检查待发送的消息', status = 409)
+    def check_generation(self, *, membership_id: str | None) -> None:
+        """有关系代次的会话在写入时核对当前关系。"""
+        if self.shared is not None:
+            check_shared_generation(member = self.shared, membership_id = membership_id)
         if self.contact is not None and self.contact.accepted_id != membership_id:
-            raise AccountError(message = '好友关系已更新，请检查待发送的消息', status = 409)
+            raise AccountError(message = '好友关系已更新', status = 409)
 
     def records(self):
         scope = select(Message).where(Message.conversation_id == self.conversation.id)
         if self.shared is not None and self.shared.cutoff is not None:
             scope = scope.where(Message.seq <= self.shared.cutoff)
         return scope
+
+
+def require_shared_member(*, session: Session, group_id: str, account_id: str) -> SharedMember:
+    """共享群管理、头像和会话读取使用同一个真人成员记录。"""
+    member = session.get(entity = SharedMember, ident = (group_id, account_id))
+    if member is None:
+        raise AccountError(message = '群聊不存在', status = 404)
+    return member
+
+
+def require_active_shared(member: SharedMember) -> None:
+    """共享群写入只允许当前成员。"""
+    if member.cutoff is not None:
+        raise AccountError(message = '当前群聊为只读历史', status = 409)
+
+
+def check_shared_generation(*, member: SharedMember, membership_id: str | None) -> None:
+    """新写入匹配共享群成员关系代次。"""
+    if member.membership_id != membership_id:
+        raise AccountError(message = '群成员关系已更新', status = 409)
 
 
 def direct_members(*, session: Session, contact_id: str) -> list[DirectMember]:
@@ -130,7 +150,7 @@ def require_chat(*, session: Session, conversation_id: str, account_id: str) -> 
     if conversation.kind == ConversationKind.SHARED:
         return ChatAccess(
             conversation = conversation,
-            shared = session.get(entity = SharedMember, ident = (conversation_id, account_id)),
+            shared = require_shared_member(session = session, group_id = conversation_id, account_id = account_id),
         )
     return ChatAccess(conversation = conversation)
 
