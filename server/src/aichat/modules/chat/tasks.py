@@ -13,12 +13,11 @@ from aichat.modules.activity.schedule import ActivitySchedule, role_slot_availab
 from aichat.modules.chat.conversations import (
     ChatStore,
     now_text,
-    pending_messages,
 )
-from aichat.modules.chat.messages import Links, message_payloads
-from aichat.modules.groups.inputs import input_rank
+from aichat.modules.chat.messages import Links, message_payloads, pending_messages
+from aichat.modules.groups.inputs import inbox, input_rank, reply_order
 from aichat.modules.groups.relations import model_roster, shared_groups
-from aichat.modules.groups.routing import GroupRouter, ensure_group_task, inbox
+from aichat.modules.groups.routing import GroupRouter, ensure_group_task
 from aichat.modules.media.assets import resolve_asset
 from aichat.modules.schemas import DirectedBubble
 from aichat.storage.activity import RetrievalCall
@@ -225,7 +224,7 @@ class ReplyStore:
             task.status = 'preparing'
             return True
 
-    def context(self, *, task_id: str) -> dict:
+    def context(self, *, task_id: str, priority_after: int | None = None) -> dict:
         """完整输入优先占窗口，超出单轮的消息保留到下一任务。"""
         with self.database.session() as session:
             task = session.get(entity = ReplyTask, ident = task_id)
@@ -237,11 +236,7 @@ class ReplyStore:
                 else pending_messages(conversation_id = task.conversation_id)
             )
             if room:
-                # 等待额度时可能积攒 AI 输入，用户的新发言要进入实际回复窗口。
-                incoming = incoming.order_by(
-                    case((input_rank() == 0, 0), (Message.sender_kind == 'user', 1), else_ = 2),
-                    input_rank(),
-                )
+                incoming = incoming.order_by(*reply_order(priority_after = priority_after))
             pending = list(
                 session.scalars(
                     statement = incoming.order_by(Message.seq).limit(self.options.recent_token_budget)
@@ -361,7 +356,8 @@ class ReplyStore:
             task.status = 'replying'
             task.input_until = context['input_until']
             task.observed_until = context['observed_until']
-            session.get(entity = ReplyRound, ident = (task_id, generation)).context = context
+            record = session.get(entity = ReplyRound, ident = (task_id, generation))
+            record.context = context | {'routed_until': record.context['routed_until']}
             for message_id in context['input_ids']:
                 session.merge(
                     instance = TaskInput(

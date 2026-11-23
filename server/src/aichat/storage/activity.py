@@ -22,6 +22,7 @@ class RetrievalCall(Base):
     id: Mapped[str] = mapped_column(primary_key = True)
     account_id: Mapped[str | None] = mapped_column(ForeignKey('accounts.id'))
     task_id: Mapped[str | None] = mapped_column(ForeignKey('reply_tasks.id'))
+    autonomous_scene: Mapped[str | None]
     operation: Mapped[str]
     model_id: Mapped[str]
     price: Mapped[dict] = mapped_column(JSON)

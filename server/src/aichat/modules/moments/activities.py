@@ -448,9 +448,11 @@ class MomentActivity:
             with self.database.session() as session:
                 task = session.get(entity = ReplyTask, ident = task_id)
             context = self._context(task = task)
-            with guard_requests(task_id = task_id, check = lambda session: self._check_request(
-                session = session, task_id = task_id, context = context,
-            )):
+            with guard_requests(
+                task_id = task_id,
+                check = lambda session: self._check_request(session = session, task_id = task_id, context = context),
+                autonomous_scene = lambda: task.scene if task.autonomous else None,
+            ):
                 try:
                     await self._execute(task = task, context = context)
                     return

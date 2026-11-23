@@ -18,15 +18,18 @@ class ReplyCallScope:
 
     task_id: str
     check: Callable[[Session], None]
+    autonomous_scene: Callable[[], str | None]
 
 
 _reply_scope: ContextVar[ReplyCallScope] = ContextVar('reply_scope')
 
 
 @contextmanager
-def guard_requests(*, task_id: str, check: Callable[[Session], None]) -> Iterator[None]:
+def guard_requests(
+    *, task_id: str, check: Callable[[Session], None], autonomous_scene: Callable[[], str | None],
+) -> Iterator[None]:
     """同一次活动的模型、检索和媒体请求沿用发布时的授权。"""
-    token = _reply_scope.set(ReplyCallScope(task_id = task_id, check = check))
+    token = _reply_scope.set(ReplyCallScope(task_id = task_id, check = check, autonomous_scene = autonomous_scene))
     try:
         yield
     finally:
@@ -46,4 +49,5 @@ def admit_call(*, session: Session, record) -> None:
         if scope.task_id != record.task_id:
             raise ReplyScopeChanged()
         scope.check(session)
+        record.autonomous_scene = scope.autonomous_scene()
     session.add(instance = record)

@@ -13,7 +13,8 @@ from sqlalchemy.orm import Session
 
 from aichat.config import ActivityOptions
 from aichat.modules.activity.billing import ActivityBilling
-from aichat.modules.groups.inputs import input_rank, revoke_direct_inputs
+from aichat.modules.chat.messages import pending_messages
+from aichat.modules.groups.inputs import ROLE_DIRECT, inbox, input_rank, revoke_direct_inputs
 from aichat.storage.database import Database
 from aichat.storage.groups import GroupInput, GroupMember, GroupRoom
 from aichat.storage.tables import (
@@ -185,8 +186,7 @@ class ActivitySchedule:
                     ).limit(1),
                 )
                 if running is None:
-                    wake.due_at = now + self.interval(scene = scene) + spread
-                    wake.decision = {'kind': kind}
+                    self._restart_default(session = session, wake = wake, now = now + spread, scene = scene)
                 else:
                     running.activity_after = now + spread
             else:
@@ -198,6 +198,24 @@ class ActivitySchedule:
         ):
             if task.wake_id is None or task.config_snapshot is not None:
                 task.activity_after = max(task.activity_after, now + self.spread(key = task.id))
+
+    def _restart_default(self, *, session: Session, wake: Appointment, now: float, scene: str) -> None:
+        """候选进度重置时一起解除旧任务关联，独立输入仍可领取。"""
+        for task in session.scalars(statement = self._active(conversation_id = wake.conversation_id).where(
+            ReplyTask.wake_id == wake.id,
+        )):
+            task.wake_id = None
+            incoming = (
+                inbox(group_id = task.conversation_id, role_id = task.role_id)
+                if scene == 'group' else pending_messages(conversation_id = task.conversation_id)
+            )
+            if session.scalar(statement = incoming.limit(1)) is None:
+                task.status = 'paused'
+        if scene == 'group':
+            self._reset_group(wake = wake, now = now)
+        else:
+            wake.due_at = now + self.interval(scene = scene)
+            wake.deferred_until = 0
 
     def _active(self, *, conversation_id: str, role_id: str | None = None):
         query = select(ReplyTask).where(
@@ -418,7 +436,7 @@ class ActivitySchedule:
             ))
             direct = any(sender == 'user' for sender, _ in inputs)
         else:
-            direct = user is not None and user.handled_by is None
+            direct = session.scalar(statement = pending_messages(conversation_id = task.conversation_id).limit(1)) is not None
         if task.manual_retry or direct or (inputs and user is not None and now - user.received_at <= self.participation_seconds):
             task.claim_after = 0
             if wake and wake.status == 'scheduled':
@@ -475,7 +493,7 @@ class ActivitySchedule:
             return False
         continued = (
             kind in ('continue', 'wait')
-            or any(priority == 1 for _, priority in inputs)
+            or any(priority == ROLE_DIRECT for _, priority in inputs)
         )
         task.scene = scene
         eligible_at = self.eligibility_at(

@@ -10,23 +10,11 @@ from sqlalchemy.orm import Session
 
 from aichat.config import GroupOptions
 from aichat.modules.chat.messages import directed_targets, read_links
-from aichat.modules.groups.inputs import DIRECT, EXPLICIT_ONLY
+from aichat.modules.groups.inputs import DIRECT, EXPLICIT_ONLY, inbox
 from aichat.modules.groups.relations import members
 from aichat.storage.database import Database
 from aichat.storage.groups import GroupInput, GroupMember, GroupRoom
 from aichat.storage.tables import OPEN_REPLY_STATES, Message, ReplyTask, Role
-
-
-def inbox(*, group_id: str, role_id: str):
-    return (
-        select(Message)
-        .join(GroupInput, GroupInput.message_id == Message.id)
-        .where(
-            GroupInput.group_id == group_id,
-            GroupInput.role_id == role_id,
-            GroupInput.handled_by.is_(None),
-        )
-    )
 
 
 def ensure_group_task(*, session: Session, group_id: str, role_id: str) -> None:

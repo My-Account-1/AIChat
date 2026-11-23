@@ -11,6 +11,15 @@ from aichat.storage.memory import MessageMention, MessageReference
 from aichat.storage.tables import Message
 
 
+def pending_messages(*, conversation_id: str):
+    """私聊调度与回复阶段共用尚待处理的用户消息。"""
+    return select(Message).where(
+        Message.conversation_id == conversation_id,
+        Message.sender_kind == 'user',
+        Message.handled_by.is_(None),
+    )
+
+
 @dataclass(frozen = True)
 class Links:
     """拍一拍、提及和引用各自保存，同样可明确指向角色。"""

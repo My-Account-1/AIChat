@@ -61,6 +61,7 @@ class MediaCall(Base):
     id: Mapped[str] = mapped_column(primary_key = True)
     account_id: Mapped[str | None] = mapped_column(ForeignKey('accounts.id'))
     task_id: Mapped[str | None] = mapped_column(ForeignKey('reply_tasks.id'))
+    autonomous_scene: Mapped[str | None]
     asset_id: Mapped[str | None] = mapped_column(ForeignKey('assets.id'))
     operation: Mapped[str]
     service_id: Mapped[str]

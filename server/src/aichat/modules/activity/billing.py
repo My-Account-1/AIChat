@@ -49,13 +49,11 @@ class ActivityBilling:
         cutoff = datetime.fromtimestamp(since, tz = UTC).isoformat()
         rows = union_all(*(
             select(call.created_at, call.estimated_cost)
-            .join(ReplyTask, ReplyTask.id == call.task_id)
             .where(
                 call.account_id == account_id,
                 call.created_at > cutoff,
                 call.estimated_cost.is_not(None),
-                ReplyTask.autonomous.is_(True),
-                ReplyTask.scene == scene,
+                call.autonomous_scene == scene,
             )
             for call in (ModelCall, MediaCall, RetrievalCall)
         ))

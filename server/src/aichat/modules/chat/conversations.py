@@ -20,6 +20,7 @@ from aichat.modules.chat.messages import (
     Links,
     message_payload,
     message_payloads,
+    pending_messages,
     read_links,
     reference_previews,
     save_links,
@@ -42,14 +43,6 @@ from aichat.storage.tables import (
 
 def now_text() -> str:
     return datetime.now(tz = timezone.utc).isoformat()
-
-
-def pending_messages(*, conversation_id: str):
-    return select(Message).where(
-        Message.conversation_id == conversation_id,
-        Message.sender_kind == 'user',
-        Message.handled_by.is_(None),
-    )
 
 
 class ChatStore:

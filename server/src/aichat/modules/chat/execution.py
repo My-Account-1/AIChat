@@ -106,30 +106,47 @@ class ReplyWorker:
         task = self.store.task(task_id = task_id)
         group = self.store.is_group(conversation_id = task.conversation_id)
         generation = None
+        priority_after = None
+
+        def autonomous_scene() -> str | None:
+            input_ids = set(billing_context['input_ids'])
+            human_input = any(
+                message['id'] in input_ids and message['sender_kind'] == 'user'
+                for message in billing_context['messages']
+            )
+            return task.scene if task.autonomous and not human_input else None
+
         try:
             while self.store.permitted(task_id = task_id):
-                context = self.store.context(task_id = task_id)
+                context = self.store.context(task_id = task_id, priority_after = priority_after)
+                interrupt_after = context['routed_until']
+                billing_context = context
                 generation = self.store.begin_round(task_id = task_id, context = context)
                 if generation is None:
                     return
-                with guard_requests(task_id = task_id, check = lambda session, round_number = generation: self.store.check_request(
-                    session = session, task_id = task_id, generation = round_number,
-                )):
+                with guard_requests(
+                    task_id = task_id,
+                    check = lambda session, round_number = generation: self.store.check_request(
+                        session = session, task_id = task_id, generation = round_number,
+                    ),
+                    autonomous_scene = autonomous_scene,
+                ):
                     prepared = context
                     preparation = await self.engine.prepare(
                         task_id = task_id, account_id = task.account_id, context = prepared,
                     )
                     if not self.store.permitted(task_id = task_id):
                         return
-                    latest = self.store.context(task_id = task_id)
+                    latest = self.store.context(task_id = task_id, priority_after = priority_after)
                     if latest['memory_revision'] != context['memory_revision']:
                         continue
                     if latest['observed_until'] > context['observed_until']:
                         await self.merge(task_id = task_id, after = context['observed_until'])
-                        latest = self.store.context(task_id = task_id)
+                        latest = self.store.context(task_id = task_id, priority_after = priority_after)
                         if latest['memory_revision'] != context['memory_revision']:
                             continue
                         prepared = latest
+                        billing_context = prepared
                         preparation = await self.engine.prepare(
                             task_id = task_id,
                             account_id = task.account_id,
@@ -138,10 +155,11 @@ class ReplyWorker:
                         )
                     if not self.store.permitted(task_id = task_id):
                         return
-                    latest = self.store.context(task_id = task_id)
+                    latest = self.store.context(task_id = task_id, priority_after = priority_after)
                     if latest['memory_revision'] != context['memory_revision']:
                         continue
                     context = self.engine.reply_context(prepared = prepared, latest = latest)
+                    billing_context = context
                     self.store.save_preparation(
                         task_id = task_id, generation = generation, preparation = preparation.text
                     )
@@ -205,6 +223,7 @@ class ReplyWorker:
                             reorganize = True
                             break
                     if reorganize:
+                        priority_after = interrupt_after
                         self.signals.set_typing(
                             account_id = task.account_id,
                             conversation_id = task.conversation_id,
