@@ -31,13 +31,15 @@ internal object DeviceKeys {
 
     fun sign(alias: String, message: String): String {
         val key = store().getKey(alias, null) as? PrivateKey
-            ?: throw SessionChanged("本机登录凭据已清除，请重新登录")
+            ?: throw DeviceCredentialLost()
         val der =
             try {
                 Signature.getInstance("SHA256withECDSA").apply {
                     initSign(key)
                     update(message.toByteArray())
                 }.sign()
+            } catch (error: java.security.InvalidKeyException) {
+                throw DeviceCredentialLost()
             } catch (error: GeneralSecurityException) {
                 throw IOException("无法使用本机登录凭据", error)
             }

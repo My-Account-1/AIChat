@@ -83,7 +83,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         revalidate = accounts::revalidate,
         live = accounts::changes,
         sync = ::sync,
-        refreshOptions = ::refreshOptions,
+        refreshOptions = listOf(::refreshCatalog, ::refreshDefaults, ::refreshTimezone),
+        requestFailures = accounts.requestFailures,
+        requestEpoch = { accounts.requestEpoch },
         terminal = { error, session -> failed(error, session) },
     )
     private val readReceipts = ReadReceipts(
@@ -94,8 +96,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         refresh = ::refresh,
     )
     private var sending: Job? = null
-    private var foreground = false
-    private var timezoneRefresh = true
 
     init {
         viewModelScope.launch {
@@ -151,7 +151,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             mutable.update {
                 val sameAccount = session != null && it.identityKey == identity
                 val settings = if (sameAccount) it.alerts else alerts.settings(identity)
-                val pending = if (foreground && sameAccount && it.initialized) {
+                val pending = if (connection.state.value.foreground && sameAccount && it.initialized) {
                     val candidates = alerts.candidates(it.chat, data.first, checkNotNull(session).accountId, settings)
                     (it.pendingAlerts + candidates).groupBy(MessageAlert::conversationId)
                         .values.map { batch -> batch.maxBy(MessageAlert::sequence) }
@@ -180,13 +180,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
 
     fun resume() {
-        foreground = true
-        timezoneRefresh = true
         connection.resume()
     }
 
     fun pause() {
-        foreground = false
         connection.pause()
         sending?.cancel()
         mutable.update { it.copy(pendingAlerts = emptyList()) }
@@ -309,7 +306,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         error: Exception,
         expected: Session? = accounts.session,
     ) {
-        if (error is ApiException && error.status == 401) {
+        val invalidSession = error is DeviceCredentialLost || error is ApiException && error.status == 401
+        if (invalidSession) {
             val forgotten =
                 withContext(Dispatchers.IO) {
                     accounts.forgetSession(expected)
@@ -321,12 +319,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             when (error) {
                 is ApiException -> error.message
                 is SessionChanged -> error.message
+                is DeviceCredentialLost -> error.message
                 is ConnectionConfiguration -> error.message
                 is IllegalArgumentException -> error.message
                 is IOException -> "连接失败，请检查服务器地址和网络"
                 else -> throw error
             }
-        if (error is ApiException && error.status == 401) connection.forget()
+        if (invalidSession) connection.forget()
         mutable.update { it.copy(error = message) }
     }
 
@@ -355,10 +354,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 throw error
             } catch (error: Exception) {
                 if (connectionChange || accounts.session === expected) {
-                    if (error is IOException && expected != null && !connectionChange && error.connectionFailure()) {
-                        connection.report(expected, error)
-                        if (error !is ApiException || error.status != 401) failed(error, expected)
-                    } else failed(error, expected)
+                    if (connectionChange || error !is DeviceCredentialLost &&
+                        (error !is ApiException || error.status != 401)
+                    ) failed(error, expected)
                 }
             } finally {
                 mutable.update { it.copy(busy = false) }
@@ -613,7 +611,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun flushMessages() {
-        if (!foreground || !connection.state.value.httpReady) return
+        if (!connection.state.value.httpReady) return
         val session = accounts.session ?: return
         if (sending?.isActive == true) {
             outboxWake.trySend(Unit)
@@ -627,8 +625,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         outbox.drain(session, outboxWake) { withContext(Dispatchers.Main) { refresh() } }
                     }
                     drained = true
-                } catch (error: IOException) {
-                    connection.report(session, error)
+                } catch (_: IOException) {
+                    // 请求层负责报告当前传输的故障。
                 } finally {
                     sending = null
                     refresh()
@@ -873,19 +871,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (changed) refresh()
     }
 
-    private suspend fun refreshOptions(expected: Session) {
+    private suspend fun refreshCatalog(expected: Session) {
         withContext(Dispatchers.IO) { accounts.refreshCatalog(expected) }
         refresh()
+    }
+
+    private suspend fun refreshDefaults(expected: Session) {
+        withContext(Dispatchers.IO) { chats.syncDefaults(expected) }
+        refresh()
+    }
+
+    private suspend fun refreshTimezone(expected: Session) {
         withContext(Dispatchers.IO) {
-            chats.syncDefaults(expected)
-            if (timezoneRefresh) {
-                val timezone = ZoneId.systemDefault().id
-                if (timezone in ZoneId.getAvailableZoneIds() &&
-                    accounts.local.cache(expected).profile?.timezone != timezone
-                ) {
-                    accounts.update(changes = JSONObject().put("timezone", timezone), expected = expected)
-                }
-                timezoneRefresh = false
+            val timezone = ZoneId.systemDefault().id
+            if (timezone in ZoneId.getAvailableZoneIds() &&
+                accounts.local.cache(expected).profile?.timezone != timezone
+            ) {
+                accounts.update(changes = JSONObject().put("timezone", timezone), expected = expected)
             }
         }
         refresh()

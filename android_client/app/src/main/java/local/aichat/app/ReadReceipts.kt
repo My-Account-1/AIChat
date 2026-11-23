@@ -11,7 +11,6 @@ import local.aichat.data.AccountRepository
 import local.aichat.data.ApiException
 import local.aichat.data.HistoryAccess
 import local.aichat.data.Session
-import local.aichat.data.connectionFailure
 import org.json.JSONObject
 
 /** 每段会话关系保留待确认的最高已读位置，暂时失败后继续提交。 */
@@ -66,8 +65,7 @@ internal class ReadReceipts(
                 if (position == request.position) return
                 failures = 0
             } catch (error: IOException) {
-                if (error.connectionFailure()) connection.report(target.session, error)
-                else if (error is ApiException && error.status !in 500..599 &&
+                if (error is ApiException && error.status !in 500..599 &&
                     error.status !in listOf(408, 425, 429)
                 ) return
                 failures = (failures + 1).coerceAtMost(5)

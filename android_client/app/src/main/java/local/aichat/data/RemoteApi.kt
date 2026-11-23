@@ -32,7 +32,7 @@ import org.json.JSONObject
 class ApiException(val status: Int, message: String, val code: String? = null) : IOException(message)
 
 internal fun IOException.connectionFailure(): Boolean =
-    this is SessionChanged || this is ConnectionConfiguration ||
+    this is SessionChanged || this is ConnectionConfiguration || this is DeviceCredentialLost ||
         this is ConnectException || this is UnknownHostException ||
         this is ApiException && (status == 401 || status in 502..504 ||
             code in setOf("server_instance", "device_time", "stale_proof"))

@@ -18,6 +18,9 @@ private const val SignedSessionCapability = "device-signature-v1"
 
 internal class SessionChanged(message: String) : IOException(message)
 internal class ConnectionConfiguration(message: String) : IOException(message)
+internal class DeviceCredentialLost : IOException("本机登录凭据已失效，请重新登录")
+
+internal data class RequestFailure(val session: Session, val epoch: Long, val error: IOException)
 
 /** 维护本地会话、已确认的服务端作用域与同步游标。 */
 class AccountRepository(val local: LocalStore, private val remote: RemoteApi = RemoteApi()) {
@@ -33,6 +36,9 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
     private val eventsLock = Mutex()
     private val replaced = MutableSharedFlow<SessionChanged>(extraBufferCapacity = 1)
     internal val identityChanges = replaced.asSharedFlow()
+    private val failures = MutableSharedFlow<RequestFailure>(extraBufferCapacity = 64)
+    internal val requestFailures = failures.asSharedFlow()
+    internal val requestEpoch get() = networkGeneration.get()
 
     fun revalidate() {
         networkGeneration.incrementAndGet()
@@ -140,15 +146,21 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         return found
     }
 
-    internal suspend inline fun <T> authenticated(expected: Session, request: (ServerIdentity) -> T): T {
-        val reply = try {
-            request(authenticate(expected))
-        } catch (error: ApiException) {
-            if (error.code != "server_instance") throw error
-            request(authenticate(expected, fresh = true))
+    internal suspend fun <T> authenticated(expected: Session, request: suspend (ServerIdentity) -> T): T {
+        val epoch = requestEpoch
+        try {
+            val reply = try {
+                request(authenticate(expected))
+            } catch (error: ApiException) {
+                if (error.code != "server_instance" || requestEpoch != epoch) throw error
+                request(authenticate(expected, fresh = true))
+            }
+            requireCurrent(expected)
+            return reply
+        } catch (error: IOException) {
+            if (error.connectionFailure()) failures.emit(RequestFailure(expected, epoch, error))
+            throw error
         }
-        requireCurrent(expected)
-        return reply
     }
 
     internal fun requireCurrent(expected: Session) {

@@ -14,11 +14,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import local.aichat.data.ApiException
 import local.aichat.data.ConnectionConfiguration
+import local.aichat.data.DeviceCredentialLost
 import local.aichat.data.LiveNotice
+import local.aichat.data.RequestFailure
 import local.aichat.data.Session
-import local.aichat.data.connectionFailure
 
 enum class ConnectionStatus(val label: String) {
     Offline("未连接"),
@@ -35,6 +37,7 @@ data class ConnectionState(
     val httpReady: Boolean = false,
     val httpEpoch: Long = 0,
     val typing: Set<String> = emptySet(),
+    val foreground: Boolean = false,
 )
 
 /** 生命周期事件串行提交，HTTP 补收与实时通道独立恢复。 */
@@ -46,7 +49,9 @@ internal class ConnectionCoordinator(
     private val revalidate: () -> Unit,
     private val live: (Session) -> Flow<LiveNotice>,
     private val sync: suspend (Session, Long?) -> Unit,
-    private val refreshOptions: suspend (Session) -> Unit,
+    private val refreshOptions: List<suspend (Session) -> Unit>,
+    private val requestFailures: Flow<RequestFailure>,
+    private val requestEpoch: () -> Long,
     private val terminal: suspend (IOException, Session) -> Unit,
 ) {
     private sealed interface Event {
@@ -56,10 +61,11 @@ internal class ConnectionCoordinator(
         data object IdentityLost : Event
         data class Ready(val generation: Long) : Event
         data class Live(val generation: Long, val typing: Set<String>) : Event
+        data class RequestFailed(val failure: RequestFailure) : Event
         data class Fault(
             val session: Session,
             val error: IOException,
-            val generation: Long? = null,
+            val generation: Long,
             val live: Boolean = false,
         ) : Event
     }
@@ -75,8 +81,12 @@ internal class ConnectionCoordinator(
     private var selecting = false
     private var activeNetwork = networkHandle()
     private var liveReady = false
+    private var syncWake: Channel<Unit>? = null
 
     init {
+        scope.launch {
+            requestFailures.collect { events.send(Event.RequestFailed(it)) }
+        }
         scope.launch {
             for (event in events) {
                 when (event) {
@@ -111,6 +121,20 @@ internal class ConnectionCoordinator(
                         )
                     }
                     is Event.Fault -> fault(event)
+                    is Event.RequestFailed -> {
+                        val failure = event.failure
+                        if (foreground && !selecting && failure.epoch == requestEpoch() &&
+                            currentSession() === failure.session
+                        ) {
+                            if (failure.error is DeviceCredentialLost || failure.error is ConnectionConfiguration ||
+                                failure.error is ApiException && failure.error.status == 401
+                            ) {
+                                fault(Event.Fault(failure.session, failure.error, generation))
+                            } else {
+                                syncWake?.trySend(Unit)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -130,13 +154,10 @@ internal class ConnectionCoordinator(
 
     fun forget() { events.trySend(Event.IdentityLost) }
 
-    fun report(session: Session, error: IOException) {
-        if (error.connectionFailure()) events.trySend(Event.Fault(session = session, error = error))
-    }
-
     private fun foreground(active: Boolean) {
         if (foreground == active) return
         foreground = active
+        mutable.value = mutable.value.copy(foreground = active)
         watch?.cancel()
         watch = if (active) scope.launch {
             networkChanges.conflate().collect { events.send(Event.NetworkChanged) }
@@ -149,6 +170,7 @@ internal class ConnectionCoordinator(
         generation++
         transport?.cancel()
         transport = null
+        syncWake = null
         liveReady = false
         mutable.value = mutable.value.copy(status = status, httpReady = false, typing = emptySet())
     }
@@ -160,29 +182,25 @@ internal class ConnectionCoordinator(
         if (available) {
             revalidate()
             val current = generation
-            transport = scope.launch { connect(checkNotNull(session), current) }
+            val wake = Channel<Unit>(Channel.CONFLATED)
+            syncWake = wake
+            transport = scope.launch { connect(checkNotNull(session), current, wake) }
         }
     }
 
     private fun fault(event: Event.Fault) {
-        if (currentSession() !== event.session ||
-            event.generation?.let { it != generation } == true
-        ) return
+        if (currentSession() !== event.session || event.generation != generation) return
         val error = event.error
         val status = when {
             error is ConnectionConfiguration -> ConnectionStatus.Configuration
             error is ApiException && error.code == "device_time" -> ConnectionStatus.DeviceTime
-            error is ApiException && error.status == 401 -> ConnectionStatus.LoginRequired
+            error is DeviceCredentialLost || error is ApiException && error.status == 401 -> ConnectionStatus.LoginRequired
             activeNetwork == null -> ConnectionStatus.Offline
             else -> ConnectionStatus.Reconnecting
         }
         if (status == ConnectionStatus.LoginRequired || status == ConnectionStatus.Configuration) {
             stop(status)
             scope.launch { terminal(error, event.session) }
-            return
-        }
-        if (event.generation == null) {
-            if (mutable.value.httpReady) reconnect(status)
             return
         }
         if (event.live) liveReady = false
@@ -194,33 +212,41 @@ internal class ConnectionCoordinator(
         )
     }
 
-    private suspend fun connect(session: Session, current: Long) = coroutineScope {
+    private suspend fun connect(session: Session, current: Long, wake: Channel<Unit>) = coroutineScope {
         val initial = CompletableDeferred<Unit>()
-        val hints = Channel<Long?>(Channel.CONFLATED)
+        var realtime = false
+        var hint: Long? = null
         launch {
             var failures = 0
-            var cursor: Long? = null
             while (isActive) {
                 try {
+                    val cursor = hint
+                    hint = null
                     sync(session, cursor)
                     events.send(Event.Ready(current))
                     initial.complete(Unit)
                     failures = 0
-                    cursor = hints.receive()
+                    if (realtime) wake.receive() else withTimeoutOrNull(5_000L) { wake.receive() }
                 } catch (error: IOException) {
                     events.send(Event.Fault(session, error, current))
                     failures = (failures + 1).coerceAtMost(5)
-                    cursor = null
                     delay(connectionRetryDelay(failures))
                 }
             }
         }
-        launch {
-            initial.await()
-            try {
-                refreshOptions(session)
-            } catch (error: IOException) {
-                if (error is ApiException && error.status == 401) report(session, error)
+        for (refresh in refreshOptions) {
+            launch {
+                initial.await()
+                var failures = 0
+                while (isActive) {
+                    try {
+                        refresh(session)
+                        break
+                    } catch (_: IOException) {
+                        failures = (failures + 1).coerceAtMost(5)
+                        delay(connectionRetryDelay(failures))
+                    }
+                }
             }
         }
         launch {
@@ -230,10 +256,16 @@ internal class ConnectionCoordinator(
                 try {
                     live(session).collect { notice ->
                         failures = 0
-                        hints.trySend(notice.cursor)
+                        val recovering = !realtime
+                        realtime = true
+                        hint = if (recovering) null else notice.cursor
+                        wake.trySend(Unit)
                         events.send(Event.Live(current, notice.typing.toSet()))
                     }
                 } catch (error: IOException) {
+                    realtime = false
+                    hint = null
+                    wake.trySend(Unit)
                     events.send(Event.Fault(session, error, current, live = true))
                 }
                 failures = (failures + 1).coerceAtMost(5)
