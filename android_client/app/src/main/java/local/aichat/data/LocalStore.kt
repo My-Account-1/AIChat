@@ -495,6 +495,19 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         }
     }
 
+    /** 只合入本次确认的已读位置，保留可能提前抵达的会话摘要。 */
+    internal fun confirmRead(session: Session, receipt: JSONObject) {
+        val id = receipt.getString("id")
+        val current = entity(session, "conversation", id) ?: return
+        val confirmed = receipt.getLong("read_seq")
+        if (confirmed <= current.getLong("read_seq")) return
+        current.put("read_seq", confirmed)
+        if (receipt.getLong("last_seq") >= current.getLong("last_seq")) {
+            current.put("unread", receipt.getInt("unread"))
+        }
+        saveEntity(session, "conversation", id, current)
+    }
+
     private fun trimTimeline(session: Session, conversationId: String) {
         writableDatabase.execSQL(
             """DELETE FROM entities WHERE server_id = ? AND account_id = ?

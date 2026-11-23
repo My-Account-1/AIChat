@@ -52,13 +52,18 @@ internal class ReadReceipts(
             val position = request.position
             try {
                 withContext(Dispatchers.IO) {
-                    accounts.command(
+                    val receipt = accounts.command(
                         session = target.session,
                         path = "/v1/conversations/" + target.id + "/read",
                         method = "PUT",
                         body = JSONObject().put("seq", position)
                             .put("membership_id", target.history.generation ?: JSONObject.NULL),
                     )
+                    accounts.commit(target.session) {
+                        if (access(target.id) == target.history) {
+                            accounts.local.confirmRead(target.session, receipt)
+                        }
+                    }
                     accounts.pullAfterWrite(target.session)
                 }
                 refresh()

@@ -69,7 +69,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     )
     private val projection = Mutex()
     private val localWrites = Channel<suspend () -> Unit>(Channel.UNLIMITED)
-    private val outboxWake = Channel<Unit>(Channel.CONFLATED)
     private val pendingDrafts = mutableMapOf<Pair<String, String>, ChatDraft>()
     private val draftSelections = mutableMapOf<Pair<String, String>, Pair<String, TextRange>>()
     private val submissions = mutableMapOf<Pair<String, String>, Job>()
@@ -95,13 +94,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         access = { id -> mutable.value.chat.historyAccess[id] },
         refresh = ::refresh,
     )
-    private var sending: Job? = null
 
     init {
         viewModelScope.launch {
             connection.state.collect { value ->
                 mutable.update { it.copy(connection = value, typing = value.typing) }
-                if (value.httpReady) flushMessages()
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            outbox.deliverWhen(connection.state.map { state ->
+                accounts.session.takeIf { state.httpReady && state.foreground }
+            }.distinctUntilChanged { left, right -> left === right }) {
+                withContext(Dispatchers.Main) { refresh() }
             }
         }
         viewModelScope.launch {
@@ -185,7 +189,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun pause() {
         connection.pause()
-        sending?.cancel()
         mutable.update { it.copy(pendingAlerts = emptyList()) }
     }
 
@@ -298,7 +301,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 settled(saved)
             }
-            if (saved) flushMessages()
+            if (saved) outbox.requestDelivery()
         }
     }
 
@@ -344,7 +347,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             if (connectionChange) {
                 connection.suspendConnection()
-                sending?.cancelAndJoin()
+                outbox.awaitIdle()
             }
             try {
                 withContext(Dispatchers.IO) { block() }
@@ -577,7 +580,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val saved = committed.await()
             if (saved) refresh()
             if (accounts.session == session) enqueued(saved)
-            if (saved) flushMessages()
+            if (saved) outbox.requestDelivery()
         }
     }
 
@@ -586,7 +589,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         localWrites.trySend {
             withContext(Dispatchers.IO) { accounts.local.retryOutbox(session, id, membershipId) }
             refresh()
-            flushMessages()
+            outbox.requestDelivery()
         }
     }
 
@@ -613,31 +616,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 restored(draft?.takeIf { accounts.session === session && chatDraft(message.conversationId) == it })
             }
         }
-    }
-
-    private fun flushMessages() {
-        if (!connection.state.value.httpReady) return
-        val session = accounts.session ?: return
-        if (sending?.isActive == true) {
-            outboxWake.trySend(Unit)
-            return
-        }
-        sending =
-            viewModelScope.launch {
-                var drained = false
-                try {
-                    withContext(Dispatchers.IO) {
-                        outbox.drain(session, outboxWake) { withContext(Dispatchers.Main) { refresh() } }
-                    }
-                    drained = true
-                } catch (_: IOException) {
-                    // 请求层负责报告当前传输的故障。
-                } finally {
-                    sending = null
-                    refresh()
-                    if (drained && mutable.value.chat.outbox.any { it.status == "pending" }) flushMessages()
-                }
-            }
     }
 
     fun markRead(conversationId: String, seq: Long) = readReceipts.submit(conversationId, seq)

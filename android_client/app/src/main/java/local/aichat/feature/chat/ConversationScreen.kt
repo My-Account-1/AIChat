@@ -235,18 +235,20 @@ internal fun ConversationPage(
     val messages = paging.messages
     val recent = state.chat.messagesByConversation[conversationId].orEmpty()
     val deliveredIds = state.chat.recentDeliveries[conversationId].orEmpty()
-    val echoes = remember(messages, recent, deliveredIds, access, paging.atLatestWindow) {
-        if (!access.canSend || !paging.atLatestWindow || deliveredIds.isEmpty()) emptyList()
+    val deliveries = remember(messages, recent, deliveredIds, access) {
+        if (!access.canSend || deliveredIds.isEmpty()) emptyList()
         else {
             val tail = messages.lastOrNull()?.seq ?: 0
             recent.filter { it.id in deliveredIds && it.seq > tail && access.allows(it.seq) }
         }
     }
-    val outbox =
-        remember(state.chat.outbox, conversationId, access, paging.atLatestWindow) {
-            if (!access.canSend || !paging.atLatestWindow) emptyList()
+    val queued =
+        remember(state.chat.outbox, conversationId, access) {
+            if (!access.canSend) emptyList()
             else state.chat.outbox.filter { it.conversationId == conversationId }
         }
+    val echoes = if (paging.atLatestWindow) deliveries else emptyList()
+    val outbox = if (paging.atLatestWindow) queued else emptyList()
     val displayed = remember(messages, echoes, outbox) { (messages + echoes + outbox).asReversed() }
     val messageIndex =
         remember(displayed) {
@@ -543,6 +545,20 @@ internal fun ConversationPage(
             }
             if (paging.older) item {
                 TextButton(onClick = paging.loadOlder, enabled = !paging.loading) { Text("加载更早消息") }
+            }
+        }
+        if (!paging.atLatestWindow) {
+            val failed = queued.count { it.status == "failed" }
+            val pending = queued.size - failed
+            val delivery = listOfNotNull(
+                "${pending} 条待发送".takeIf { pending > 0 },
+                "${failed} 条发送失败".takeIf { failed > 0 },
+                "${deliveries.size} 条已送达".takeIf { deliveries.isNotEmpty() },
+            ).joinToString(" · ")
+            if (delivery.isNotEmpty()) {
+                TextButton(onClick = paging.latest, enabled = state.connected && !paging.loading) {
+                    Text(delivery)
+                }
             }
         }
         if (paging.newer || offerRead) Row(

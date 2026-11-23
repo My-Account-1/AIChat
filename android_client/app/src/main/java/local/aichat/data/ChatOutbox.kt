@@ -7,10 +7,14 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import org.json.JSONObject
 
@@ -19,10 +23,40 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
     private val local = accounts.local
     private val staging = Any()
     private val preparing = Semaphore(2)
+    private val workers = Semaphore(3)
+    private val delivery = Mutex()
+    private val wake = Channel<Unit>(Channel.CONFLATED)
     private val stagingIds = mutableSetOf<String>()
     private data class Backoff(val failures: Int, val until: Long)
     private val backoff = ConcurrentHashMap<String, Backoff>()
     private var runningSession: Session? = null
+
+    fun requestDelivery() {
+        wake.trySend(Unit)
+    }
+
+    suspend fun awaitIdle() {
+        delivery.withLock { }
+    }
+
+    /** 连接许可变化先结束旧会话的投递，再领取新的会话。 */
+    suspend fun deliverWhen(sessions: Flow<Session?>, changed: suspend () -> Unit) {
+        sessions.collectLatest { session ->
+            if (session == null) return@collectLatest
+            delivery.withLock {
+                while (true) {
+                    try {
+                        drain(session, changed)
+                    } catch (_: IOException) {
+                        // 会话失效或连接降级由请求层通知连接协调器。
+                        delay(1_000L)
+                        continue
+                    }
+                    wake.receive()
+                }
+            }
+        }
+    }
 
     suspend fun enqueueMedia(
         session: Session, conversation: String, membership: String?, kind: String, input: () -> MediaInput,
@@ -47,12 +81,11 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
     }
 
     /** 新会话获得空闲并发位，正在传输的附件仅阻塞本会话。 */
-    suspend fun drain(session: Session, wake: Channel<Unit>, changed: suspend () -> Unit) = coroutineScope {
+    private suspend fun drain(session: Session, changed: suspend () -> Unit) = coroutineScope {
         if (runningSession !== session) {
             backoff.clear()
             runningSession = session
         }
-        val workers = Semaphore(3)
         val active = mutableSetOf<String>()
         val finished = Channel<String>(Channel.UNLIMITED)
         while (true) {
@@ -115,7 +148,9 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
             accounts.commit(session) { local.outboxStatus(session, message.id, "failed") }
             backoff.remove(conversation)
         } catch (error: IOException) {
-            if (error.connectionFailure()) throw error
+            if (error is SessionChanged || error is DeviceCredentialLost || error is ConnectionConfiguration ||
+                error is ApiException && (error.status == 401 || error.code == "device_time")
+            ) throw error
             if (error is ApiException && error.status !in 500..599 && error.status !in listOf(408, 425, 429)) {
                 accounts.commit(session) { local.outboxStatus(session, message.id, "failed") }
                 backoff.remove(conversation)
