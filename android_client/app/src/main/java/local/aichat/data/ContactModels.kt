@@ -30,6 +30,7 @@ data class HumanContact(
     val id get() = peer.id
     val displayName get() = remark.ifBlank { peer.nickname }
     val state get() = if (!active) "removed" else if (stopped) "inactive" else "active"
+    internal val historyAccess get() = HistoryAccess(state, generation = friendshipId).takeIf { visible }
 
     fun matchesName(term: String): Boolean =
         displayName.contains(term, ignoreCase = true) ||

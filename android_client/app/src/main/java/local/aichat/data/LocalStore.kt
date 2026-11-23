@@ -548,16 +548,27 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
 
     /** 历史响应写入时读取当前持久化的会话范围。 */
     internal fun historyScope(session: Session, id: String): HistoryAccess? {
-        val summary = entity(session, "conversation", id) ?: return null
-        if (summary.getString("type") == "shared") {
-            val group = entity(session, "shared_group", id) ?: return null
+        entity(session, "shared_group", id)?.let { group ->
             return HistoryAccess(
                 state = group.getString("state"),
                 generation = group.getString("membership_id"),
                 cutoff = if (group.isNull("cutoff")) null else group.getLong("cutoff"),
             )
         }
-        return HistoryAccess(summary.getString("state"), summary.optionalString("membership_id"))
+        entity(session, "group", id)?.let { group ->
+            return group.getString("state").takeUnless { it == "dissolved" }?.let(::HistoryAccess)
+        }
+        val summary = entity(session, "conversation", id) ?: return null
+        if (summary.getString("type") == "private") {
+            return entity(session, "role", summary.getString("role_id"))?.getString("state")
+                ?.takeUnless { it == "revoked" }?.let(::HistoryAccess)
+        }
+        if (summary.getString("type") != "human") return null
+        return readableDatabase.rawQuery(
+            """SELECT payload FROM entities WHERE server_id = ? AND account_id = ? AND kind = 'contact'
+               AND json_extract(payload, '$.conversation_id') = ? LIMIT 1""",
+            arrayOf(session.serverId, session.accountId, id),
+        ).use { row -> if (row.moveToFirst()) HumanContact.from(JSONObject(row.getString(0))).historyAccess else null }
     }
 
     private fun trimTimeline(session: Session, conversationId: String) {

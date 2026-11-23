@@ -160,8 +160,9 @@ data class ChatData(
             for (group in groups.filter { it.state != "dissolved" }) {
                 put(group.id, HistoryAccess(state = group.state))
             }
-            for (contact in contacts.filter { it.visible }) {
-                contact.conversationId?.let { put(it, HistoryAccess(state = contact.state, generation = contact.friendshipId)) }
+            for (contact in contacts) {
+                val conversation = contact.conversationId ?: continue
+                contact.historyAccess?.let { put(conversation, it) }
             }
             for (group in sharedGroups) {
                 put(group.id, HistoryAccess(state = group.state, generation = group.membershipId, cutoff = group.cutoff))
