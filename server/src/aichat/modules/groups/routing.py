@@ -5,7 +5,7 @@ import time
 from dataclasses import dataclass
 from uuid import uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from aichat.config import GroupOptions
@@ -14,7 +14,7 @@ from aichat.modules.groups.inputs import DIRECT, EXPLICIT_ONLY, inbox
 from aichat.modules.groups.relations import members
 from aichat.storage.database import Database
 from aichat.storage.groups import GroupInput, GroupMember, GroupRoom
-from aichat.storage.tables import OPEN_REPLY_STATES, Message, ReplyTask, Role
+from aichat.storage.tables import OPEN_REPLY_STATES, Message, ReplyRound, ReplyTask, Role
 
 
 def ensure_group_task(*, session: Session, group_id: str, role_id: str) -> None:
@@ -54,6 +54,17 @@ class Events:
         return role.id in self.targets[row.id] and (allow_direct or row.sender_id == role.account_id)
 
 
+def _usable(
+    *, rows: list[Message], room: GroupRoom, member: GroupMember, recent_human: bool,
+) -> list[Message]:
+    allow_role_input = not room.shared or recent_human or (room.allow_autonomy and member.allow_autonomy)
+    return [
+        row for row in rows
+        if row.seq > member.joined_after and row.sender_id != member.role_id
+        and (allow_role_input or row.sender_kind == 'user')
+    ]
+
+
 class GroupRouter:
     """按组建批，仅为当前成员登记每个角色的处理机会。"""
 
@@ -85,15 +96,21 @@ class GroupRouter:
         )
         eligible = []
         activity_after = session.get(entity = GroupRoom, ident = group_id).activity_after_seq
-        origins = dict(session.execute(statement = select(ReplyTask.id, ReplyTask.autonomous).where(
-            ReplyTask.id.in_({row.task_id for row in rows if row.task_id is not None}),
-        )).all())
+        autonomous = set(session.scalars(statement = select(Message.id)
+            .join(ReplyRound, and_(
+                ReplyRound.task_id == Message.task_id,
+                ReplyRound.generation == Message.generation,
+            ))
+            .where(
+                Message.id.in_([row.id for row in rows if row.task_id is not None]),
+                ReplyRound.context['autonomous_scene'].as_string() == 'group',
+            )))
         for row in rows:
             if row.sender_kind == 'user':
                 last_user = row.received_at
                 eligible.append(row)
             elif row.seq > activity_after and (targets[row.id] or (row.task_id and (
-                origins[row.task_id] or last_user is None
+                row.id in autonomous or last_user is None
                 or row.received_at - last_user > self.options.participation_seconds
             ))):
                 eligible.append(row)
@@ -126,18 +143,31 @@ class GroupRouter:
             return self._deadline(rows = batch) if batch else 0
 
     def interrupted(
-        self, *, session: Session, group_id: str, role_id: str, after: int, seen: set[str],
+        self, *, session: Session, group_id: str, role_id: str, after: int,
+        seen: set[str], opening: bool,
     ) -> bool:
         """只由指向该角色的真实关系中断当前生成轮次。"""
         events = self._events(session = session, group_id = group_id, after = after, limit = None)
         role = session.get(entity = Role, ident = role_id)
         member = session.get(entity = GroupMember, ident = (group_id, role_id))
+        room = session.get(entity = GroupRoom, ident = group_id)
+        usable = _usable(
+            rows = events.eligible,
+            member = member,
+            room = room,
+            recent_human = room.shared and self._recent_human(session = session, room = room, now = time.time()),
+        )
         return any(
             row.id not in seen
-            and row.sender_id != role_id
-            and events.points_to(row = row, role = role, allow_direct = member.allow_direct)
-            for row in events.eligible
+            and (opening or events.points_to(row = row, role = role, allow_direct = member.allow_direct))
+            for row in usable
         )
+
+    def _recent_human(self, *, session: Session, room: GroupRoom, now: float) -> bool:
+        return session.scalar(statement = select(Message.id).where(
+            Message.conversation_id == room.id, Message.sender_kind == 'user',
+            Message.received_at > now - self.options.participation_seconds,
+        ).limit(1)) is not None
 
     def route_due(self) -> None:
         with self.database.session() as session:
@@ -173,10 +203,7 @@ class GroupRouter:
             now = time.time()
             if now < self._deadline(rows = batch):
                 return
-            recent_human = room.shared and session.scalar(statement = select(Message.id).where(
-                Message.conversation_id == group_id, Message.sender_kind == 'user',
-                Message.received_at > now - self.options.participation_seconds,
-            ).limit(1)) is not None
+            recent_human = room.shared and self._recent_human(session = session, room = room, now = now)
             assigned = set()
             peripherals = []
             participants = []
@@ -189,13 +216,9 @@ class GroupRouter:
                 )
             )
             for member, role in members(session = session, group_id = room.id):
-                usable = [
-                    row
-                    for row in batch
-                    if row.seq > member.joined_after and row.sender_id != role.id
-                ]
-                if room.shared and not recent_human and not (room.allow_autonomy and member.allow_autonomy):
-                    usable = [row for row in usable if row.sender_kind == 'user']
+                usable = _usable(
+                    rows = batch, room = room, member = member, recent_human = recent_human,
+                )
                 explicit = [
                     row for row in usable
                     if events.points_to(row = row, role = role, allow_direct = member.allow_direct)

@@ -245,15 +245,6 @@ class ReplyRound(Base):
     published: Mapped[int] = mapped_column(default = 0)
 
 
-class TaskInput(Base):
-    """记录实际进入每轮输入的原始消息。"""
-
-    __tablename__ = 'task_inputs'
-    task_id: Mapped[str] = mapped_column(ForeignKey('reply_tasks.id'), primary_key = True)
-    generation: Mapped[int] = mapped_column(primary_key = True)
-    message_id: Mapped[str] = mapped_column(primary_key = True)
-
-
 class ModelCall(Base):
     """保存原始调用、用量与计费时价格，重启中的在途结果可标记不确定。"""
 

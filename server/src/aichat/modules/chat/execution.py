@@ -9,7 +9,7 @@ from aichat.adapters.chat_completions import ModelFailure
 from aichat.adapters.credentials import CredentialFailure
 from aichat.adapters.request_scope import ReplyScopeChanged, guard_requests
 from aichat.config import Settings
-from aichat.modules.chat.tasks import ReplyStore
+from aichat.modules.chat.tasks import ReplyStore, autonomous_scene
 from aichat.modules.chat.replies import ReplyEngine
 from aichat.modules.moments.activities import MomentActivity
 from aichat.modules.schemas import DirectedBubble
@@ -108,14 +108,6 @@ class ReplyWorker:
         generation = None
         priority_after = None
 
-        def autonomous_scene() -> str | None:
-            input_ids = set(billing_context['input_ids'])
-            human_input = any(
-                message['id'] in input_ids and message['sender_kind'] == 'user'
-                for message in billing_context['messages']
-            )
-            return task.scene if task.autonomous and not human_input else None
-
         try:
             while self.store.permitted(task_id = task_id):
                 context = self.store.context(task_id = task_id, priority_after = priority_after)
@@ -129,7 +121,7 @@ class ReplyWorker:
                     check = lambda session, round_number = generation: self.store.check_request(
                         session = session, task_id = task_id, generation = round_number,
                     ),
-                    autonomous_scene = autonomous_scene,
+                    autonomous_scene = lambda: autonomous_scene(task = task, context = billing_context),
                 ):
                     prepared = context
                     preparation = await self.engine.prepare(

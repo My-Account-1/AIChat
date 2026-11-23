@@ -35,8 +35,17 @@ from aichat.storage.tables import (
     ReplyTask,
     Role,
     RoleName,
-    TaskInput,
 )
+
+
+def autonomous_scene(*, task: ReplyTask, context: dict) -> str | None:
+    """以实际进入当前阶段的输入区分真人回复与自主交流。"""
+    input_ids = set(context['input_ids'])
+    human_input = any(
+        message['id'] in input_ids and message['sender_kind'] == 'user'
+        for message in context['messages']
+    )
+    return task.scene if task.autonomous and not human_input else None
 
 
 def estimate_tokens(*, text: str) -> int:
@@ -334,12 +343,6 @@ class ReplyStore:
             session.add(
                 instance = ReplyRound(task_id = task_id, generation = task.generation, context = context)
             )
-            for message_id in context['input_ids']:
-                session.add(
-                    instance = TaskInput(
-                        task_id = task_id, generation = task.generation, message_id = message_id
-                    )
-                )
             return task.generation
 
     def save_preparation(self, *, task_id: str, generation: int, preparation: str) -> None:
@@ -357,13 +360,10 @@ class ReplyStore:
             task.input_until = context['input_until']
             task.observed_until = context['observed_until']
             record = session.get(entity = ReplyRound, ident = (task_id, generation))
-            record.context = context | {'routed_until': record.context['routed_until']}
-            for message_id in context['input_ids']:
-                session.merge(
-                    instance = TaskInput(
-                        task_id = task_id, generation = generation, message_id = message_id
-                    )
-                )
+            record.context = context | {
+                'routed_until': record.context['routed_until'],
+                'autonomous_scene': autonomous_scene(task = task, context = context),
+            }
             return True
 
     def save_reply(self, *, task_id: str, generation: int, reply: dict) -> None:
@@ -385,15 +385,8 @@ class ReplyStore:
                 role_id = task.role_id,
                 after = round_record.context['routed_until'],
                 seen = {message['id'] for message in round_record.context['messages']},
+                opening = self.activity.searching(session = session, task = task),
             )
-            if not interrupted and self.activity.searching(session = session, task = task):
-                interrupted = session.scalar(
-                    statement = select(Message.id).where(
-                        Message.conversation_id == room.id,
-                        Message.seq > task.observed_until,
-                        Message.sender_id != task.role_id,
-                    ).limit(1),
-                ) is not None
         else:
             interrupted = (
                 session.scalar(
@@ -512,11 +505,33 @@ class ReplyStore:
                 include_notes = room is None or not room.shared,
             )
             self.activity.published(session = session, task = task)
-            round_record = session.get(entity = ReplyRound, ident = (task_id, generation))
             round_record.published = max(round_record.published, index + 1)
+            self._consume_inputs(session = session, task = task, room = room, round_record = round_record)
             task.protect_first = False
             self.chat.emit_conversation(session = session, conversation_id = task.conversation_id)
             return 'published'
+
+    @staticmethod
+    def _consume_inputs(
+        *, session: Session, task: ReplyTask, room: GroupRoom | None, round_record: ReplyRound,
+    ) -> None:
+        """发布或完成该轮时结算实际采用的输入，后续重组可以读取原文但不会再次领取。"""
+        input_ids = round_record.context['input_ids']
+        if room:
+            statement = update(GroupInput).where(
+                GroupInput.group_id == room.id,
+                GroupInput.role_id == task.role_id,
+                GroupInput.message_id.in_(input_ids),
+                GroupInput.handled_by.is_(None),
+            )
+        else:
+            statement = update(Message).where(
+                Message.conversation_id == task.conversation_id,
+                Message.sender_kind == 'user',
+                Message.id.in_(input_ids),
+                Message.handled_by.is_(None),
+            )
+        session.execute(statement = statement.values(handled_by = task.id))
 
     def complete(self, *, task_id: str, generation: int, decision: dict) -> None:
         with self.database.session(write = True) as session:
@@ -527,17 +542,8 @@ class ReplyStore:
                 statement = select(Message.id).where(Message.task_id == task.id).limit(1),
             ) is not None
             room = session.get(entity = GroupRoom, ident = task.conversation_id)
+            self._consume_inputs(session = session, task = task, room = room, round_record = round_record)
             if room:
-                session.execute(
-                    statement = update(GroupInput)
-                    .where(
-                        GroupInput.group_id == room.id,
-                        GroupInput.role_id == task.role_id,
-                        GroupInput.message_id.in_(round_record.context['input_ids']),
-                        GroupInput.handled_by.is_(None),
-                    )
-                    .values(handled_by = task_id)
-                )
                 member = session.get(entity = GroupMember, ident = (room.id, task.role_id))
                 if member.failed_task_id is not None:
                     member.failed_task_id = None
@@ -552,16 +558,6 @@ class ReplyStore:
                 if conversation.failed_task_id is not None:
                     conversation.failed_task_id = None
                     self.chat.emit_conversation(session = session, conversation_id = conversation.id)
-                session.execute(
-                    statement = update(Message)
-                    .where(
-                        Message.conversation_id == task.conversation_id,
-                        Message.sender_kind == 'user',
-                        Message.id.in_(round_record.context['input_ids']),
-                        Message.handled_by.is_(None),
-                    )
-                    .values(handled_by = task_id)
-                )
                 remaining = pending_messages(conversation_id = task.conversation_id)
             pending = session.scalar(statement = remaining.limit(1))
             self.activity.finish(

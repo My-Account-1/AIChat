@@ -324,9 +324,8 @@ class ActivitySchedule:
                         GroupInput.handled_by.is_(None),
                     ).limit(1))
                     pending.wake_id = None
-                    if group_input is not None:
-                        continue
-                    pending.status = 'paused'
+                    if group_input is None:
+                        pending.status = 'paused'
                     session.flush()
                 role_id = wake.role_id if wake.role_id else self._probe(
                     session = session, wake = wake, now = now, unavailable = unavailable,
@@ -370,7 +369,7 @@ class ActivitySchedule:
                 if self.billing.limits(session = session, account_id = owner).group
             ]
             random.shuffle(roles)
-            candidates = sorted(roles, key = lambda role_id: role_id in unavailable)[:self.options.group_candidates]
+            candidates = roles
         busy = []
         while candidates:
             member = session.get(entity = GroupMember, ident = (room.id, candidates[0]))
@@ -446,8 +445,8 @@ class ActivitySchedule:
             task.scene = scene
             return True
         if task.config_snapshot is not None:
-            task.claim_after = task.activity_after
-            return task.activity_after <= now
+            task.claim_after = task.activity_after if task.autonomous else 0
+            return task.claim_after <= now
         if wake and wake.status != 'scheduled':
             task.wake_id = None
             wake = None
@@ -467,14 +466,16 @@ class ActivitySchedule:
         kind = wake.decision['kind'] if wake else ''
         if wake and room and kind == 'group_default':
             seq, _ = self._group_last(session = session, group_id = room.id)
-            # 重启时尚未领取的过期探测重新等待当前周期。
-            if 'after' not in wake.decision:
-                task.status = 'paused'
-                return False
-            if seq != wake.decision['after']:
-                self._reset_group(wake = wake, now = now)
-                task.status = 'paused'
-                return False
+            after = wake.decision.get('after')
+            if seq != after:
+                if after is not None:
+                    self._reset_group(wake = wake, now = now)
+                task.wake_id = None
+                if not inputs:
+                    task.status = 'paused'
+                    return False
+                wake = None
+                kind = ''
         if not room:
             unanswered = self._unanswered(session = session, conversation_id = task.conversation_id)
             setting = 'unanswered_followup' if unanswered and kind in ('continue', 'wait') else 'proactive_private'
@@ -563,17 +564,22 @@ class ActivitySchedule:
         self, *, wake: Appointment, now: float, spoke: bool, deferred: float | None = None,
     ) -> None:
         remaining = wake.decision['candidates'][1:]
+        attempts_left = wake.decision.get('attempts_left', self.options.group_candidates) - 1
         deferred_times = wake.decision.get('candidate_ready_at', {})
         if deferred is not None and math.isfinite(deferred):
             deferred_times = deferred_times | {wake.decision['candidates'][0]: deferred}
-        if spoke or not remaining:
+        if spoke or not remaining or not attempts_left:
             self._reset_group(wake = wake, now = now)
             if not spoke:
                 future = [time for time in deferred_times.values() if time > now]
                 if future:
                     wake.due_at = min(wake.due_at, min(future))
         else:
-            wake.decision = wake.decision | {'candidates': remaining, 'candidate_ready_at': deferred_times}
+            wake.decision = wake.decision | {
+                'candidates': remaining,
+                'attempts_left': attempts_left,
+                'candidate_ready_at': deferred_times,
+            }
 
     def finish(
         self, *, session: Session, task: ReplyTask, decision: dict | None, spoke: bool, pending: bool,
