@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from sqlalchemy import delete, func, select, tuple_
+from sqlalchemy import delete, func, or_, select, tuple_
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
@@ -84,14 +84,42 @@ class SyncLog:
                 'has_more': len(rows) > self.page_size,
             }
 
-    def snapshot(self, *, account_id: str) -> dict:
+    def snapshot(self, *, account_id: str, recover_unread: bool = False) -> dict:
         """当前资料和增量游标共享一个读取事务，历史正文单独分页。"""
         with self.database.session() as session:
             cursor = self._latest(session = session, account_id = account_id)
-            rows = session.scalars(statement = select(SyncProjection).where(
+            rows = list(session.scalars(statement = select(SyncProjection).where(
                 SyncProjection.account_id == account_id,
-            ).order_by(SyncProjection.seq))
-            return {'events': [self._value(row) for row in rows], 'cursor': cursor, 'has_more': False}
+            ).order_by(SyncProjection.seq)))
+            recent = self._recent_unread(session = session, account_id = account_id, rows = rows) if recover_unread else []
+            return {'events': [self._value(row) for row in rows], 'cursor': cursor, 'has_more': False, 'recent_unread': recent}
+
+    def _recent_unread(self, *, session: Session, account_id: str, rows: list[SyncProjection]) -> list[dict]:
+        """过期游标按会话保留一条仍可访问的未读消息，用于恢复通知。"""
+        from aichat.modules.chat.access import visible_records
+
+        unread = sorted(
+            (row.payload for row in rows if row.kind == SyncKind.CONVERSATION
+             and row.payload['state'] == 'active' and row.payload['unread'] > 0),
+            key = lambda value: value['last_seq'], reverse = True,
+        )[:32]
+        if not unread:
+            return []
+        eligible = select(
+            Message.id,
+            func.row_number().over(partition_by = Message.conversation_id, order_by = Message.seq.desc()).label('rank'),
+        ).where(
+            Message.sender_id != account_id,
+            visible_records(account_id = account_id, message_seq = Message.seq),
+            or_(*(
+                (Message.conversation_id == value['id']) & (Message.seq > value['read_seq'])
+                for value in unread
+            )),
+        ).subquery()
+        picked = session.execute(statement = select(Message, Conversation.kind).join(
+            eligible, eligible.c.id == Message.id,
+        ).join(Conversation, Conversation.id == Message.conversation_id).where(eligible.c.rank == 1)).all()
+        return list(self._message_values(session = session, allowed = picked).values())
 
     @staticmethod
     def _value(row: SyncProjection | SyncEvent) -> dict:
@@ -99,8 +127,7 @@ class SyncLog:
         return {key: getattr(row, key) for key in fields}
 
     def _page(self, *, session: Session, account_id: str, selected: list[SyncEvent]) -> list[dict]:
-        from aichat.modules.chat.access import exposes_media_notes, visible_records
-        from aichat.modules.chat.messages import message_payloads
+        from aichat.modules.chat.access import visible_records
 
         selected_kinds = [(row, SyncKind(row.kind)) for row in selected]
         messages = {row.entity_id for row, kind in selected_kinds if kind is SyncKind.MESSAGE}
@@ -112,13 +139,7 @@ class SyncLog:
                 Message.id.in_(messages),
                 visible_records(account_id = account_id, message_seq = Message.seq),
             )).all()
-            for personal in (False, True):
-                rows = [message for message, kind in allowed
-                        if exposes_media_notes(kind) == personal]
-                if rows:
-                    records.update((value['id'], value) for value in message_payloads(
-                        session = session, rows = rows, include_notes = personal,
-                    ))
+            records = self._message_values(session = session, allowed = allowed)
         latest = {
             (kind.family, row.entity_id): row.seq
             for row, kind in selected_kinds if kind.replays_current
@@ -143,6 +164,20 @@ class SyncLog:
             else:
                 result.append(self._value(row))
         return result
+
+    @staticmethod
+    def _message_values(*, session: Session, allowed) -> dict[str, dict]:
+        from aichat.modules.chat.access import exposes_media_notes
+        from aichat.modules.chat.messages import message_payloads
+
+        records = {}
+        for personal in (False, True):
+            rows = [message for message, kind in allowed if exposes_media_notes(kind) == personal]
+            if rows:
+                records.update((value['id'], value) for value in message_payloads(
+                    session = session, rows = rows, include_notes = personal,
+                ))
+        return records
 
     def prune(self, *, cutoff: datetime) -> int:
         """批量截断过期事件并记录各账号恢复起点。"""

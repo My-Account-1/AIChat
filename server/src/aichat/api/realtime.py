@@ -31,6 +31,7 @@ class SyncPageView(BaseModel):
     events: list[SyncEventView]
     cursor: int
     has_more: bool
+    recent_unread: list[dict[str, JsonValue]] = []
 
 
 class LiveNotice(BaseModel):
@@ -45,8 +46,8 @@ router = APIRouter(prefix = '/v1')
 
 
 @router.get('/snapshot', response_model = SyncPageView)
-def snapshot(account_id: CurrentAccount, service: ApiServices):
-    return service.sync.snapshot(account_id = account_id)
+def snapshot(account_id: CurrentAccount, service: ApiServices, recover_unread: bool = False):
+    return service.sync.snapshot(account_id = account_id, recover_unread = recover_unread)
 
 
 @router.get('/sync', response_model = SyncPageView)

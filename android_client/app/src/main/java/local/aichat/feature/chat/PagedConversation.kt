@@ -15,6 +15,8 @@ internal data class ChatPaging(
     val messages: List<ChatMessage>,
     val older: Boolean,
     val newer: Boolean,
+    val canLoadNewer: Boolean,
+    val canOpenLatest: Boolean,
     val canReadToTail: Boolean,
     val atLatestWindow: Boolean,
     val anchorSettled: Boolean,
@@ -63,9 +65,25 @@ private fun ConversationWindow(
     var failed by remember { mutableStateOf(Load.Initial) }
     val scope = rememberCoroutineScope()
     val summary = state.chat.conversations.firstOrNull { it.id == target.id }
+    var cachedOlder by remember { mutableStateOf<MessageWindow?>(null) }
+    var cachedNewer by remember { mutableStateOf<MessageWindow?>(null) }
+    var cachedLatest by remember { mutableStateOf<MessageWindow?>(null) }
 
     suspend fun read(direction: Load) {
         if (loading) return
+        if (!connection.httpReady) {
+            val cached = when (direction) {
+                Load.Initial -> model.cachedChatHead(target.id, historyScope, restoreId)
+                Load.Older -> cachedOlder
+                Load.Newer -> cachedNewer
+            }
+            if (cached != null) {
+                window = cached
+                loaded = true
+                error = "已显示本机记录"
+            }
+            return
+        }
         loading = true
         error = null
         val current = window
@@ -120,6 +138,17 @@ private fun ConversationWindow(
     }
 
     val current = window
+    LaunchedEffect(state.connected, current?.messages?.firstOrNull()?.seq, current?.messages?.lastOrNull()?.seq) {
+        if (!state.connected) {
+            cachedOlder = current?.messages?.firstOrNull()?.seq?.let {
+                model.cachedChatNeighbor(target.id, historyScope, it, newer = false)
+            }
+            cachedNewer = current?.messages?.lastOrNull()?.seq?.let {
+                model.cachedChatNeighbor(target.id, historyScope, it, newer = true)
+            }
+            cachedLatest = model.cachedChatHead(target.id, historyScope, anchor = null)
+        }
+    }
     val live = state.chat.messagesByConversation[target.id].orEmpty().filter { historyScope.allows(it.seq) }
     val knownTail = maxOf(current?.latestSeq ?: 0, summary?.lastSeq ?: 0, live.lastOrNull()?.seq ?: 0)
     val loadedTail = current?.messages?.lastOrNull()?.seq ?: 0
@@ -149,16 +178,24 @@ private fun ConversationWindow(
         memberProfile = memberProfile,
         paging = ChatPaging(
             messages = rows,
-            older = state.connected && current?.older == true,
+            older = if (state.connected) current?.older == true else cachedOlder != null,
             newer = current != null && newer,
+            canLoadNewer = state.connected || cachedNewer != null,
+            canOpenLatest = state.connected || cachedLatest?.messages?.lastOrNull()?.seq?.let { it > loadedTail } == true,
             canReadToTail = canReadToTail,
-            atLatestWindow = current?.newer != true,
+            atLatestWindow = !newer,
             anchorSettled = loaded || (!connection.httpReady && !loading && error != null),
             loading = loading,
             error = error,
             loadOlder = { scope.launch { read(Load.Older) } },
             loadNewer = { scope.launch { read(Load.Newer) } },
-            latest = latest,
+            latest = {
+                if (connection.httpReady) latest()
+                else cachedLatest?.let {
+                    window = it
+                    loaded = true
+                }
+            },
             retry = { scope.launch { read(failed) } },
             locate = locate,
             capturePosition = { id, offset ->

@@ -180,6 +180,7 @@ internal fun SearchPage(
             value = emptyList()
         } else {
             value = null
+            delay(250)
             val sources = if (conversationId == null) index.messagesByConversation.values
             else listOf(index.messagesByConversation[conversationId].orEmpty())
             val cached = model.cachedSearchMessages(conversationId, index.historyScopes)

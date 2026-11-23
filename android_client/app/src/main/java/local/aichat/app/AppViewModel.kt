@@ -794,6 +794,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun cachedChatHead(id: String, scope: HistoryAccess, anchor: String?): MessageWindow? =
         withContext(Dispatchers.IO) { history.cachedHead(id, scope, anchor) }
 
+    internal suspend fun cachedChatNeighbor(id: String, scope: HistoryAccess, edge: Long, newer: Boolean) =
+        withContext(Dispatchers.IO) { history.cachedWindow(id, scope, edge, newer) }
+
     suspend fun cachedSearchMessages(id: String?, scopes: Map<String, HistoryAccess>): List<ChatMessage> =
         withContext(Dispatchers.IO) { history.cachedSearch(id, scopes) }
 

@@ -16,6 +16,7 @@ internal data class SyncPage(
     val events: List<SyncItem>,
     val cursor: Long,
     @SerialName("has_more") val hasMore: Boolean,
+    @SerialName("recent_unread") val recentUnread: List<JsonObject> = emptyList(),
 ) {
     companion object {
         fun from(value: JSONObject): SyncPage = try {

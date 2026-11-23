@@ -556,7 +556,7 @@ internal fun ConversationPage(
                 "${deliveries.size} 条已送达".takeIf { deliveries.isNotEmpty() },
             ).joinToString(" · ")
             if (delivery.isNotEmpty()) {
-                TextButton(onClick = paging.latest, enabled = state.connected && !paging.loading) {
+                TextButton(onClick = paging.latest, enabled = paging.canOpenLatest && !paging.loading) {
                     Text(delivery)
                 }
             }
@@ -566,10 +566,10 @@ internal fun ConversationPage(
             horizontalArrangement = Arrangement.End,
         ) {
             if (paging.newer) {
-                TextButton(enabled = state.connected && !paging.loading, onClick = paging.loadNewer) {
+                TextButton(enabled = paging.canLoadNewer && !paging.loading, onClick = paging.loadNewer) {
                     Text("较新记录")
                 }
-                TextButton(enabled = state.connected && !paging.loading, onClick = paging.latest) {
+                TextButton(enabled = paging.canOpenLatest && !paging.loading, onClick = paging.latest) {
                     Text("回到最新")
                 }
             } else {

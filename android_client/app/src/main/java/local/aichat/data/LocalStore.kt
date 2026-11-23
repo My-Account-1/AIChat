@@ -291,6 +291,29 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         buildList { while (rows.moveToNext()) add(ChatMessage.from(JSONObject(rows.getString(0)))) }.asReversed()
     }
 
+    /** 批量扫描当前分区，以会话截止位过滤后再解码消息。 */
+    internal fun searchTimeline(
+        session: Session,
+        conversationId: String?,
+        scopes: Map<String, HistoryAccess>,
+    ): List<ChatMessage> {
+        val scope = if (conversationId == null) "" else " AND conversation_id = ?"
+        val arguments = listOfNotNull(session.serverId, session.accountId, conversationId).toTypedArray()
+        return readableDatabase.rawQuery(
+            """SELECT conversation_id, message_seq, payload FROM entities
+               WHERE server_id = ? AND account_id = ? AND kind = 'message'$scope""",
+            arguments,
+        ).use { rows ->
+            buildList {
+                while (rows.moveToNext()) {
+                    if (scopes[rows.getString(0)]?.allows(rows.getLong(1)) == true) {
+                        add(ChatMessage.from(JSONObject(rows.getString(2))))
+                    }
+                }
+            }
+        }
+    }
+
     fun saveDraft(session: Session, conversationId: String, draft: ChatDraft) {
         val db = writableDatabase
         db.beginTransaction()
@@ -535,7 +558,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             val account = arrayOf(session.serverId, session.accountId)
             if (replace) {
                 db.delete("entities", """server_id = ? AND account_id = ?
-                    AND kind NOT IN ('defaults', 'activity_limits')""", account)
+                    AND kind NOT IN ('defaults', 'activity_limits', 'message', 'chat_window')""", account)
                 db.execSQL("UPDATE accounts SET snapshot = snapshot + 1 WHERE server_id = ? AND account_id = ?", account)
             }
             val appliedThrough = if (replace) 0 else cursor(session)
@@ -578,6 +601,24 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                         }
                     }
                 }
+            }
+            if (replace) {
+                db.execSQL(
+                    """DELETE FROM entities WHERE server_id = ? AND account_id = ?
+                       AND kind IN ('message', 'chat_window')
+                       AND CASE WHEN kind = 'message' THEN conversation_id ELSE id END NOT IN (
+                           SELECT id FROM entities WHERE server_id = ? AND account_id = ?
+                           AND kind = 'conversation' AND payload IS NOT NULL
+                       )""",
+                    account + account,
+                )
+            }
+            for (recent in page.recentUnread) {
+                val message = JSONObject(recent.toString())
+                val id = message.getString("id")
+                saveEntity(session, "message", id, message)
+                clearOutbox(session, id)
+                timelines.add(message.getString("conversation_id"))
             }
             for (conversationId in timelines) trimTimeline(session, conversationId)
             db.update(

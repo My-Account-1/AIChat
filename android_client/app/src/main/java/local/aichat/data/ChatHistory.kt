@@ -43,38 +43,73 @@ private fun JSONObject.historyMessages(): List<ChatMessage> {
 internal class ChatHistory(private val accounts: AccountRepository) {
     fun cachedSearch(id: String?, scopes: Map<String, HistoryAccess>): List<ChatMessage> {
         val session = accounts.session ?: return emptyList()
-        val pages = accounts.local.historyWindows(session, id).toMap()
-        return scopes.entries.asSequence().filter { (conversation, _) -> id == null || id == conversation }
-            .flatMap { (conversation, access) ->
-                val saved = cachedPages(pages[conversation], access).flatMap { it.historyMessages() }
-                val synced = accounts.local.recentMessages(session, conversation, access.cutoff, limit = 160)
-                (synced + saved).asSequence().filter { access.allows(it.seq) }
-            }.distinctBy(ChatMessage::id).toList()
+        val synced = accounts.local.searchTimeline(session, id, scopes)
+        val saved = accounts.local.historyWindows(session, id).asSequence().flatMap { (conversation, value) ->
+            val access = scopes[conversation] ?: return@flatMap emptySequence()
+            cachedPages(value, access).asSequence().flatMap { it.historyMessages().asSequence() }
+                .filter { access.allows(it.seq) }
+        }
+        return (synced.asSequence() + saved).distinctBy(ChatMessage::id).toList()
     }
 
-    fun cachedHead(id: String, access: HistoryAccess, anchor: String?): MessageWindow? {
-        val session = accounts.session ?: return null
-        val pages = cachedPages(accounts.local.entity(session, "chat_window", id), access)
-        val recent = accounts.local.recentMessages(session, id, access.cutoff, limit = if (anchor == null) 40 else 160)
-        fun recentWindow(rows: List<ChatMessage>): MessageWindow? = rows.lastOrNull()?.let {
-            MessageWindow(messages = rows, older = true, newer = false, latestSeq = it.seq, confirmed = false)
+    private data class CachedPage(val key: String, val window: MessageWindow) {
+        val first get() = window.messages.first().seq
+        val last get() = window.messages.last().seq
+    }
+
+    fun cachedHead(id: String, access: HistoryAccess, anchor: String?): MessageWindow? =
+        cachedWindows(id, access).let { windows ->
+            if (anchor == null) windows.maxWithOrNull(compareBy<MessageWindow> { it.messages.last().seq }.thenBy { it.confirmed })
+            else windows.filter { window -> window.messages.any { it.id == anchor } }
+                .maxWithOrNull(compareBy<MessageWindow> { it.confirmed }.thenBy { it.messages.size })
+                ?: windows.maxByOrNull { it.messages.last().seq }
         }
-        if (anchor != null) {
-            pages.firstOrNull { it.historyMessages().any { row -> row.id == anchor } }?.let {
-                return MessageWindow.from(it)
-            }
-            recent.firstOrNull { it.id == anchor }?.let { match ->
-                return recentWindow(listOf(match))?.copy(latestSeq = recent.last().seq)
+
+    fun cachedWindow(id: String, access: HistoryAccess, edge: Long, newer: Boolean): MessageWindow? =
+        cachedWindows(id, access).asSequence().filter { window ->
+            if (newer) window.messages.last().seq > edge else window.messages.first().seq < edge
+        }.sortedBy { window ->
+            if (newer) window.messages.first { it.seq > edge }.seq
+            else -window.messages.last { it.seq < edge }.seq
+        }.firstOrNull()
+
+    private fun cachedWindows(id: String, access: HistoryAccess): List<MessageWindow> {
+        val session = accounts.session ?: return emptyList()
+        val pages = cachedPages(accounts.local.entity(session, "chat_window", id), access).mapNotNull { value ->
+            val page = MessageWindow.from(value)
+            val rows = page.messages.filter { access.allows(it.seq) }
+            if (rows.isEmpty()) null else CachedPage(
+                value.getString("key"),
+                page.copy(messages = rows, latestSeq = minOf(page.latestSeq, access.cutoff ?: Long.MAX_VALUE)),
+            )
+        }.sortedBy(CachedPage::first)
+        val recent = accounts.local.recentMessages(session, id, access.cutoff, limit = 160)
+        val tail = maxOf(pages.maxOfOrNull { it.window.latestSeq } ?: 0, recent.lastOrNull()?.seq ?: 0)
+        val groups = mutableListOf<List<CachedPage>>()
+        for (page in pages) {
+            val group = groups.lastOrNull()
+            if (group != null && group.any { previous ->
+                previous.last >= page.first || page.key == "&after=${previous.last}" || previous.key == "&before=${page.first}"
+            }) {
+                groups[groups.lastIndex] = group + page
+            } else {
+                groups.add(listOf(page))
             }
         }
-        val head = pages.firstOrNull { it.optBoolean("head") }?.let(MessageWindow::from)
-        if (head == null) return recentWindow(recent)
-        val newest = recent.lastOrNull()?.seq ?: head.latestSeq
-        return head.copy(latestSeq = maxOf(head.latestSeq, newest))
+        val windows = groups.map { group ->
+            val rows = group.flatMap { it.window.messages }.distinctBy(ChatMessage::id).sortedBy(ChatMessage::seq)
+            val reachesStart = group.any { it.first == rows.first().seq && !it.window.older }
+            MessageWindow(rows, older = !reachesStart, newer = rows.last().seq < tail, latestSeq = tail)
+        }
+        val known = recent.takeIf { it.isNotEmpty() }?.let { rows ->
+            MessageWindow(rows, older = true, newer = rows.last().seq < tail, latestSeq = tail, confirmed = false)
+        }
+        return windows + listOfNotNull(known)
     }
 
     private fun cachedPages(value: JSONObject?, access: HistoryAccess): List<JSONObject> {
-        if (value?.optString("history_scope") != access.cacheKey) return emptyList()
+        if (value == null) return emptyList()
+        if (value.optString("history_scope") != access.cacheKey && access.cutoff == null) return emptyList()
         val pages = value.getJSONArray("pages")
         return (0 until pages.length()).map(pages::getJSONObject)
     }

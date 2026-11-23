@@ -177,13 +177,14 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
 
     suspend fun pullEvents(current: Session = current()) = eventsLock.withLock {
         var cursor = local.cursor(current)
-        suspend fun snapshot(): Long {
-            val page = SyncPage.from(command(session = current, path = "/v1/snapshot", method = "GET"))
+        suspend fun snapshot(recoverUnread: Boolean): Long {
+            val path = if (recoverUnread) "/v1/snapshot?recover_unread=true" else "/v1/snapshot"
+            val page = SyncPage.from(command(session = current, path = path, method = "GET"))
             applyPage(current, page, replace = true)
             return page.cursor
         }
         if (cursor == 0L) {
-            cursor = snapshot()
+            cursor = snapshot(recoverUnread = false)
         }
         while (true) {
             val page = try {
@@ -194,7 +195,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
                 ))
             } catch (error: ApiException) {
                 if (error.code != "snapshot_required") throw error
-                cursor = snapshot()
+                cursor = snapshot(recoverUnread = true)
                 continue
             }
             applyPage(current, page)
