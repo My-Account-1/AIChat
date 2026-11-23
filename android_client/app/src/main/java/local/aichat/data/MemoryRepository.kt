@@ -43,8 +43,10 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
                 records(hit.getJSONArray("records")).first { it.id == hit.getString("anchor_id") }
             }
         return MemoryPageData(
-            records = found, semanticStatus = result.optionalString("semantic_status"),
+            records = found,
+            semanticStatus = result.optionalString("semantic_status"),
             queryError = result.optionalString("query_error"),
+            keywordFallback = result.optBoolean("keyword_fallback"),
         )
     }
 
@@ -91,7 +93,7 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
                 senderName = value.getString("sender_name"),
                 time = value.getString("created_at"),
                 text = value.getString("text"),
-                excerpt = if (value.has("excerpt")) value.getString("excerpt") else null,
+                excerpt = value.optionalString("excerpt"),
                 revoked = value.optBoolean("sender_revoked"),
                 transcriptSource = value.optJSONObject("asset")?.optString("media_source")
                     ?.takeIf { it.startsWith("stt:") }?.removePrefix("stt:"),
@@ -120,5 +122,5 @@ data class MemorySource(
 
 data class MemoryPageData(
     val records: List<MemoryRecord>, val nextBefore: Long? = null, val semanticStatus: String? = null,
-    val queryError: String? = null,
+    val queryError: String? = null, val keywordFallback: Boolean = false,
 )

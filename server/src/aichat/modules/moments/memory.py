@@ -13,7 +13,7 @@ from aichat.modules.accounts import AccountError
 from aichat.modules.memory.encoding import IndexEncoding
 from aichat.modules.memory.scope import MOMENTS as SOURCE
 from aichat.modules.memory.scope import MemoryScope, moment_role
-from aichat.modules.memory.text import normalize, terms
+from aichat.modules.memory.text import keyword_excerpt, normalize, terms
 from aichat.modules.moments.access import records
 from aichat.storage.database import Database
 from aichat.storage.moments import MomentIndex, MomentRecord
@@ -86,9 +86,14 @@ class MomentMemory:
                     func.instr(func.search_fold(MomentRecord.text), func.search_fold(request.query.strip())) > 0
                 )
             rows = list(session.scalars(statement = query.order_by(MomentRecord.seq.desc()).limit(request.limit + 1)))
+            values = self._payloads(session = session, rows = rows[:request.limit])
+            if request.mode == 'keyword' and request.query.strip():
+                for value in values:
+                    value['excerpt'] = keyword_excerpt(body = value['text'], query = request.query)
             return {
-                'records': self._payloads(session = session, rows = rows[:request.limit]),
+                'records': values,
                 'next_before': rows[request.limit - 1].seq if len(rows) > request.limit else None,
+                'semantic_status': 'keyword_only' if self.semantic is None else None,
             }
 
     def expand(self, *, scope: MemoryScope, message_id: str, before: int = 5, after: int = 5) -> dict:
@@ -172,7 +177,7 @@ class MomentMemory:
         if not query:
             return await asyncio.to_thread(self.page, scope = scope, request = request, excluded = excluded)
         if not await asyncio.to_thread(self.available, scope = scope, excluded = excluded):
-            return {'hits': []}
+            return {'hits': [], 'keyword_fallback': self.semantic is None}
         vector = None
         query_error = None
         if self.semantic is not None:
@@ -202,7 +207,7 @@ class MomentMemory:
                 if item['match']:
                     item['excerpt'] = item['text']
             hits.append(nearby)
-        return {'hits': hits, 'query_error': query_error}
+        return {'hits': hits, 'query_error': query_error, 'keyword_fallback': vector is None}
 
     def clear(self) -> None:
         with self.database.session(write = True) as session:

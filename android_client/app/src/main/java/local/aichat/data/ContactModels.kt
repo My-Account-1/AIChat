@@ -54,4 +54,14 @@ data class HumanContact(
 
 data class ContactLookup(val peer: Person, val contact: HumanContact?)
 
+internal enum class ContactAction { Open, Stopped, Accept, Pending, Add }
+
+internal fun HumanContact?.availableAction(): ContactAction = when {
+    this?.stopped == true -> ContactAction.Stopped
+    this?.active == true -> ContactAction.Open
+    this?.incoming == true -> ContactAction.Accept
+    this?.requestId != null -> ContactAction.Pending
+    else -> ContactAction.Add
+}
+
 enum class ContactChange { Stop, Resume, Delete, Remark }

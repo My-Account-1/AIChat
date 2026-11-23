@@ -46,7 +46,7 @@ internal fun SelectGroupMembers(
             it.state != "revoked" && it.matchesName(term, group?.groupName(it).orEmpty())
         }.sortedBy(Friend::displayName)
     }
-    Header(title = if (group == null) "发起群聊" else "管理成员", back = back)
+    Header(title = if (group == null) "发起群聊" else "管理角色", back = back)
     Column(Modifier.fillMaxSize().imePadding()) {
         if (group == null) {
             Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
@@ -124,31 +124,33 @@ internal fun GroupSettings(
     back: () -> Unit,
     manage: () -> Unit,
     profile: (String) -> Unit,
+    selfProfile: () -> Unit,
     search: () -> Unit,
     copyToShared: () -> Unit,
 ) {
     var edit by remember { mutableStateOf<EditGroupValue?>(null) }
     var confirmation by remember { mutableStateOf<JSONObject?>(null) }
-    val friends = state.chat.friends.associateBy { it.id }
-    val active = remember(group.members) { group.members.filter { it.active } }
-    val identities = active.mapNotNull { member ->
-        friends[member.roleId]?.let { friend ->
-            MentionOption(friend.id, group.displayName(friend), friend.avatar, listOf(friend.nickname), identity = friend.nickname)
-        }
-    }.distinctIdentities()
+    val roster = group.mentionOptions(state.chat, displayRemarks = true)
+    val identities = roster.distinctIdentities()
     Header(title = "群聊信息", back = back)
     LazyColumn(Modifier.fillMaxSize().imePadding()) {
         item {
-            SettingRow("群成员", value = active.size.toString(), click = manage)
+            SettingRow("群成员", value = (roster.size + if (state.profile == null) 0 else 1).toString())
             GroupMemberPreview {
-                active.mapNotNull { friends[it.roleId] }.take(5).forEach { friend ->
+                state.profile?.let { account ->
+                    MemberPreviewTile(name = group.userNickname.ifBlank { account.nickname }, open = selfProfile) {
+                        Avatar(profile = account, size = 40)
+                    }
+                }
+                roster.take(4).forEach { member ->
                     MemberPreviewTile(
-                        name = group.displayName(friend),
-                        identity = identities[friend.id]?.substringAfterLast(" · "),
-                        open = { profile(friend.id) },
-                    ) { Avatar(size = 40, imageData = friend.avatar) }
+                        name = member.name,
+                        identity = identities[member.id]?.substringAfterLast(" · "),
+                        open = { profile(member.id) },
+                    ) { Avatar(size = 40, imageData = member.avatar) }
                 }
             }
+            SettingRow("管理角色", click = manage)
         }
         item {
             Spacer(Modifier.height(12.dp))
@@ -242,25 +244,38 @@ private fun EditGroupDialog(field: EditGroupValue, dismiss: () -> Unit, busy: Bo
 }
 
 @Composable
-internal fun CommonGroups(
+internal fun GroupDirectory(
     groups: List<GroupInfo>,
     friends: Map<String, Friend>,
     account: Profile?,
     shared: List<SharedGroup>,
     model: AppViewModel,
     connected: Boolean,
+    common: Boolean,
     back: () -> Unit,
     open: (String) -> Unit,
     openShared: (String) -> Unit,
 ) {
-    Header(title = "共同群聊", back = back)
-    LazyColumn(Modifier.fillMaxSize()) {
-        items(shared, key = { it.id }) { group ->
-            CommonGroupRow(group.title, "共享群", open = { openShared(group.id) }) {
+    var search by rememberSaveable { mutableStateOf("") }
+    val term = search.trim()
+    val sharedResults = shared.filter { it.title.contains(term, ignoreCase = true) }
+    val groupResults = groups.filter { it.title.contains(term, ignoreCase = true) }
+    Header(title = if (common) "共同群聊" else "群聊", back = back)
+    LazyColumn(Modifier.fillMaxSize().imePadding()) {
+        if (!common) item {
+            Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                Field(search, { search = it }, "搜索群聊", enabled = true)
+            }
+        }
+        if (sharedResults.isEmpty() && groupResults.isEmpty()) item {
+            Text(if (term.isEmpty()) "暂无群聊" else "没有找到群聊", Modifier.padding(20.dp))
+        }
+        items(sharedResults, key = { it.id }) { group ->
+            CommonGroupRow(group.title, if (group.active) "共享群" else "只读", open = { openShared(group.id) }) {
                 SharedGroupAvatar(group, model, connected, size = 40)
             }
         }
-        items(groups, key = { it.id }) { group ->
+        items(groupResults, key = { it.id }) { group ->
             CommonGroupRow(group.title, "已停用".takeIf { group.state == "inactive" }, open = { open(group.id) }) {
                 GroupAvatar(avatars = group.avatars(account, friends), size = 40)
             }

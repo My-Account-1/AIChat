@@ -21,9 +21,11 @@ import java.util.UUID
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.data.ApiException
+import local.aichat.data.ContactAction
 import local.aichat.data.ContactChange
 import local.aichat.data.ContactLookup
 import local.aichat.data.HumanContact
+import local.aichat.data.availableAction
 import local.aichat.ui.*
 
 @Composable
@@ -83,15 +85,15 @@ internal fun FindPersonPage(
                         detail = peer.username,
                         open = contact?.takeIf { it.visible }?.let { { open(it.id) } },
                         trailing = {
-                            when {
-                                contact?.active == true -> TextButton(onClick = { open(peer.id) }) { Text("查看") }
-                                contact?.stopped == true -> Text("已停用", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                contact?.incoming == true -> TextButton(
-                                    onClick = { model.acceptContact(checkNotNull(contact.requestId)) },
+                            when (contact.availableAction()) {
+                                ContactAction.Open -> TextButton(onClick = { open(peer.id) }) { Text("查看") }
+                                ContactAction.Stopped -> Text("已停用", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                ContactAction.Accept -> TextButton(
+                                    onClick = { model.acceptContact(checkNotNull(contact?.requestId)) },
                                     enabled = !state.busy,
                                 ) { Text("同意") }
-                                contact?.requestId != null -> Text("等待同意", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                else -> TextButton(
+                                ContactAction.Pending -> Text("等待同意", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                ContactAction.Add -> TextButton(
                                     onClick = {
                                         model.requestContact(peer.id, requestId) { requestId = UUID.randomUUID().toString() }
                                     },

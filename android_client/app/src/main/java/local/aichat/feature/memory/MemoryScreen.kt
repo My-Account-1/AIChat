@@ -63,16 +63,28 @@ internal fun MemoryScreen(
     var sources by remember(friend.id, revision) { mutableStateOf(emptyList<MemorySource>()) }
     var sourceLoading by remember(friend.id) { mutableStateOf(true) }
     var sourceFailed by remember(friend.id) { mutableStateOf(false) }
-    var semanticStatus by remember(friend.id, conversationId, revision) { mutableStateOf<String?>(null) }
-    var queryError by remember(friend.id, conversationId, query, revision) { mutableStateOf<String?>(null) }
+    var semanticStatus by remember(friend.id, conversationId, query, start, end, refresh, revision) {
+        mutableStateOf<String?>(null)
+    }
+    var queryError by remember(friend.id, conversationId, query, start, end, refresh, revision) {
+        mutableStateOf<String?>(null)
+    }
+    var keywordFallback by remember(friend.id, conversationId, query, start, end, refresh, revision) {
+        mutableStateOf(false)
+    }
     var nextBefore by remember(friend.id, conversationId, query, start, end, refresh, revision) {
         mutableStateOf<Long?>(null)
     }
     var loading by remember(friend.id, conversationId, query, start, end, refresh, revision) { mutableStateOf(true) }
+    var initialLoaded by remember(friend.id, conversationId, query, start, end, refresh, revision) {
+        mutableStateOf(false)
+    }
     var loadError by remember(friend.id, conversationId, query, start, end, refresh, revision) {
         mutableStateOf<String?>(null)
     }
-    val scope = key(friend.id, conversationId, query, start, end, refresh, revision) { rememberCoroutineScope() }
+    val scope = key(friend.id, conversationId, query, start, end, refresh, revision, connected) {
+        rememberCoroutineScope()
+    }
     val saves = rememberCoroutineScope()
     var savingSource by remember(friend.id) { mutableStateOf<String?>(null) }
     var accessError by remember(friend.id, conversationId) { mutableStateOf<String?>(null) }
@@ -80,6 +92,7 @@ internal fun MemoryScreen(
     val focus = LocalFocusManager.current
 
     suspend fun load(before: Long?) {
+        if (before != null && loading) return
         loading = true
         loadError = null
         try {
@@ -93,10 +106,12 @@ internal fun MemoryScreen(
                     start = dateBoundary(start),
                     end = dateBoundary(end, nextDay = true),
                 )
-            records = if (before == null) page.records else records + page.records
+            records = if (before == null) page.records else (records + page.records).distinctBy(MemoryRecord::id)
+            initialLoaded = true
             nextBefore = page.nextBefore
             semanticStatus = page.semanticStatus
             queryError = page.queryError
+            keywordFallback = page.keywordFallback
         } catch (error: IOException) {
             loadError = (error as? ApiException)?.message ?: "加载失败"
         } finally {
@@ -129,10 +144,12 @@ internal fun MemoryScreen(
     val reading = anchorId == null && picker.isEmpty()
     LaunchedEffect(friend.id, conversationId, query, start, end, refresh, revision, connected, reading) {
         if (!reading) return@LaunchedEffect
-        if (connected) load(before = null)
-        else {
+        if (connected) {
+            if (!initialLoaded) load(before = null)
+            else if (loadError == "连接后查看记忆") loadError = null
+        } else {
             loading = false
-            loadError = "连接后查看记忆"
+            if (!initialLoaded) loadError = "连接后查看记忆"
         }
     }
     if (anchorId != null) {
@@ -271,13 +288,19 @@ internal fun MemoryScreen(
                 )
                 if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
                 val status = when (semanticStatus) {
-                    "keyword_only" -> "语义检索暂不可用 · 可搜索关键词"
+                    "keyword_only" -> if (keywordFallback) null else "语义检索暂不可用"
                     "pending", "partial" -> "语义索引构建中"
                     "partial_unavailable" -> "部分新记录等待建立语义索引"
                     else -> null
                 }
                 if (status != null) Text(
                     status,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (keywordFallback) Text(
+                    "当前显示关键词结果",
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall,
@@ -303,16 +326,18 @@ internal fun MemoryScreen(
         val error = loadError
         if (error != null)
             item {
-                SettingRow(title = error, value = "重试", click = {
-                    if (!loading) scope.launch { load(before = nextBefore) }
-                })
+                SettingRow(
+                    title = error,
+                    value = if (connected) "重试" else "",
+                    click = if (connected) ({ if (!loading) scope.launch { load(before = nextBefore) } }) else null,
+                )
             }
         else if (nextBefore != null)
             item {
                 SettingRow(
                     title = "更早记录",
                     click =
-                        if (loading) null
+                        if (loading || !connected) null
                         else {
                             { scope.launch { load(before = nextBefore) } }
                         },

@@ -22,10 +22,12 @@ import kotlin.math.ceil
 import kotlinx.coroutines.delay
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
+import local.aichat.data.ContactAction
 import local.aichat.data.GroupInfo
 import local.aichat.data.SharedGroup
 import local.aichat.data.SharedGroupMember
 import local.aichat.data.SharedMemberAction
+import local.aichat.data.availableAction
 import local.aichat.feature.contacts.PersonRow
 import local.aichat.ui.*
 import org.json.JSONObject
@@ -339,6 +341,7 @@ internal fun SharedPersonPage(
     model: AppViewModel, back: () -> Unit, add: (String) -> Unit,
 ) {
     val member = group.members.firstOrNull { it.id == memberId }
+    val contact = state.chat.contacts.firstOrNull { it.id == memberId }
     val label = if (member?.isRole ?: role) "AI 角色" else "群成员"
     val identity = group.mentionOptions(state.chat, state.profile?.id, displayRemarks = true)
         .distinctIdentities()[memberId]
@@ -359,8 +362,16 @@ internal fun SharedPersonPage(
         SettingRow(title = "群聊", value = group.title)
         member?.person?.username?.takeIf(String::isNotBlank)?.let {
             SettingRow(title = "账号", value = it)
-            if (group.active && member.id != state.profile?.id && state.chat.contacts.none { contact -> contact.id == member.id }) {
-                SettingRow(title = "添加好友", click = { add(it) })
+            if (group.active && member.id != state.profile?.id) {
+                when (contact.availableAction()) {
+                    ContactAction.Add -> SettingRow(title = "添加好友", click = { add(it) })
+                    ContactAction.Accept -> SettingRow(title = "同意好友申请", click = {
+                        model.acceptContact(checkNotNull(contact?.requestId))
+                    })
+                    ContactAction.Pending -> SettingRow(title = "好友申请", value = "等待同意")
+                    ContactAction.Stopped -> SettingRow(title = "好友关系", value = "已停用")
+                    ContactAction.Open -> Unit
+                }
             }
         }
         if (member != null && member.displayName != member.person.nickname) {

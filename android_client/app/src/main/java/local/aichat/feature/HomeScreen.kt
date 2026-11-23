@@ -104,6 +104,7 @@ internal fun HomePage(
     open: (String, Boolean) -> Unit,
     openHuman: (String, Boolean) -> Unit,
     requests: () -> Unit,
+    groupDirectory: () -> Unit,
     createGroup: () -> Unit,
     openGroup: (String) -> Unit,
     moments: () -> Unit,
@@ -359,6 +360,7 @@ internal fun HomePage(
                     value = if (incoming > 0) incoming.toString() else "",
                     click = requests,
                 )
+                SettingRow(title = "群聊", icon = Icons.Outlined.Group, click = groupDirectory)
                 Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                     OptionSegments(
                         labels = listOf("全部", "真人好友", "AI 好友"),

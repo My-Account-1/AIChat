@@ -66,7 +66,7 @@ private sealed interface Page : Serializable {
     data class SharedRoles(val id: String) : Page
     data class SharedRolePicker(val id: String) : Page
     data class SharedRole(val id: String, val roleId: String) : Page
-    data class CommonGroups(val roleId: String) : Page
+    data class CommonGroups(val roleId: String? = null) : Page
     data class Memory(val roleId: String, val source: String? = null, val anchor: String? = null) : Page
     data class Editor(
         val kind: CharacterEditKind,
@@ -108,7 +108,7 @@ private sealed interface Page : Serializable {
                 group.id == id && group.canManageRole(state.profile?.id, roleId)
             }
             is NewSharedGroup -> source == null || group(source)
-            is CommonGroups -> role(roleId)
+            is CommonGroups -> roleId == null || role(roleId)
             is Search -> conversationId == null || conversationId in access
             is Memory -> role(roleId)
             is Editor -> when (kind) {
@@ -275,6 +275,7 @@ internal fun AppNavigation(
                                     push(if (chatting) Page.HumanChat(id) else Page.HumanProfile(id))
                                 },
                                 requests = { push(Page.ContactRequests) },
+                                groupDirectory = { push(Page.CommonGroups()) },
                                 createGroup = { push(Page.GroupKind) },
                                 openGroup = { push(destination(it)) },
                                 moments = { push(Page.Moments) },
@@ -446,17 +447,19 @@ internal fun AppNavigation(
                                     edit = { edit(CharacterEditKind.EditRole, friend.config, friend.id) },
                                 )
                             }
-                            is Page.CommonGroups -> CommonGroups(
+                            is Page.CommonGroups -> GroupDirectory(
                                 friends = state.chat.friends.associateBy { it.id },
                                 account = state.profile,
                                 shared = state.chat.sharedGroups.filter { group ->
-                                    group.active && group.members.any { it.id == page.roleId }
+                                    if (page.roleId == null) group.id in state.chat.historyAccess
+                                    else group.active && group.members.any { it.id == page.roleId }
                                 },
                                 model = model,
                                 connected = state.connected,
+                                common = page.roleId != null,
                                 groups = state.chat.groups.filter { item ->
-                                    item.state != "dissolved" &&
-                                        item.members.any { it.active && it.roleId == page.roleId }
+                                    item.id in state.chat.historyAccess &&
+                                        (page.roleId == null || item.members.any { it.active && it.roleId == page.roleId })
                                 },
                                 back = ::back,
                                 open = { push(Page.GroupChat(it)) },
@@ -570,6 +573,7 @@ internal fun AppNavigation(
                                 back = ::back,
                                 manage = { push(Page.GroupMembers(page.id)) },
                                 profile = { push(Page.Role(it, fromGroup = true)) },
+                                selfProfile = { push(Page.Profile) },
                                 search = { push(Page.Search(conversationId = page.id)) },
                                 copyToShared = { push(Page.NewSharedGroup(page.id)) },
                             )

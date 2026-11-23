@@ -11,30 +11,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import local.aichat.data.ChatData
-import local.aichat.data.SharedGroup
-import local.aichat.ui.MentionOption
-
-internal fun SharedGroup.mentionOptions(chat: ChatData, viewerId: String?, displayRemarks: Boolean = false): List<MentionOption> {
-    val roster = members.associateBy { it.id }
-    val friends = chat.friends.associateBy { it.id }
-    val people = chat.contacts.associateBy { it.id }
-    return orderedMembers(viewerId).map { member ->
-        val remark = friends[member.id]?.remark.orEmpty().ifBlank { people[member.id]?.remark.orEmpty() }
-        MentionOption(
-            id = member.id,
-            name = if (displayRemarks) chat.displayName(member.id, member.displayName) else member.displayName,
-            avatar = null,
-            aliases = listOf(member.person.nickname, remark),
-            detail = if (member.isRole) "AI 角色" else null,
-            avatarId = member.avatarId,
-            identity = member.person.username.takeIf(String::isNotBlank)
-                ?: remark.takeIf { it.isNotBlank() && (!displayRemarks || it != chat.displayName(member.id, member.displayName)) }
-                ?: member.creatorId?.let { roster[it]?.displayName }
-                ?: member.person.nickname.takeIf { it != member.displayName },
-        )
-    }
-}
 
 @Composable
 internal fun GroupMemberPreview(content: @Composable RowScope.() -> Unit) {

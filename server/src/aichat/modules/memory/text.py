@@ -35,6 +35,27 @@ def normalize(text: str) -> str:
     return ' '.join(unicodedata.normalize('NFKC', text).split())
 
 
+def keyword_excerpt(*, body: str, query: str) -> str | None:
+    """以匹配位置为中心截取一小段文字，保留可读的大小写。"""
+    value = unicodedata.normalize('NFKC', body)
+    folded = value.casefold()
+    term = unicodedata.normalize('NFKC', query.strip()).casefold()
+    match = folded.find(term)
+    if match < 0:
+        return None
+    start = max(0, match - 24)
+    end = min(len(folded), max(match + len(term) + 52, start + 76))
+    if len(folded) != len(value):
+        folded_ends = []
+        length = 0
+        for character in value:
+            length += len(character.casefold())
+            folded_ends.append(length)
+        start = bisect_left(folded_ends, start + 1)
+        end = bisect_left(folded_ends, end) + 1
+    return ('…' if start else '') + value[start:end] + ('…' if end < len(value) else '')
+
+
 def units(text: str) -> int:
     """以四分之一 token 为单位计普通字符，宽字符按一 token。"""
     return sum(1 if char.isascii() else 4 for char in text)

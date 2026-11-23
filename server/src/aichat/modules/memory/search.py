@@ -19,7 +19,7 @@ from aichat.modules.media.assets import memory_body
 from aichat.modules.groups.relations import model_roster
 from aichat.modules.memory.scope import Access, MemoryScope, access, invalidate_memory, sources
 from aichat.storage.groups import GroupName
-from aichat.modules.memory.text import normalize, terms
+from aichat.modules.memory.text import keyword_excerpt, normalize, terms
 from aichat.storage.database import Database
 from aichat.storage.memory import (
     ChunkSource,
@@ -132,10 +132,10 @@ class Memory:
             return None
         with self.database.session() as session:
             allowed = access(session = session, scope = scope)
-            if not allowed.shared:
-                return None
             if self.semantic is None:
                 return 'keyword_only'
+            if not allowed.shared:
+                return None
             unavailable = (
                 not self.semantic.credentials.shared_index().available or self.semantic.shared_index_failed
             )
@@ -202,8 +202,19 @@ class Memory:
             )
             progress = session.get(entity = IndexProgress, ident = allowed.conversation_id)
             records = rows[: request.limit]
+            values = self._records(session = session, rows = records, allowed = allowed)
+            if request.mode == 'keyword' and request.query.strip():
+                derived = dict(session.execute(statement = select(MemoryText.message_id, MemoryText.body).where(
+                    MemoryText.message_id.in_([row.id for row in records]),
+                )).all())
+                for value in values:
+                    excerpt = keyword_excerpt(body = value['text'], query = request.query)
+                    if excerpt is None and value['id'] in derived:
+                        excerpt = keyword_excerpt(body = derived[value['id']], query = request.query)
+                    if excerpt is not None:
+                        value['excerpt'] = excerpt
             return {
-                'records': self._records(session = session, rows = records, allowed = allowed),
+                'records': values,
                 'next_before': records[-1].seq if len(rows) > request.limit else None,
                 'indexed_through': (
                     min(progress.last_seq, allowed.cutoff)
@@ -525,7 +536,12 @@ class Memory:
             excluded = excluded or set(),
             limit = request.limit,
         )
-        return {'hits': hits, 'semantic_status': status, 'query_error': query_error}
+        return {
+            'hits': hits,
+            'semantic_status': status,
+            'query_error': query_error,
+            'keyword_fallback': vector is None,
+        }
 
     def available(self, *, scope: MemoryScope, excluded: set[str] | None = None) -> bool:
         """只有可检索的片段才需要发起外部查询。"""
