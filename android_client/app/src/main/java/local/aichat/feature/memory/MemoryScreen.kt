@@ -28,6 +28,7 @@ import local.aichat.data.Friend
 import local.aichat.data.MemoryRecord
 import local.aichat.data.MemorySource
 import local.aichat.ui.Header
+import local.aichat.ui.OptionSegments
 import local.aichat.ui.SettingRow
 import local.aichat.ui.SwitchRow
 import local.aichat.ui.messageTime
@@ -49,6 +50,7 @@ internal fun MemoryScreen(
 ) {
     var text by rememberSaveable(friend.id, conversationId) { mutableStateOf("") }
     var query by rememberSaveable(friend.id, conversationId) { mutableStateOf("") }
+    var keyword by rememberSaveable(friend.id, conversationId) { mutableStateOf(true) }
     var start by rememberSaveable(friend.id) { mutableStateOf<Long?>(null) }
     var end by rememberSaveable(friend.id) { mutableStateOf<Long?>(null) }
     var picker by rememberSaveable { mutableStateOf("") }
@@ -71,6 +73,9 @@ internal fun MemoryScreen(
         mutableStateOf<String?>(null)
     }
     val scope = key(friend.id, conversationId, query, start, end, refresh, revision) { rememberCoroutineScope() }
+    val saves = rememberCoroutineScope()
+    var savingSource by remember(friend.id) { mutableStateOf<String?>(null) }
+    var accessError by remember(friend.id, conversationId) { mutableStateOf<String?>(null) }
     val scroll = key(friend.id, conversationId, query, start, end, refresh, revision) { rememberLazyListState() }
     val focus = LocalFocusManager.current
 
@@ -82,6 +87,7 @@ internal fun MemoryScreen(
                 model.memoryPage(
                     roleId = friend.id,
                     query = query,
+                    keyword = keyword,
                     before = before,
                     conversationId = conversationId,
                     start = dateBoundary(start),
@@ -105,6 +111,11 @@ internal fun MemoryScreen(
     }
 
     LaunchedEffect(friend.id, connected, sourceRefresh, revision) {
+        if (!connected) {
+            sourceLoading = false
+            sourceFailed = true
+            return@LaunchedEffect
+        }
         sourceLoading = true
         sourceFailed = false
         try {
@@ -115,7 +126,15 @@ internal fun MemoryScreen(
             sourceLoading = false
         }
     }
-    LaunchedEffect(friend.id, conversationId, query, start, end, refresh, revision, connected) { load(before = null) }
+    val reading = anchorId == null && picker.isEmpty()
+    LaunchedEffect(friend.id, conversationId, query, start, end, refresh, revision, connected, reading) {
+        if (!reading) return@LaunchedEffect
+        if (connected) load(before = null)
+        else {
+            loading = false
+            loadError = "连接后查看记忆"
+        }
+    }
     if (anchorId != null) {
         BackHandler { select(null) }
         NearbyPage(
@@ -124,6 +143,7 @@ internal fun MemoryScreen(
             anchorId = anchorId,
             conversationId = conversationId,
             revision = revision,
+            connected = connected,
             back = { select(null) },
             openChat = openChat.takeIf { canOpenChat },
         )
@@ -174,14 +194,27 @@ internal fun MemoryScreen(
         if (current != null) SwitchRow(
             label = if (current.kind == "shared_chat") "允许在私聊和个人群中使用" else "允许在其他会话使用",
             checked = current.crossAllowed,
-            enabled = connected,
+            enabled = connected && savingSource == null,
             modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
             change = { allowed ->
-                model.setMemoryAccess(friend.id, current.id, allowed) {
-                    sources = sources.map { if (it.id == current.id) it.copy(crossAllowed = allowed) else it }
+                if (savingSource == null) {
+                    savingSource = current.id
+                    accessError = null
+                    saves.launch {
+                        try {
+                            model.setMemoryAccess(friend.id, current.id, allowed)
+                            sources = sources.map { if (it.id == current.id) it.copy(crossAllowed = allowed) else it }
+                        } catch (error: IOException) {
+                            accessError = (error as? ApiException)?.message ?: "记忆权限保存失败"
+                        } finally {
+                            savingSource = null
+                        }
+                    }
                 }
             },
         )
+        if (current != null && savingSource == current.id) LinearProgressIndicator(Modifier.fillMaxWidth())
+        accessError?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
         Spacer(Modifier.height(10.dp))
         SettingRow(
             "日期",
@@ -214,6 +247,17 @@ internal fun MemoryScreen(
             )
             IconButton(onClick = { search() }, enabled = !loading) {
                 Icon(Icons.Outlined.Search, contentDescription = "搜索")
+            }
+        }
+        if (query.isNotBlank()) {
+            Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                OptionSegments(listOf("关键词", "语义"), if (keyword) 0 else 1) {
+                    val selected = it == 0
+                    if (keyword != selected) {
+                        keyword = selected
+                        refresh++
+                    }
+                }
             }
         }
         Spacer(Modifier.height(6.dp))
@@ -282,13 +326,18 @@ private fun NearbyPage(
     anchorId: String,
     conversationId: String?,
     revision: Long,
+    connected: Boolean,
     back: () -> Unit,
     openChat: (() -> Unit)?,
 ) {
     var records by remember(anchorId, revision) { mutableStateOf(emptyList<MemoryRecord>()) }
     var failed by remember(anchorId, revision) { mutableStateOf(false) }
     var retry by remember(anchorId) { mutableIntStateOf(0) }
-    LaunchedEffect(anchorId, retry, revision) {
+    LaunchedEffect(anchorId, retry, revision, connected) {
+        if (!connected) {
+            failed = true
+            return@LaunchedEffect
+        }
         failed = false
         try {
             records =

@@ -81,6 +81,10 @@ class MomentMemory:
     def page(self, *, scope: MemoryScope, request: 'SearchRequest', excluded = None) -> dict:
         with self.database.session() as session:
             query = self._filtered(session = session, scope = scope, request = request, excluded = excluded)
+            if request.mode == 'keyword' and request.query.strip():
+                query = query.where(
+                    func.instr(func.search_fold(MomentRecord.text), func.search_fold(request.query.strip())) > 0
+                )
             rows = list(session.scalars(statement = query.order_by(MomentRecord.seq.desc()).limit(request.limit + 1)))
             return {
                 'records': self._payloads(session = session, rows = rows[:request.limit]),

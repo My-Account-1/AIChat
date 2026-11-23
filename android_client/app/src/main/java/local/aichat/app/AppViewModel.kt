@@ -813,6 +813,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun memoryPage(
         roleId: String,
         query: String,
+        keyword: Boolean,
         before: Long? = null,
         conversationId: String? = null,
         start: Instant? = null,
@@ -822,6 +823,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             memory.page(
                 roleId = roleId,
                 query = query,
+                keyword = keyword,
                 before = before,
                 conversationId = conversationId,
                 start = start,
@@ -841,8 +843,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun memorySources(roleId: String): List<MemorySource> =
         withContext(Dispatchers.IO) { memory.sources(roleId = roleId) }
 
-    fun setMemoryAccess(roleId: String, sourceId: String, allowed: Boolean, saved: () -> Unit) =
-        action(block = { memory.setAccess(roleId, sourceId, allowed) }, completed = saved)
+    suspend fun setMemoryAccess(roleId: String, sourceId: String, allowed: Boolean) {
+        withContext(Dispatchers.IO) { memory.setAccess(roleId, sourceId, allowed) }
+        refresh()
+    }
 
     private suspend fun sync(expected: Session, notifiedCursor: Long? = null) {
         val changed =

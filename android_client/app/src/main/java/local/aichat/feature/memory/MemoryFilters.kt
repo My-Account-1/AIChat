@@ -64,20 +64,18 @@ internal fun MemorySourcePage(
     Column(Modifier.fillMaxSize().imePadding()) {
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (failed) SettingRow("加载来源失败，重试", click = retry)
+        if (sources.any { it.isGroup }) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+                Field(search, { search = it }, "搜索群聊", enabled = true)
+                Spacer(Modifier.height(4.dp))
+                OptionSegments(SourceFilter.entries.map { it.label }, type.ordinal) {
+                    type = SourceFilter.entries[it]
+                }
+            }
+        }
         LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
             items(direct, key = MemorySource::id) { source ->
                 MemorySourceRow(source, currentId, select)
-            }
-            if (sources.any { it.isGroup }) item {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
-                    Text("群聊", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.height(4.dp))
-                    Field(search, { search = it }, "搜索群聊", enabled = true)
-                    Spacer(Modifier.height(4.dp))
-                    OptionSegments(SourceFilter.entries.map { it.label }, type.ordinal) {
-                        type = SourceFilter.entries[it]
-                    }
-                }
             }
             if (!loading && !failed && groups.isEmpty() && sources.any { it.isGroup }) {
                 item { Text("没有匹配的群聊", Modifier.padding(20.dp)) }

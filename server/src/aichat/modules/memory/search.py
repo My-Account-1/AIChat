@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import dataclass, replace
 from datetime import UTC
+from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import or_, bindparam, column, func, literal_column, select, table
@@ -83,6 +84,7 @@ class SearchRequest(SearchFilters):
     """有查询时按相关性返回，无查询时按时间翻页。"""
 
     query: str = Field(default = '', max_length = 1500)
+    mode: Literal['semantic', 'keyword'] = 'semantic'
     conversation_id: str | None = Field(default = None, max_length = 64)
     before: int | None = Field(default = None, ge = 1)
     limit: int = Field(default = 8, ge = 1, le = 50)
@@ -180,6 +182,15 @@ class Memory:
         with self.database.session() as session:
             allowed = access(session = session, scope = scope)
             statement = allowed.messages().where(*request.predicates())
+            if request.mode == 'keyword' and request.query.strip():
+                term = func.search_fold(request.query.strip())
+                statement = statement.where(or_(
+                    func.instr(func.search_fold(Message.text), term) > 0,
+                    select(MemoryText.message_id).where(
+                        MemoryText.message_id == Message.id,
+                        func.instr(func.search_fold(MemoryText.body), term) > 0,
+                    ).exists(),
+                ))
             if request.before is not None:
                 statement = statement.where(Message.seq < request.before)
             if excluded:
@@ -457,13 +468,13 @@ class Memory:
         """融合词项、向量和重排，以原消息 ID 还原和去重。"""
         if request.conversation_id is not None:
             scope = replace(scope, conversation_id = request.conversation_id)
-        if scope.conversation_id == SOURCE:
-            return await self.moments.search(scope = scope, request = request, excluded = excluded, task_id = task_id)
         query = normalize(request.query)
-        if not query:
+        if not query or request.mode == 'keyword':
             return await asyncio.to_thread(
                 self.page, scope = scope, request = request, excluded = excluded
             )
+        if scope.conversation_id == SOURCE:
+            return await self.moments.search(scope = scope, request = request, excluded = excluded, task_id = task_id)
         status = await asyncio.to_thread(self._shared_semantic, scope = scope)
         if not await asyncio.to_thread(self.available, scope = scope, excluded = excluded):
             return {'hits': [], 'semantic_status': status}

@@ -9,6 +9,7 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
     suspend fun page(
         roleId: String,
         query: String,
+        keyword: Boolean,
         before: Long?,
         conversationId: String?,
         start: Instant?,
@@ -21,13 +22,14 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
                 body =
                     JSONObject()
                         .put("query", query)
+                        .put("mode", if (keyword) "keyword" else "semantic")
                         .put("conversation_id", conversationId ?: JSONObject.NULL)
                         .put("before", before ?: JSONObject.NULL)
                         .put("start", start?.toString() ?: JSONObject.NULL)
                         .put("end", end?.toString() ?: JSONObject.NULL)
-                        .put("limit", if (query.isBlank()) 30 else 8),
+                        .put("limit", if (query.isBlank() || keyword) 30 else 8),
             )
-        if (query.isBlank()) {
+        if (query.isBlank() || keyword) {
             return MemoryPageData(
                 records = records(result.getJSONArray("records")),
                 nextBefore = if (result.isNull("next_before")) null else result.getLong("next_before"),
