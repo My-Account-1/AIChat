@@ -13,6 +13,6 @@ internal fun AppViewModel.imageAssets(): ImageAssets {
     val images = remember(this) {
         state.map { ImageAssets(it.identityKey, it.connected, ::assetFile) }.distinctUntilChanged()
     }
-    val current by images.collectAsState(ImageAssets(state.value.identityKey, state.value.connected, ::assetFile))
+    val current by images.collectAsState(ImageAssets("", false, ::assetFile))
     return current
 }
