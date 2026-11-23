@@ -17,7 +17,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -174,45 +173,50 @@ internal fun ConversationPage(
     val keyboard = LocalSoftwareKeyboardController.current
 
     val draft = state.chat.drafts[conversationId] ?: ChatDraft()
-    val editor = rememberSaveable(state.identityKey, conversationId, saver = TextFieldState.Saver) {
-        TextFieldState(draft.text, model.draftSelection(conversationId, draft.text))
+    val editor = remember(state.identityKey, conversationId) {
+        DraftEditor(draft, model.draftSelection(conversationId, draft.text))
     }
-    val selection = editor.selection
-    val editorText = editor.text.toString()
-    SideEffect { model.rememberDraftSelection(state.identityKey, conversationId, editorText, selection) }
-    fun edit(value: ChatDraft) {
-        if (!restoringDraft) model.draft(conversationId, value)
+    var submittedDraft by remember(editor) { mutableStateOf<ChatDraft?>(null) }
+    SideEffect { editor.maxLength = state.chat.messageTextLimit }
+    fun persist() {
+        val current = editor.current()
+        if (current == submittedDraft && model.chatDraft(conversationId).isEmpty) return
+        model.persistDraft(state.identityKey, conversationId, current, editor.field.selection)
+    }
+    fun editLink(value: ChatDraft) {
+        if (restoringDraft) return
+        editor.replace(value, editor.field.selection.end)
+        persist()
     }
 
-    LaunchedEffect(draft.text) {
-        val current = model.chatDraft(conversationId).text
-        if (editor.text.toString() != current) editor.showDraft(current)
-    }
-
-    val input = rememberDraftInput(state.chat.messageTextLimit) { change ->
-        if (!restoringDraft) {
-            val current = model.chatDraft(conversationId)
-            edit(current.edit(change.changes))
-            if (mentionOptions.isNotEmpty() && change.opensMention) mentionPicker = true
+    val canMention by rememberUpdatedState(mentionOptions.isNotEmpty())
+    LaunchedEffect(editor) {
+        snapshotFlow { editor.field.text.toString() to editor.field.selection }.collect {
+            val mention = editor.synchronize()
+            persist()
+            if (canMention && mention) mentionPicker = true
         }
+    }
+    DisposableEffect(editor) {
+        onDispose { persist() }
     }
 
     fun mention(person: MentionOption) {
         if (restoringDraft) return
         voiceMode = false
         mediaPanel = null
-        val current = model.chatDraft(conversationId)
+        val current = editor.current()
         val updated =
             current.mention(
                 roleId = person.id,
                 name = person.name,
-                start = editor.selection.min,
-                end = editor.selection.max,
+                start = editor.field.selection.min,
+                end = editor.field.selection.max,
                 maxLength = state.chat.messageTextLimit,
             )
         if (updated != current) {
-            editor.showDraft(updated.text, updated.mentions.last().end + 1)
-            edit(updated)
+            editor.replace(updated, updated.mentions.last().end + 1)
+            persist()
             focusComposer = true
         }
     }
@@ -287,6 +291,8 @@ internal fun ConversationPage(
     fun send(asset: MediaAsset? = null) {
         val consumeDraft = asset == null
         if (consumeDraft && submitting) return
+        val draftSnapshot = editor.current()
+        if (consumeDraft) persist()
         val value = if (consumeDraft) model.chatDraft(conversationId) else ChatDraft()
         val links =
             MessageLinks(
@@ -295,7 +301,10 @@ internal fun ConversationPage(
                 asset = asset,
                 referencePreview = value.referencePreview,
             )
-        if (consumeDraft) submitting = true
+        if (consumeDraft) {
+            submitting = true
+            submittedDraft = draftSnapshot
+        }
         model.send(
             conversationId, value.text, links,
             consumeDraft = consumeDraft, membershipId = membershipId,
@@ -303,6 +312,9 @@ internal fun ConversationPage(
             enqueued = { saved ->
                 if (consumeDraft) submitting = false
                 if (saved) {
+                    if (consumeDraft && editor.current() == draftSnapshot &&
+                        model.chatDraft(conversationId).isEmpty
+                    ) editor.replace(ChatDraft(), reset = true)
                     followSentMessage = true
                     latestPaging.takeIf { it.newer }?.latest?.invoke()
                 }
@@ -568,7 +580,7 @@ internal fun ConversationPage(
                             overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.bodySmall,
                         )
-                        IconButton(onClick = { edit(model.chatDraft(conversationId).copy(reference = null, referencePreview = null)) }) {
+                        IconButton(onClick = { editLink(editor.current().copy(reference = null, referencePreview = null)) }) {
                             Icon(Icons.Outlined.Close, contentDescription = "取消引用")
                         }
                     }
@@ -601,7 +613,6 @@ internal fun ConversationPage(
                             }
                         }),
                 value = editor,
-                change = input,
                 focus = fieldFocus,
                 send = { send() },
             )
@@ -646,7 +657,7 @@ internal fun ConversationPage(
                 model.restoreMessageDraft(message) { restored ->
                     restoringDraft = false
                     if (restored != null) {
-                        editor.showDraft(restored.text)
+                        editor.replace(restored, reset = true)
                         voiceMode = false
                         mediaPanel = null
                         focusComposer = true
@@ -668,7 +679,7 @@ internal fun ConversationPage(
                     icon = Icons.Outlined.FormatQuote,
                     showChevron = false,
                     click = {
-                        edit(model.chatDraft(conversationId).copy(reference = message.id, referencePreview = ReferencePreview.from(message)))
+                        editLink(editor.current().copy(reference = message.id, referencePreview = ReferencePreview.from(message)))
                         voiceMode = false
                         mediaPanel = null
                         focusComposer = true

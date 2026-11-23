@@ -7,7 +7,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldDecorator
 import androidx.compose.foundation.text.input.TextFieldLineLimits
-import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AlternateEmail
 import androidx.compose.material3.*
@@ -33,13 +32,19 @@ import local.aichat.data.ChatDraft
 import local.aichat.data.Friend
 import local.aichat.ui.MentionPicker
 import local.aichat.ui.MentionOption
-import local.aichat.ui.rememberDraftInput
-import local.aichat.ui.showDraft
+import local.aichat.ui.DraftEditor
+import local.aichat.ui.draftUndo
 import org.json.JSONObject
 
-private val DraftSaver = listSaver(
-    save = { draft: ChatDraft -> listOf(draft.text, draft.links().toString()) },
-    restore = { ChatDraft.from(it[0], JSONObject(it[1])) },
+private val DraftSaver = listSaver<DraftEditor, String>(
+    save = { editor ->
+        val draft = editor.current()
+        val selection = editor.field.selection
+        listOf(draft.text, draft.links().toString(), selection.start.toString(), selection.end.toString())
+    },
+    restore = {
+        DraftEditor(ChatDraft.from(it[0], JSONObject(it[1])), TextRange(it[2].toInt(), it[3].toInt()))
+    },
 )
 
 @Composable
@@ -52,10 +57,10 @@ internal fun MomentCommentBar(
     limit: Int,
     send: (String, String, Set<String>) -> Unit,
 ) {
-    var draft by rememberSaveable(stateSaver = DraftSaver) { mutableStateOf(ChatDraft()) }
-    val editor = rememberSaveable(saver = TextFieldState.Saver) {
-        TextFieldState(draft.text, TextRange(draft.text.length))
+    val editor = rememberSaveable(saver = DraftSaver) {
+        DraftEditor(ChatDraft(), TextRange.Zero)
     }
+    SideEffect { editor.maxLength = limit }
     var pick by remember { mutableStateOf(false) }
     var id by rememberSaveable { mutableStateOf(UUID.randomUUID().toString()) }
     var eligible by remember { mutableStateOf<Set<String>?>(null) }
@@ -63,10 +68,23 @@ internal fun MomentCommentBar(
     val focus = remember { FocusRequester() }
     val colors = MaterialTheme.colorScheme
     val label = target?.let { "回复 $it" } ?: "写评论"
-    val canSend = !busy && draft.text.isNotBlank() && !pick
+    val canSend = !busy && editor.field.text.isNotBlank() && !pick
+    var tracked by remember { mutableStateOf(editor.current()) }
+
+    fun committedDraft(): ChatDraft {
+        val draft = editor.current()
+        if (draft != tracked) {
+            tracked = draft
+            id = UUID.randomUUID().toString()
+        }
+        return draft
+    }
 
     fun submit() {
-        if (canSend) send(id, draft.text.trim(), draft.mentions.map { it.roleId }.toSet())
+        val draft = committedDraft()
+        if (!busy && !pick && draft.text.isNotBlank()) {
+            send(id, draft.text.trim(), draft.mentions.map { it.roleId }.toSet())
+        }
     }
 
     fun chooseMention() {
@@ -75,10 +93,13 @@ internal fun MomentCommentBar(
         pick = true
     }
 
-    val input = rememberDraftInput(limit) { change ->
-        draft = draft.edit(change.changes)
-        id = UUID.randomUUID().toString()
-        if (friends.isNotEmpty() && change.opensMention) chooseMention()
+    val canMention by rememberUpdatedState(friends.isNotEmpty())
+    LaunchedEffect(editor) {
+        snapshotFlow { editor.field.text.toString() }.collect {
+            val mention = editor.synchronize()
+            committedDraft()
+            if (canMention && mention) chooseMention()
+        }
     }
 
     LaunchedEffect(pick, postId) {
@@ -96,12 +117,16 @@ internal fun MomentCommentBar(
     }
     HorizontalDivider()
     Column(Modifier.fillMaxWidth().background(colors.surfaceContainer).padding(horizontal = 8.dp, vertical = 6.dp)) {
+        if (target != null) {
+            Text(label, Modifier.padding(start = 12.dp, bottom = 4.dp), maxLines = 1,
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             BasicTextField(
-                state = editor,
-                inputTransformation = input,
+                state = editor.field,
+                inputTransformation = editor.input,
                 enabled = !busy,
-                modifier = Modifier.weight(1f).focusRequester(focus).semantics { contentDescription = label },
+                modifier = Modifier.weight(1f).draftUndo(editor).focusRequester(focus).semantics { contentDescription = label },
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
                 cursorBrush = SolidColor(colors.primary),
                 lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 4),
@@ -114,7 +139,9 @@ internal fun MomentCommentBar(
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         contentAlignment = Alignment.CenterStart,
                     ) {
-                        if (editor.text.isEmpty()) Text(label, color = colors.onSurfaceVariant, maxLines = 1)
+                        if (target == null && editor.field.text.isEmpty()) {
+                            Text(label, color = colors.onSurfaceVariant, maxLines = 1)
+                        }
                         field()
                     }
                 },
@@ -140,17 +167,17 @@ internal fun MomentCommentBar(
             },
             dismiss = { pick = false },
             select = { friend ->
+                val draft = editor.current()
                 val updated = draft.mention(
                     roleId = friend.id,
                     name = friend.name,
-                    start = editor.selection.min,
-                    end = editor.selection.max,
+                    start = editor.field.selection.min,
+                    end = editor.field.selection.max,
                     maxLength = limit,
                 )
                 if (updated != draft) {
-                    draft = updated
-                    editor.showDraft(updated.text, updated.mentions.last().end + 1)
-                    id = UUID.randomUUID().toString()
+                    editor.replace(updated, updated.mentions.last().end + 1)
+                    committedDraft()
                 }
                 pick = false
             },

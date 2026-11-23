@@ -509,15 +509,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         draftSelections[mutable.value.identityKey to conversationId]
             ?.takeIf { it.first == text }?.second ?: TextRange(text.length)
 
-    internal fun rememberDraftSelection(identity: String, conversationId: String, text: String, selection: TextRange) {
+    internal fun persistDraft(identity: String, conversationId: String, value: ChatDraft, selection: TextRange) {
+        val session = accounts.session ?: return
+        if (identity(session) != identity) return
         val key = identity to conversationId
-        if (text.isEmpty()) draftSelections.remove(key)
-        else draftSelections[key] = text to selection
+        if (value.text.isEmpty()) draftSelections.remove(key)
+        else draftSelections[key] = value.text to selection
+        if (chatDraft(conversationId).copy(updatedAt = 0) != value.copy(updatedAt = 0)) {
+            draft(conversationId, value)
+        }
     }
 
     fun chatDraft(conversationId: String): ChatDraft = mutable.value.chat.drafts[conversationId] ?: ChatDraft()
 
-    fun draft(conversationId: String, value: ChatDraft) {
+    private fun draft(conversationId: String, value: ChatDraft) {
         val session = accounts.session ?: return
         val updated = value.touched(after = chatDraft(conversationId).updatedAt)
         val identity = identity(session)

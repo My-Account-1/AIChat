@@ -26,6 +26,13 @@ data class ChatDraft(
             )
         }
 
+    /** 系统直接替换文本时，保留未被替换区间中的提及。 */
+    internal fun reconcileText(value: String): ChatDraft {
+        val start = text.commonPrefixWith(value).length
+        val suffix = text.substring(start).commonSuffixWith(value.substring(start)).length
+        return replace(value, start, text.length - suffix)
+    }
+
     private fun replace(value: String, start: Int, end: Int): ChatDraft {
         val shift = value.length - text.length
         return copy(

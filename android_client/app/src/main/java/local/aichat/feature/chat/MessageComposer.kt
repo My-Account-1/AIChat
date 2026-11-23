@@ -4,10 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.TextFieldDecorator
 import androidx.compose.foundation.text.input.TextFieldLineLimits
-import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AddCircleOutline
 import androidx.compose.material.icons.outlined.Keyboard
@@ -24,11 +22,12 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import local.aichat.ui.DraftEditor
+import local.aichat.ui.draftUndo
 
 @Composable
 internal fun MessageComposer(
-    value: TextFieldState,
-    change: InputTransformation,
+    value: DraftEditor,
     send: () -> Unit,
     focus: FocusRequester,
     busy: Boolean,
@@ -60,11 +59,11 @@ internal fun MessageComposer(
             }
         } else
             BasicTextField(
-                state = value,
-                inputTransformation = change,
+                state = value.field,
+                inputTransformation = value.input,
                 enabled = !busy,
                 modifier =
-                    Modifier.weight(1f).focusRequester(focus).onFocusChanged {
+                    Modifier.weight(1f).draftUndo(value).focusRequester(focus).onFocusChanged {
                         if (it.isFocused) edit()
                     }.semantics {
                         contentDescription = "消息"
@@ -93,7 +92,7 @@ internal fun MessageComposer(
                 contentDescription = if (panel == ComposerPanel.Stickers) "关闭表情" else "表情",
             )
         }
-        if (voice == null && value.text.isNotBlank() && !busy)
+        if (voice == null && value.field.text.isNotBlank() && !busy)
             Button(
                 onClick = send,
                 enabled = !busy,
