@@ -22,7 +22,7 @@ internal class ChatProjection(private val store: LocalStore) {
             identity = account
             snapshot = currentSnapshot
             revision = 0
-            chat = ChatData()
+            chat = ChatData(snapshotEpoch = currentSnapshot)
         }
         if (session == null) return chat
 

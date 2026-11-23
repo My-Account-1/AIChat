@@ -11,7 +11,7 @@ from aichat.modules.accounts import AccountError
 from aichat.modules.activity.schedule import cancel_wakes
 from aichat.modules.chat import history as chat_history
 from aichat.modules.chat.access import (
-    ChatAccess, direct_members, direct_state, message_audience, require_chat, shared_roster,
+    ChatAccess, direct_members, direct_state, message_delivery, require_chat, shared_roster,
     visible_records,
 )
 from aichat.storage.contacts import DirectContact, DirectMember
@@ -414,13 +414,13 @@ class ChatStore:
             message, links = links, asset = media,
             references = reference_previews(session = session, links = {message.id: links}),
         )
-        for account_id in message_audience(session = session, message = message):
+        for account_id, generation in message_delivery(session = session, message = message).items():
             emit(
                 session = session,
                 account_id = account_id,
                 kind = 'message.upsert',
                 entity_id = message.id,
-                payload = value,
+                payload = {'delivery_membership_id': generation},
             )
         return value
 

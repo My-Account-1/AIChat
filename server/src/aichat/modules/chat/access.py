@@ -160,12 +160,6 @@ def require_chat(*, session: Session, conversation_id: str, account_id: str) -> 
     return ChatAccess(conversation = conversation)
 
 
-def shared_recipients(*, session: Session, group_id: str) -> tuple[str, ...]:
-    return tuple(session.scalars(statement = select(SharedMember.account_id).where(
-        SharedMember.group_id == group_id, SharedMember.cutoff.is_(None),
-    )))
-
-
 def shared_roster(*, session: Session, group_id: str, with_profiles: bool = True):
     statement = select(SharedMember, Account).join(
         Account, Account.id == SharedMember.account_id,
@@ -176,14 +170,21 @@ def shared_roster(*, session: Session, group_id: str, with_profiles: bool = True
     return session.execute(statement = statement.options(load_only(*fields))).all()
 
 
-def message_audience(*, session: Session, message: Message) -> tuple[str, ...]:
-    """共享记录只投递给当前入口仍可见的成员。"""
+def message_delivery(*, session: Session, message: Message) -> dict[str, str | None]:
+    """发布时登记各接收方实际收到消息的关系代次。"""
     kind = session.get(entity = Conversation, ident = message.conversation_id).kind
     if kind == ConversationKind.SHARED:
-        return shared_recipients(session = session, group_id = message.conversation_id)
+        return dict(session.execute(
+            statement = select(SharedMember.account_id, SharedMember.membership_id).where(
+                SharedMember.group_id == message.conversation_id,
+                SharedMember.cutoff.is_(None),
+            )
+        ).all())
     if kind != ConversationKind.HUMAN:
-        return (message.account_id,)
-    return tuple(
-        member.account_id for member in direct_members(session = session, contact_id = message.conversation_id)
+        return {message.account_id: None}
+    contact = session.get(entity = DirectContact, ident = message.conversation_id)
+    return {
+        member.account_id: contact.accepted_id
+        for member in direct_members(session = session, contact_id = contact.id)
         if not member.hidden
-    )
+    }

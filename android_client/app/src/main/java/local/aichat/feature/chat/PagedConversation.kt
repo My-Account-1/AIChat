@@ -40,7 +40,7 @@ internal fun PagedConversation(
     latest: () -> Unit, memberProfile: (String, String, Boolean) -> Unit = { _, _, _ -> },
 ) {
     val historyScope = state.chat.historyAccess[target.id] ?: return
-    key(state.identityKey, target.id, historyScope, anchor) {
+    key(state.identityKey, state.chat.snapshotEpoch, target.id, historyScope, anchor) {
         ConversationWindow(state, target, model, anchor, back, info, search, locate, latest, memberProfile, historyScope)
     }
 }

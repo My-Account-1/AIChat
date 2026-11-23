@@ -546,6 +546,20 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         saveEntity(session, "conversation", id, current)
     }
 
+    /** 历史响应写入时读取当前持久化的会话范围。 */
+    internal fun historyScope(session: Session, id: String): HistoryAccess? {
+        val summary = entity(session, "conversation", id) ?: return null
+        if (summary.getString("type") == "shared") {
+            val group = entity(session, "shared_group", id) ?: return null
+            return HistoryAccess(
+                state = group.getString("state"),
+                generation = group.getString("membership_id"),
+                cutoff = if (group.isNull("cutoff")) null else group.getLong("cutoff"),
+            )
+        }
+        return HistoryAccess(summary.getString("state"), summary.optionalString("membership_id"))
+    }
+
     private fun trimTimeline(session: Session, conversationId: String) {
         writableDatabase.execSQL(
             """DELETE FROM entities WHERE server_id = ? AND account_id = ?
@@ -572,8 +586,10 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             ensureAccount(session)
             val account = arrayOf(session.serverId, session.accountId)
             if (replace) {
-                db.delete("entities", """server_id = ? AND account_id = ?
-                    AND kind NOT IN ('defaults', 'activity_limits', 'message', 'chat_window')""", account)
+                val rewind = page.cursor < cursor(session)
+                val retained = if (rewind) "'defaults', 'activity_limits'" else
+                    "'defaults', 'activity_limits', 'message', 'chat_window'"
+                db.delete("entities", "server_id = ? AND account_id = ? AND kind NOT IN ($retained)", account)
                 db.execSQL("UPDATE accounts SET snapshot = snapshot + 1 WHERE server_id = ? AND account_id = ?", account)
             }
             val appliedThrough = if (replace) 0 else cursor(session)
@@ -603,7 +619,12 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                         session, kind.entity, JSONObject(event.payload.toString()),
                     )
                     SyncKind.Message -> {
-                        val message = JSONObject(event.payload.toString()).put("sync_snapshot", timelineEpoch)
+                        val message = JSONObject(event.payload.toString())
+                        if (message.has("delivery_membership_id")) {
+                            message.put("sync_snapshot", timelineEpoch)
+                        } else {
+                            preserveDelivery(session, event.id, message)
+                        }
                         saveEntity(session, kind.entity, event.id, message)
                         clearOutbox(session, event.id)
                         timelines.add(message.getString("conversation_id"))
@@ -632,11 +653,8 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                 )
             }
             for (recent in page.recentUnread) {
-                val existing = entity(session, "message", recent.id)
                 val message = recent.payload()
-                existing?.optLong("sync_snapshot", -1L)?.takeIf { it >= 0 }?.let {
-                    message.put("sync_snapshot", it)
-                }
+                preserveDelivery(session, recent.id, message)
                 saveEntity(session, "message", recent.id, message)
                 clearOutbox(session, recent.id)
                 timelines.add(recent.conversationId)
@@ -653,6 +671,14 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
+        }
+    }
+
+    private fun preserveDelivery(session: Session, id: String, payload: JSONObject) {
+        val existing = entity(session, "message", id) ?: return
+        if (existing.has("sync_snapshot") && existing.has("delivery_membership_id")) {
+            payload.put("sync_snapshot", existing.getLong("sync_snapshot"))
+            payload.put("delivery_membership_id", existing.get("delivery_membership_id"))
         }
     }
 }

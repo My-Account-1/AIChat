@@ -114,7 +114,7 @@ internal class SharedGroupRepository(private val accounts: AccountRepository) {
     private suspend fun update(path: String, body: JSONObject, method: String = "POST"): SharedGroup {
         val session = checkNotNull(accounts.session)
         val value = accounts.command(session, path, method, body)
-        accounts.commit(session) { accounts.local.saveRevisionedEntity(session, "shared_group", value) }
+        accounts.commitProjection(session) { accounts.local.saveRevisionedEntity(session, "shared_group", value) }
         accounts.pullAfterWrite(session)
         return SharedGroup.from(value)
     }

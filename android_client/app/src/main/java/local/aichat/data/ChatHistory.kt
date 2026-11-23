@@ -1,6 +1,7 @@
 package local.aichat.data
 
 import android.net.Uri
+import java.io.IOException
 import java.util.TreeMap
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -59,7 +60,7 @@ internal class ChatHistory(private val accounts: AccountRepository) {
         for ((conversation, value) in accounts.local.historyWindows(session, id)) {
             context.ensureActive()
             val access = scopes[conversation] ?: continue
-            for (page in cachedPages(value, access)) {
+            for (page in cachedPages(value)) {
                 val rows = page.getJSONArray("messages")
                 for (index in 0 until rows.length()) {
                     context.ensureActive()
@@ -102,7 +103,7 @@ internal class ChatHistory(private val accounts: AccountRepository) {
 
     private fun cachedWindows(id: String, access: HistoryAccess): List<MessageWindow> {
         val session = accounts.session ?: return emptyList()
-        val pages = cachedPages(accounts.local.entity(session, "chat_window", id), access).mapNotNull { value ->
+        val pages = cachedPages(accounts.local.entity(session, "chat_window", id)).mapNotNull { value ->
             val page = MessageWindow.from(value)
             val rows = page.messages.filter { access.allows(it.seq) }
             if (rows.isEmpty()) null else CachedPage(
@@ -129,26 +130,27 @@ internal class ChatHistory(private val accounts: AccountRepository) {
             MessageWindow(rows, older = !reachesStart, newer = rows.last().seq < tail, latestSeq = tail)
         }
         val spans = mutableListOf<MutableList<ChatMessage>>()
-        var previousEpoch = -1L
+        var previousDelivery: Pair<Long, String?>? = null
         for (value in recent) {
             val seq = value.getLong("seq")
             val covered = windows.any { seq in it.messages.first().seq..it.messages.last().seq }
-            val epoch = value.optLong("sync_snapshot", -1L)
+            val delivery = if (value.has("sync_snapshot") && value.has("delivery_membership_id")) {
+                value.getLong("sync_snapshot") to value.optionalString("delivery_membership_id")
+            } else null
             if (!covered) {
                 val row = ChatMessage.from(value)
-                if (epoch >= 0L && epoch == previousEpoch) spans.last().add(row)
+                if (delivery != null && delivery == previousDelivery) spans.last().add(row)
                 else spans.add(mutableListOf(row))
             }
-            previousEpoch = if (covered) -1L else epoch
+            previousDelivery = if (covered) null else delivery
         }
         return windows + spans.map { rows ->
             MessageWindow(rows, older = true, newer = rows.last().seq < tail, latestSeq = tail, confirmed = false)
         }
     }
 
-    private fun cachedPages(value: JSONObject?, access: HistoryAccess): List<JSONObject> {
+    private fun cachedPages(value: JSONObject?): List<JSONObject> {
         if (value == null) return emptyList()
-        if (value.optString("history_scope") != access.cacheKey && access.cutoff == null) return emptyList()
         val pages = value.getJSONArray("pages")
         return (0 until pages.length()).map(pages::getJSONObject)
     }
@@ -161,20 +163,24 @@ internal class ChatHistory(private val accounts: AccountRepository) {
             else -> ""
         }
         val session = accounts.current()
+        val snapshot = accounts.local.snapshotVersion(session)
         val value = accounts.command(
             session = session, path = "/v1/conversations/$id/messages?limit=40$position", method = "GET",
         )
         val result = MessageWindow.from(value)
         accounts.commit(session) {
+            if (accounts.local.snapshotVersion(session) != snapshot || accounts.local.historyScope(session, id) != access) {
+                throw IOException("会话历史已更新，请重新加载")
+            }
             val head = position.isEmpty()
             val key = position.ifEmpty { "head" }
-            val existing = cachedPages(accounts.local.entity(session, "chat_window", id), access)
+            val existing = cachedPages(accounts.local.entity(session, "chat_window", id))
                 .filterNot { it.getString("key") == key }
             val saved = listOf(value.put("key", key).put("head", head)) + existing
             val pages = saved.filter { it.getBoolean("head") } + saved.filterNot { it.getBoolean("head") }.take(7)
             accounts.local.saveEntity(
                 session, "chat_window", id,
-                JSONObject().put("history_scope", access.cacheKey).put("pages", JSONArray(pages)),
+                JSONObject().put("pages", JSONArray(pages)),
             )
         }
         return result

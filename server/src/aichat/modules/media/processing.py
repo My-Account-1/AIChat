@@ -23,8 +23,7 @@ from aichat.adapters.media import MediaFailure, MediaGateway
 from aichat.adapters.request_scope import admit_call, check_reply_scope
 from aichat.config import PLAIN_FORMATS, ModelService, Settings
 from aichat.modules.accounts import AccountError
-from aichat.modules.chat.access import message_audience
-from aichat.modules.chat.messages import message_payloads
+from aichat.modules.chat.access import message_delivery
 from aichat.modules.media.assets import Assets, sticker_event
 from aichat.modules.memory.text import HAN, terms
 from aichat.modules.sync import emit
@@ -161,14 +160,11 @@ class MediaProcessor:
                     )
                 else:
                     dirty.from_seq = min(dirty.from_seq, sequence)
-        payloads = message_payloads(session = session, rows = personal) + message_payloads(
-            session = session, rows = stickers, include_notes = False,
-        )
-        for row, payload in zip(personal + stickers, payloads, strict = True):
-            for account_id in message_audience(session = session, message = row):
+        for row in personal + stickers:
+            for account_id in message_delivery(session = session, message = row):
                 emit(
                     session = session, account_id = account_id, kind = 'message.upsert',
-                    entity_id = row.id, payload = payload,
+                    entity_id = row.id, payload = {},
                 )
 
     def note(self, *, asset_id: str, source: str, status: str, text: str = '') -> None:

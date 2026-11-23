@@ -209,8 +209,12 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
 
     /** 等待已发出的同步读取先入库，再合入服务端已经确认的已读位置。 */
     internal suspend fun confirmRead(expected: Session, receipt: JSONObject, generation: String?) =
+        commitProjection(expected) { local.confirmRead(expected, receipt, generation) }
+
+    /** 同步先应用已读取的快照，后续回执再合入当前投影。 */
+    internal suspend fun <T> commitProjection(expected: Session, write: () -> T): T =
         eventsLock.withLock {
-            commit(expected) { local.confirmRead(expected, receipt, generation) }
+            commit(expected, write)
         }
 
     /** 连接变更与旧请求的本地提交共用同一个会话检查。 */

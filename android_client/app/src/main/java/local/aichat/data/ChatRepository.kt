@@ -14,7 +14,7 @@ class ChatRepository(private val accounts: AccountRepository) {
     internal suspend fun syncDefaults(session: Session) {
         val value = accounts.command(session = session, path = "/v1/defaults", method = "GET")
         val limits = accounts.command(session = session, path = "/v1/activity-limits", method = "GET")
-        accounts.commit(session) {
+        accounts.commitProjection(session) {
             local.saveEntity(session, "defaults", session.accountId, value)
             local.saveEntity(session, "activity_limits", session.accountId, limits)
         }
@@ -31,7 +31,7 @@ class ChatRepository(private val accounts: AccountRepository) {
     suspend fun create(path: String, kind: String, body: JSONObject): JSONObject {
         val session = accounts.current()
         val result = accounts.command(session = session, path = path, method = "POST", body = body)
-        accounts.commit(session) { local.saveEntity(session, kind, result.getString("id"), result) }
+        accounts.commitProjection(session) { local.saveEntity(session, kind, result.getString("id"), result) }
         accounts.pullAfterWrite(session)
         return result
     }
@@ -41,7 +41,7 @@ class ChatRepository(private val accounts: AccountRepository) {
         val session = accounts.current()
         val result = accounts.command(session, "/v1/contacts/lookup?username=$encoded", "GET")
         val contact = result.optJSONObject("contact")
-        if (contact != null) accounts.commit(session) { local.saveRevisionedEntity(session, "contact", contact) }
+        if (contact != null) accounts.commitProjection(session) { local.saveRevisionedEntity(session, "contact", contact) }
         return ContactLookup(
             peer = Person.from(result.getJSONObject("peer")),
             contact = contact?.let(HumanContact::from),
@@ -70,7 +70,7 @@ class ChatRepository(private val accounts: AccountRepository) {
     private suspend fun contactCommand(path: String, method: String, body: JSONObject) {
         val session = accounts.current()
         val result = accounts.command(session, path, method, body)
-        accounts.commit(session) { local.saveRevisionedEntity(session, "contact", result) }
+        accounts.commitProjection(session) { local.saveRevisionedEntity(session, "contact", result) }
         accounts.pullAfterWrite(session)
     }
 

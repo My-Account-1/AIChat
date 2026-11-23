@@ -117,7 +117,6 @@ data class ChatMessage(
 /** 当前可读会话的代次及历史截止位置，供缓存、搜索与会话列表共用。 */
 data class HistoryAccess(val state: String, val generation: String? = null, val cutoff: Long? = null) {
     val canSend get() = state == "active" && cutoff == null
-    internal val cacheKey get() = "$state:$generation:$cutoff"
 
     fun allows(sequence: Long): Boolean = cutoff == null || sequence <= cutoff
 }
@@ -126,6 +125,7 @@ data class CharacterPreset(val id: String, val config: JSONObject)
 
 /** 服务端投影与本地草稿、待发送记录分别读取。 */
 data class ChatData(
+    val snapshotEpoch: Long = 0,
     val friends: List<Friend> = emptyList(),
     val conversations: List<ChatSummary> = emptyList(),
     val messagesByConversation: Map<String, List<ChatMessage>> = emptyMap(),

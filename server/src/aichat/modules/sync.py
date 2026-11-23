@@ -23,7 +23,7 @@ def emit(*, session: Session, account_id: str, kind: str, entity_id: str, payloa
         account_id = account_id,
         kind = kind,
         entity_id = entity_id,
-        payload = {} if kind.replays_current or kind is SyncKind.MESSAGE else payload,
+        payload = {} if kind.replays_current else payload,
         created_at = datetime.now(tz = timezone.utc).isoformat(),
     )
     session.add(instance = event)
@@ -65,7 +65,8 @@ class SyncLog:
 
     def read(self, *, account_id: str, after: int) -> dict:
         with self.database.session() as session:
-            if after < self._floor(session = session, account_id = account_id):
+            floor = self._floor(session = session, account_id = account_id)
+            if after < floor or after > self._latest(session = session, account_id = account_id):
                 from aichat.modules.accounts import AccountError
 
                 raise AccountError(message = '需要重建同步副本', status = 409, code = 'snapshot_required')
@@ -155,7 +156,10 @@ class SyncLog:
         for row, kind in selected_kinds:
             if kind is SyncKind.MESSAGE:
                 if row.entity_id in records:
-                    result.append(self._value(row) | {'payload': records[row.entity_id]})
+                    payload = records[row.entity_id]
+                    if 'delivery_membership_id' in row.payload:
+                        payload = payload | {'delivery_membership_id': row.payload['delivery_membership_id']}
+                    result.append(self._value(row) | {'payload': payload})
             elif kind.replays_current:
                 key = (kind.family, row.entity_id)
                 if row.seq == latest[key]:
