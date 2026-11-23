@@ -184,138 +184,140 @@ internal fun MemoryScreen(
         else -> "群聊"
     }
     Header(title = "记忆", back = back)
-    Column(Modifier.fillMaxSize().imePadding()) {
-        val current = sources.firstOrNull { it.id == (conversationId ?: friend.conversationId) }
-        SettingRow("记忆来源", value = current?.title ?: sourceTitle, click = {
-            sourceRefresh++
-            picker = "source"
-        })
+    LazyColumn(Modifier.fillMaxSize().imePadding(), state = scroll) {
+        item(key = "controls") {
+            Column(Modifier.fillMaxWidth()) {
+                val current = sources.firstOrNull { it.id == (conversationId ?: friend.conversationId) }
+                SettingRow("记忆来源", value = current?.title ?: sourceTitle, click = {
+                    sourceRefresh++
+                    picker = "source"
+                })
 
-        if (current != null) SwitchRow(
-            label = if (current.kind == "shared_chat") "允许在私聊和个人群中使用" else "允许在其他会话使用",
-            checked = current.crossAllowed,
-            enabled = connected && savingSource == null,
-            modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
-            change = { allowed ->
-                if (savingSource == null) {
-                    savingSource = current.id
-                    accessError = null
-                    saves.launch {
-                        try {
-                            model.setMemoryAccess(friend.id, current.id, allowed)
-                            sources = sources.map { if (it.id == current.id) it.copy(crossAllowed = allowed) else it }
-                        } catch (error: IOException) {
-                            accessError = (error as? ApiException)?.message ?: "记忆权限保存失败"
-                        } finally {
-                            savingSource = null
+                if (current != null) SwitchRow(
+                    label = if (current.kind == "shared_chat") "允许在私聊和个人群中使用" else "允许在其他会话使用",
+                    checked = current.crossAllowed,
+                    enabled = connected && savingSource == null,
+                    modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
+                    change = { allowed ->
+                        if (savingSource == null) {
+                            savingSource = current.id
+                            accessError = null
+                            saves.launch {
+                                try {
+                                    model.setMemoryAccess(friend.id, current.id, allowed)
+                                    sources = sources.map { if (it.id == current.id) it.copy(crossAllowed = allowed) else it }
+                                } catch (error: IOException) {
+                                    accessError = (error as? ApiException)?.message ?: "记忆权限保存失败"
+                                } finally {
+                                    savingSource = null
+                                }
+                            }
+                        }
+                    },
+                )
+                if (current != null && savingSource == current.id) LinearProgressIndicator(Modifier.fillMaxWidth())
+                accessError?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
+                Spacer(Modifier.height(10.dp))
+                SettingRow(
+                    "日期",
+                    value = start?.let {
+                        val from = pickerDate(it)
+                        if (it == end) from.toString() else "$from 至 ${pickerDate(checkNotNull(end))}"
+                    } ?: "全部日期",
+                    click = { picker = "date" },
+                )
+                Row(
+                    Modifier.fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surface)
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextField(
+                        value = text,
+                        onValueChange = { text = it.take(1500) },
+                        label = { Text("搜索${sourceTitle}记录") },
+                        colors = TextFieldDefaults.colors(
+                            focusedContainerColor = MaterialTheme.colorScheme.background,
+                            unfocusedContainerColor = MaterialTheme.colorScheme.background,
+                            focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
+                            unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
+                        ),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { search() }),
+                    )
+                    IconButton(onClick = { search() }, enabled = !loading) {
+                        Icon(Icons.Outlined.Search, contentDescription = "搜索")
+                    }
+                }
+                if (query.isNotBlank()) {
+                    Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                        OptionSegments(listOf("关键词", "语义"), if (keyword) 0 else 1) {
+                            val selected = it == 0
+                            if (keyword != selected) {
+                                keyword = selected
+                                refresh++
+                            }
                         }
                     }
                 }
-            },
-        )
-        if (current != null && savingSource == current.id) LinearProgressIndicator(Modifier.fillMaxWidth())
-        accessError?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
-        Spacer(Modifier.height(10.dp))
-        SettingRow(
-            "日期",
-            value = start?.let {
-                val from = pickerDate(it)
-                if (it == end) from.toString() else "$from 至 ${pickerDate(checkNotNull(end))}"
-            } ?: "全部日期",
-            click = { picker = "date" },
-        )
-        Row(
-            Modifier.fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surface)
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TextField(
-                value = text,
-                onValueChange = { text = it.take(1500) },
-                label = { Text("搜索${sourceTitle}记录") },
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = MaterialTheme.colorScheme.background,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.background,
-                    focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                    unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                ),
-                singleLine = true,
-                modifier = Modifier.weight(1f),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { search() }),
-            )
-            IconButton(onClick = { search() }, enabled = !loading) {
-                Icon(Icons.Outlined.Search, contentDescription = "搜索")
-            }
-        }
-        if (query.isNotBlank()) {
-            Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                OptionSegments(listOf("关键词", "语义"), if (keyword) 0 else 1) {
-                    val selected = it == 0
-                    if (keyword != selected) {
-                        keyword = selected
-                        refresh++
-                    }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = if (query.isNotBlank()) "搜索结果" else sourceTitle,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                val status = when (semanticStatus) {
+                    "keyword_only" -> "语义检索暂不可用 · 可搜索关键词"
+                    "pending", "partial" -> "语义索引构建中"
+                    "partial_unavailable" -> "部分新记录等待建立语义索引"
+                    else -> null
+                }
+                if (status != null) Text(
+                    status,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                queryError?.let { reason ->
+                    Text(reason, Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
-        Spacer(Modifier.height(6.dp))
-        Text(
-            text = if (query.isNotBlank()) "搜索结果" else sourceTitle,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            style = MaterialTheme.typography.labelLarge,
-        )
-        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-        val status = when (semanticStatus) {
-            "keyword_only" -> "语义检索暂不可用 · 可搜索关键词"
-            "pending", "partial" -> "语义索引构建中"
-            "partial_unavailable" -> "部分新记录等待建立语义索引"
-            else -> null
-        }
-        if (status != null) Text(
-            status,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            style = MaterialTheme.typography.bodySmall,
-        )
-        queryError?.let { reason ->
-            Text(reason, Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-        }
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = scroll) {
-            if (records.isEmpty() && !loading && loadError == null) {
-                item {
-                    Text(
-                        if (query.isBlank()) "暂无记录" else "没有找到相关记录",
-                        modifier = Modifier.padding(20.dp),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+        if (records.isEmpty() && !loading && loadError == null) {
+            item {
+                Text(
+                    if (query.isBlank()) "暂无记录" else "没有找到相关记录",
+                    modifier = Modifier.padding(20.dp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
-            items(records, key = { it.id }) { record ->
-                RecordRow(record = record, open = { select(record.id) }, compact = true)
-            }
-            val error = loadError
-            if (error != null)
-                item {
-                    SettingRow(title = error, value = "重试", click = {
-                        if (!loading) scope.launch { load(before = nextBefore) }
-                    })
-                }
-            else if (nextBefore != null)
-                item {
-                    SettingRow(
-                        title = "更早记录",
-                        click =
-                            if (loading) null
-                            else {
-                                { scope.launch { load(before = nextBefore) } }
-                            },
-                    )
-                }
         }
+        items(records, key = { it.id }) { record ->
+            RecordRow(record = record, open = { select(record.id) }, compact = true)
+        }
+        val error = loadError
+        if (error != null)
+            item {
+                SettingRow(title = error, value = "重试", click = {
+                    if (!loading) scope.launch { load(before = nextBefore) }
+                })
+            }
+        else if (nextBefore != null)
+            item {
+                SettingRow(
+                    title = "更早记录",
+                    click =
+                        if (loading) null
+                        else {
+                            { scope.launch { load(before = nextBefore) } }
+                        },
+                )
+            }
     }
 }
 
