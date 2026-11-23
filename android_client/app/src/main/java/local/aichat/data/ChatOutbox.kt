@@ -133,6 +133,11 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
             if (staged != null) {
                 val input = media.stagedInput(session, staged)
                 val uploaded = media.upload(staged.kind, input, staged.id, session)
+                try {
+                    media.cacheUploaded(session, staged, uploaded)
+                } catch (_: IOException) {
+                    // 缓存空间不足时仍可确认发送，打开附件时从服务器读取。
+                }
                 links = links.copy(asset = uploaded)
                 accounts.commit(session) { local.confirmUpload(session, message.id, links) }
             }
@@ -141,7 +146,7 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
                     .put("membership_id", message.membershipId ?: JSONObject.NULL),
             )
             val value = accounts.command(session, "/v1/conversations/$conversation/messages", "POST", body)
-            accounts.commit(session) { local.confirmSent(session, value) }
+            accounts.commitProjection(session) { local.confirmSent(session, value) }
             links.asset?.takeIf { it.id == message.id }?.let { media.releaseStaged(session, it) }
             backoff.remove(conversation)
         } catch (error: IllegalArgumentException) {

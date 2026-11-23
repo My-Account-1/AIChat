@@ -133,6 +133,20 @@ class MediaRepository(
         path(pendingDirectory, session, asset).delete()
     }
 
+    /** 确认上传后保留本机副本，已打开的预览可以跨越发件箱确认。 */
+    internal fun cacheUploaded(session: Session, staged: MediaAsset, uploaded: MediaAsset) {
+        val source = path(pendingDirectory, session, staged)
+        val destination = path(directory, session, uploaded)
+        if (source.length() != uploaded.size) return
+        val partial = File.createTempFile("upload-", ".part", destination.parentFile)
+        try {
+            Files.copy(source.toPath(), partial.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            Files.move(partial.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            partial.delete()
+        }
+    }
+
     internal fun cleanStaged(session: Session, keep: Set<String>) {
         folder(pendingDirectory, session).listFiles()?.forEach { file ->
             if (file.nameWithoutExtension !in keep) file.delete()
@@ -171,12 +185,12 @@ class MediaRepository(
 
     suspend fun file(asset: MediaAsset): File {
         val session = accounts.session ?: throw ApiException(401, "请重新登录")
+        val destination = path(directory, session, asset)
+        if (destination.isFile && destination.length() == asset.size) return destination
         if (asset.status == "staged") {
             stagedInput(session, asset)
             return path(pendingDirectory, session, asset)
         }
-        val destination = path(directory, session, asset)
-        if (destination.isFile && destination.length() == asset.size) return destination
         accounts.authenticated(session) { server ->
             remote.download(session, server, asset.id) { source ->
                 val partial = File.createTempFile("download-", ".part", destination.parentFile)

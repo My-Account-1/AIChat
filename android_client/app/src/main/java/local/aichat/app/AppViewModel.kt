@@ -69,7 +69,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val projection = Mutex()
     private val localWrites = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     private val pendingDrafts = mutableMapOf<Pair<String, String>, ChatDraft>()
-    private val submittedDrafts = mutableMapOf<Pair<String, String>, ChatDraft>()
+    private val submittedDrafts = mutableMapOf<Pair<String, String>, MutableSet<Long>>()
     private val draftSelections = mutableMapOf<Pair<String, String>, Pair<String, TextRange>>()
     private val submissions = mutableMapOf<Pair<String, String>, Job>()
     private val mutable = MutableStateFlow(AppState())
@@ -151,8 +151,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val unsaved = pendingDrafts.entries.fold(data.first.drafts) { current, (key, draft) ->
                 if (key.first == identity) current.withDraft(key.second, draft) else current
             }
-            val drafts = submittedDrafts.entries.fold(unsaved) { current, (key, draft) ->
-                if (key.first == identity && current[key.second] == draft) current - key.second else current
+            val drafts = submittedDrafts.entries.fold(unsaved) { current, (key, versions) ->
+                if (key.first == identity && current[key.second]?.updatedAt in versions) current - key.second else current
             }
             val previous = mutable.value
             mutable.update {
@@ -530,9 +530,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun draft(conversationId: String, value: ChatDraft) {
         val session = accounts.session ?: return
-        val updated = value.touched(after = chatDraft(conversationId).updatedAt)
         val identity = identity(session)
         val key = identity to conversationId
+        val updated = value.touched(after = maxOf(
+            chatDraft(conversationId).updatedAt,
+            submittedDrafts[key]?.maxOrNull() ?: 0,
+        ))
         pendingDrafts[key] = updated
         mutable.update { current ->
             if (current.identityKey == identity) {
@@ -562,9 +565,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ): Boolean {
         val session = accounts.session ?: return false
         val key = identity(session) to conversationId
-        if (consumeDraft && originalDraft != null) {
-            if (key in submittedDrafts || chatDraft(conversationId) != originalDraft) return false
-            submittedDrafts[key] = originalDraft
+        val submitted = originalDraft?.takeIf { consumeDraft }
+        if (submitted != null) {
+            if (chatDraft(conversationId) != submitted) return false
+            if (!submittedDrafts.getOrPut(key) { mutableSetOf() }.add(submitted.updatedAt)) return false
             mutable.update { it.copy(chat = it.chat.copy(drafts = it.chat.drafts - conversationId)) }
         }
         val id = UUID.randomUUID().toString()
@@ -587,7 +591,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 committed.complete(saved)
             }
             val saved = committed.await()
-            if (consumeDraft) submittedDrafts.remove(key)
+            if (submitted != null) {
+                val versions = submittedDrafts.getValue(key)
+                versions.remove(submitted.updatedAt)
+                if (versions.isEmpty()) submittedDrafts.remove(key)
+            }
             if (saved || consumeDraft) refresh()
             if (accounts.session == session) enqueued(saved)
             if (saved) outbox.requestDelivery()
