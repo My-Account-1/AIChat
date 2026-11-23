@@ -124,12 +124,13 @@ internal fun SearchPage(
     val remoteSearch = !contactsOnly && term.isNotEmpty()
     val membership = if (conversationId == null) index.historyScopes
         else index.historyScopes.filterKeys { it == conversationId }
-    var remoteRows by remember(term, membership) { mutableStateOf(emptyList<ChatMessage>()) }
-    var remoteBefore by remember(term, membership) { mutableStateOf<Long?>(null) }
-    var remoteLoading by remember(term, membership) { mutableStateOf(false) }
-    var remoteError by remember(term, membership) { mutableStateOf(false) }
-    var failedBefore by remember(term, membership) { mutableStateOf<Long?>(null) }
-    val jobs = key(term, membership) { rememberCoroutineScope() }
+    val searchKey = Triple(term, membership, state.chat.snapshotEpoch)
+    var remoteRows by remember(searchKey) { mutableStateOf(emptyList<ChatMessage>()) }
+    var remoteBefore by remember(searchKey) { mutableStateOf<Long?>(null) }
+    var remoteLoading by remember(searchKey) { mutableStateOf(false) }
+    var remoteError by remember(searchKey) { mutableStateOf(false) }
+    var failedBefore by remember(searchKey) { mutableStateOf<Long?>(null) }
+    val jobs = key(searchKey) { rememberCoroutineScope() }
     suspend fun fetch(position: Long?) {
         if (remoteLoading) return
         remoteLoading = true
@@ -145,7 +146,7 @@ internal fun SearchPage(
             remoteLoading = false
         }
     }
-    LaunchedEffect(term, membership, remoteSearch, state.connected, state.connection.httpEpoch) {
+    LaunchedEffect(searchKey, remoteSearch, state.connected, state.connection.httpEpoch) {
         if (remoteSearch && state.connected) {
             delay(250)
             fetch(null)
@@ -167,10 +168,10 @@ internal fun SearchPage(
         if (term.isEmpty() || conversationId != null) emptyList()
         else index.humanChats.values.filter { (it.active || !contactsOnly) && it.matchesName(term) }.sortedBy(HumanContact::displayName)
     }
-    var matches by remember(state.identityKey, term, membership) { mutableStateOf(emptyList<ChatMessage>()) }
-    var cachedBefore by remember(state.identityKey, term, membership) { mutableStateOf<Long?>(null) }
-    var cachedLoading by remember(state.identityKey, term, membership) { mutableStateOf(false) }
-    var cachedLoaded by remember(state.identityKey, term, membership) { mutableStateOf(!remoteSearch) }
+    var matches by remember(searchKey) { mutableStateOf(emptyList<ChatMessage>()) }
+    var cachedBefore by remember(searchKey) { mutableStateOf<Long?>(null) }
+    var cachedLoading by remember(searchKey) { mutableStateOf(false) }
+    var cachedLoaded by remember(searchKey) { mutableStateOf(!remoteSearch) }
     suspend fun fetchCached(position: Long?) {
         if (cachedLoading) return
         cachedLoading = true
@@ -183,7 +184,7 @@ internal fun SearchPage(
             cachedLoading = false
         }
     }
-    LaunchedEffect(state.identityKey, term, membership, remoteSearch) {
+    LaunchedEffect(searchKey, remoteSearch) {
         if (remoteSearch) {
             delay(250)
             fetchCached(null)
@@ -295,14 +296,16 @@ internal fun SearchPage(
         }
         if (remoteSearch && !remoteLoading && !state.connected) item {
             SearchHeading(if (state.connection.httpEpoch == 0L) "显示本机记录" else "离线 · 显示本机记录")
-            if (cachedBefore != null) SettingRow(
-                title = "更早缓存",
-                click = if (cachedLoading) null else ({ jobs.launch { fetchCached(cachedBefore) }; Unit }),
-            )
         } else if (remoteSearch && !remoteLoading && remoteError) item {
             SettingRow("服务器结果加载失败", value = "重试", click = { jobs.launch { fetch(failedBefore) } })
         } else if (remoteSearch && !remoteLoading && remoteBefore != null) item {
             SettingRow("更早结果", click = { jobs.launch { fetch(remoteBefore) } })
+        }
+        if (remoteSearch && (!state.connected || remoteError) && cachedBefore != null) item {
+            SettingRow(
+                title = "更早缓存",
+                click = if (cachedLoading) null else ({ jobs.launch { fetchCached(cachedBefore) }; Unit }),
+            )
         }
         if (term.isNotEmpty() && friends.isEmpty() && people.isEmpty() && groups.isEmpty() &&
             sharedGroups.isEmpty() && visibleMatches.isEmpty() && cachedLoaded && !cachedLoading && !remoteLoading && !remoteError &&

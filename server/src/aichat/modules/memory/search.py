@@ -6,7 +6,7 @@ from datetime import UTC
 from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import or_, bindparam, column, func, literal_column, select, table
+from sqlalchemy import bindparam, column, func, literal_column, or_, select, table
 from sqlalchemy.orm import Session
 
 from aichat.adapters.credentials import CredentialFailure
@@ -98,6 +98,15 @@ class Match:
     excerpt: str
     start: int
     end: int
+
+
+@dataclass(frozen = True)
+class Candidates:
+    """记录候选顺序、文字命中及无需重排即可采用的候选。"""
+
+    parts: list[list[Match]]
+    lexical: set[int]
+    ranked_locally: list[list[Match]]
 
 
 class Memory:
@@ -314,7 +323,7 @@ class Memory:
         query_terms: set[str],
         vector: bytes | None,
         excluded: set[str],
-    ) -> tuple[list[list[Match]], set[int]]:
+    ) -> Candidates:
         with self.database.session() as session:
             allowed = access(session = session, scope = scope)
             conditions = request.predicates()
@@ -367,7 +376,7 @@ class Memory:
                 )
             ids = set(lexical) | set(semantic)
             if not ids:
-                return [], set()
+                return Candidates(parts = [], lexical = set(), ranked_locally = [])
             by_chunk = {key: [] for key in ids}
             rows = session.execute(
                 statement = select(ChunkSource, Message, MemoryText.body)
@@ -385,6 +394,12 @@ class Memory:
                         end = source.end,
                     )
                 )
+            complete = set(semantic)
+            if semantic and conditions:
+                sizes = session.execute(statement = select(ChunkSource.chunk_id, func.count())
+                    .where(ChunkSource.chunk_id.in_(semantic)).group_by(ChunkSource.chunk_id))
+                # 仅全段符合筛选条件时，段向量本身足以支持命中。
+                complete = {key for key, count in sizes if len(by_chunk[key]) == count}
         # 词项权重只由真正命中筛选条件的正文计算。
         chunk_terms = {
             key: set(terms('\n'.join(item.excerpt for item in parts))) & query_terms
@@ -397,9 +412,11 @@ class Memory:
         ordered = sorted(fused, key = lambda key: (-fused[key], -by_chunk[key][-1].row.seq, key))[
             : self.options.rerank_candidates
         ]
-        return [by_chunk[key] for key in ordered], {
-            index for index, key in enumerate(ordered) if chunk_terms[key]
-        }
+        return Candidates(
+            parts = [by_chunk[key] for key in ordered],
+            lexical = {index for index, key in enumerate(ordered) if chunk_terms[key]},
+            ranked_locally = [by_chunk[key] for key in ordered if chunk_terms[key] or key in complete],
+        )
 
     def _hits(
         self,
@@ -499,7 +516,7 @@ class Memory:
                 )
             except (CredentialFailure, RetrievalUnavailable) as error:
                 query_error = str(error)
-        candidate_parts, lexical = await asyncio.to_thread(
+        candidates = await asyncio.to_thread(
             self._candidates,
             scope = scope,
             request = request,
@@ -507,24 +524,19 @@ class Memory:
             vector = vector,
             excluded = excluded or set(),
         )
-        constrained = bool(request.predicates())
-        ranked = [
-            parts
-            for index, parts in enumerate(candidate_parts)
-            if not constrained or index in lexical
-        ]
-        if candidate_parts and vector is not None:
+        ranked = candidates.ranked_locally
+        if candidates.parts and vector is not None:
             try:
                 scores = await self.semantic.rerank(
                     query = query,
-                    texts = ['\n'.join(item.excerpt for item in parts) for parts in candidate_parts],
+                    texts = ['\n'.join(item.excerpt for item in parts) for parts in candidates.parts],
                     account_id = scope.account_id,
                     task_id = task_id,
                 )
                 ranked = [
-                    candidate_parts[index]
+                    candidates.parts[index]
                     for index in sorted(scores, key = lambda key: (-scores[key], key))
-                    if scores[index] >= self.options.rerank_min_score or index in lexical
+                    if scores[index] >= self.options.rerank_min_score or index in candidates.lexical
                 ]
             except (CredentialFailure, RetrievalUnavailable) as error:
                 query_error = str(error)

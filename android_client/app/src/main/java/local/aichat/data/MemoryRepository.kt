@@ -36,6 +36,12 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
                 semanticStatus = result.optionalString("semantic_status"),
             )
         }
+        if (result.optBoolean("keyword_fallback") || result.optionalString("semantic_status") == "keyword_only") {
+            return page(roleId, query, true, before, conversationId, start, end).copy(
+                keywordFallback = true,
+                queryError = result.optionalString("query_error"),
+            )
+        }
         val hits = result.getJSONArray("hits")
         val found =
             (0 until hits.length()).map { index ->
@@ -46,7 +52,6 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
             records = found,
             semanticStatus = result.optionalString("semantic_status"),
             queryError = result.optionalString("query_error"),
-            keywordFallback = result.optBoolean("keyword_fallback"),
         )
     }
 

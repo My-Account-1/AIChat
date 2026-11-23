@@ -484,6 +484,7 @@ internal fun ConversationPage(
                         sender = senderIdentities[message.senderId]?.let { "$sender · $it" } ?: sender,
                         showSender = group != null || shared != null,
                         message = message,
+                        connected = state.connected,
                         nudgeName =
                             message.links.nudge?.let { name(it, message.text.removePrefix("拍了拍")) },
                         reference = preview?.let(::quoteText),

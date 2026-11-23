@@ -21,6 +21,7 @@ import local.aichat.feature.contacts.*
 import local.aichat.data.ContactChange
 import local.aichat.feature.groups.*
 import local.aichat.feature.memory.MemoryScreen
+import local.aichat.feature.memory.MemorySearchState
 import local.aichat.feature.moments.MomentsPage
 import local.aichat.feature.moments.PublishMomentPage
 import local.aichat.platform.MessageDestination
@@ -137,9 +138,14 @@ internal fun AppNavigation(
     var stack by rememberSaveable { mutableStateOf<List<Entry>>(arrayListOf(Entry(Page.Home))) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val holder = rememberSaveableStateHolder()
+    val memorySearches = remember(navIdentity, state.chat.snapshotEpoch) { mutableMapOf<String, MemorySearchState>() }
     val snackbar = remember { SnackbarHostState() }
     val entry = stack.last()
     val page = entry.page
+
+    LaunchedEffect(stack, memorySearches) {
+        memorySearches.keys.retainAll(stack.map { it.key }.toSet())
+    }
 
     fun push(next: Page) {
         stack = ArrayList(stack + Entry(next))
@@ -450,6 +456,7 @@ internal fun AppNavigation(
                             is Page.CommonGroups -> GroupDirectory(
                                 friends = state.chat.friends.associateBy { it.id },
                                 account = state.profile,
+                                conversations = state.chat.conversations,
                                 shared = state.chat.sharedGroups.filter { group ->
                                     if (page.roleId == null) group.id in state.chat.historyAccess
                                     else group.active && group.members.any { it.id == page.roleId }
@@ -525,6 +532,9 @@ internal fun AppNavigation(
                                 state = state, group = state.chat.sharedGroups.first { it.id == page.id },
                                 memberId = page.member, name = page.name, role = page.role, model = model, back = ::back,
                                 add = { push(Page.FindPerson(it)) },
+                                openContact = {
+                                    if (stack.last().key == entry.key) replace(Page.HumanProfile(page.member))
+                                },
                             )
                             is Page.SharedInvite -> {
                                 val group = state.chat.sharedGroups.first { it.id == page.id }
@@ -597,6 +607,7 @@ internal fun AppNavigation(
                                     conversationId = page.source,
                                     model = model,
                                     connected = state.connected,
+                                    searchState = memorySearches.getOrPut(entry.key, ::MemorySearchState),
                                     revision = state.chat.memoryRevisions[friend.id] ?: 0,
                                     canOpenChat = page.source == null ||
                                         state.chat.sharedGroups.any { it.id == page.source } ||

@@ -41,7 +41,7 @@ internal fun MemorySourcePage(
     currentId: String,
     loading: Boolean,
     failed: Boolean,
-    retry: () -> Unit,
+    retry: (() -> Unit)?,
     back: () -> Unit,
     select: (String?) -> Unit,
 ) {
@@ -63,7 +63,11 @@ internal fun MemorySourcePage(
     Header(title = "选择记忆来源", back = back)
     Column(Modifier.fillMaxSize().imePadding()) {
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (failed) SettingRow("加载来源失败，重试", click = retry)
+        if (failed) SettingRow(
+            title = if (retry == null) "连接后查看来源" else "加载来源失败",
+            value = if (retry == null) "" else "重试",
+            click = retry,
+        )
         if (sources.any { it.isGroup }) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
                 Field(search, { search = it }, "搜索群聊", enabled = true)

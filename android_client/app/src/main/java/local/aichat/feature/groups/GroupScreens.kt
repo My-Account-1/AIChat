@@ -16,6 +16,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
+import local.aichat.data.ChatSummary
 import local.aichat.data.Friend
 import local.aichat.data.GroupInfo
 import local.aichat.data.Profile
@@ -41,10 +42,22 @@ internal fun SelectGroupMembers(
             )
         }
     val term = memberSearch.trim()
-    val friends = remember(state.chat.friends, group, term) {
-        state.chat.friends.filter {
-            it.state != "revoked" && it.matchesName(term, group?.groupName(it).orEmpty())
-        }.sortedBy(Friend::displayName)
+    val candidates = remember(state.chat.friends) {
+        state.chat.friends.filter { it.state != "revoked" }.sortedBy(Friend::displayName)
+    }
+    val identities = remember(candidates, group) {
+        candidates.map { friend ->
+            MentionOption(
+                id = friend.id,
+                name = group?.displayName(friend) ?: friend.displayName,
+                avatar = friend.avatar,
+                aliases = emptyList(),
+                identity = friend.nickname,
+            )
+        }.distinctIdentities()
+    }
+    val friends = remember(candidates, group, term) {
+        candidates.filter { it.matchesName(term, group?.groupName(it).orEmpty()) }
     }
     Header(title = if (group == null) "发起群聊" else "管理角色", back = back)
     Column(Modifier.fillMaxSize().imePadding()) {
@@ -75,12 +88,12 @@ internal fun SelectGroupMembers(
                 ) {
                     Checkbox(checked, onCheckedChange = null, modifier = Modifier.padding(8.dp))
                     Avatar(size = 38, imageData = friend.avatar)
-                    Text(
-                        group?.displayName(friend) ?: friend.displayName,
-                        modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                        Text(group?.displayName(friend) ?: friend.displayName, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        identities[friend.id]?.let {
+                            Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
                     if (rename != null && group?.members?.any { it.roleId == friend.id && it.active } == true) {
                         TextButton(onClick = { nicknameRole = friend }, enabled = !state.busy) {
                             Text("群昵称")
@@ -249,6 +262,7 @@ internal fun GroupDirectory(
     friends: Map<String, Friend>,
     account: Profile?,
     shared: List<SharedGroup>,
+    conversations: List<ChatSummary>,
     model: AppViewModel,
     connected: Boolean,
     common: Boolean,
@@ -258,8 +272,18 @@ internal fun GroupDirectory(
 ) {
     var search by rememberSaveable { mutableStateOf("") }
     val term = search.trim()
-    val sharedResults = shared.filter { it.title.contains(term, ignoreCase = true) }
-    val groupResults = groups.filter { it.title.contains(term, ignoreCase = true) }
+    val sharedById = remember(shared) { shared.associateBy(SharedGroup::id) }
+    val personalById = remember(groups) { groups.associateBy(GroupInfo::id) }
+    val results = remember(sharedById, personalById, term, conversations) {
+        val lastAt = conversations.associate { it.id to it.lastAt }
+        val names = (sharedById.mapValues { it.value.title } + personalById.mapValues { it.value.title })
+        names.keys.filter { names.getValue(it).contains(term, ignoreCase = true) }.sortedWith(
+            compareBy<String> { sharedById[it]?.active == false || personalById[it]?.state == "inactive" }
+                .thenByDescending { lastAt[it].orEmpty() }
+                .thenBy { names.getValue(it) }
+                .thenBy { it },
+        )
+    }
     Header(title = if (common) "共同群聊" else "群聊", back = back)
     LazyColumn(Modifier.fillMaxSize().imePadding()) {
         if (!common) item {
@@ -267,17 +291,20 @@ internal fun GroupDirectory(
                 Field(search, { search = it }, "搜索群聊", enabled = true)
             }
         }
-        if (sharedResults.isEmpty() && groupResults.isEmpty()) item {
+        if (results.isEmpty()) item {
             Text(if (term.isEmpty()) "暂无群聊" else "没有找到群聊", Modifier.padding(20.dp))
         }
-        items(sharedResults, key = { it.id }) { group ->
-            CommonGroupRow(group.title, if (group.active) "共享群" else "只读", open = { openShared(group.id) }) {
-                SharedGroupAvatar(group, model, connected, size = 40)
-            }
-        }
-        items(groupResults, key = { it.id }) { group ->
-            CommonGroupRow(group.title, "已停用".takeIf { group.state == "inactive" }, open = { open(group.id) }) {
-                GroupAvatar(avatars = group.avatars(account, friends), size = 40)
+        items(results, key = { it }) { id ->
+            val group = sharedById[id]
+            if (group != null) {
+                CommonGroupRow(group.title, "只读".takeUnless { group.active }, open = { openShared(id) }) {
+                    SharedGroupAvatar(group, model, connected, size = 40)
+                }
+            } else {
+                val personal = personalById.getValue(id)
+                CommonGroupRow(personal.title, "已停用".takeIf { personal.state == "inactive" }, open = { open(id) }) {
+                    GroupAvatar(avatars = personal.avatars(account, friends), size = 40)
+                }
             }
         }
     }

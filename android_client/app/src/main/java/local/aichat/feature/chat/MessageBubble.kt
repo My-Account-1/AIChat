@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -27,6 +28,7 @@ internal fun MessageRow(
     sender: String,
     showSender: Boolean,
     message: ChatMessage,
+    connected: Boolean,
     nudgeName: String?,
     reference: String?,
     onReference: (() -> Unit)?,
@@ -88,8 +90,10 @@ internal fun MessageRow(
                             tint = MaterialTheme.colorScheme.error,
                         )
                     }
-                else if (message.status == "pending")
-                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
+                else if (message.status == "pending") {
+                    if (connected) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
+                    else Icon(Icons.Outlined.Schedule, "等待网络", Modifier.size(17.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
         Column(

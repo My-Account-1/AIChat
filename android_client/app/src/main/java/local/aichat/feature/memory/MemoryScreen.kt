@@ -33,7 +33,7 @@ import local.aichat.ui.SettingRow
 import local.aichat.ui.SwitchRow
 import local.aichat.ui.messageTime
 
-private data class MemoryQuery(
+internal data class MemoryQuery(
     val role: String,
     val source: String?,
     val term: String,
@@ -44,7 +44,7 @@ private data class MemoryQuery(
     val refresh: Int,
 )
 
-private data class MemoryResults(
+internal data class MemoryResults(
     val records: List<MemoryRecord> = emptyList(),
     val nextBefore: Long? = null,
     val semanticStatus: String? = null,
@@ -55,6 +55,20 @@ private data class MemoryResults(
     val error: String? = null,
 )
 
+/** 结果随导航条目保留，查询条件改变时重新加载。 */
+internal class MemorySearchState {
+    private var query: MemoryQuery? = null
+    private var results = mutableStateOf(MemoryResults())
+
+    fun resultsFor(request: MemoryQuery): MutableState<MemoryResults> {
+        if (query != request) {
+            query = request
+            results = mutableStateOf(MemoryResults())
+        }
+        return results
+    }
+}
+
 /** 按来源和时间浏览角色记忆，选择记录后展开同一来源的上下文。 */
 @Composable
 internal fun MemoryScreen(
@@ -62,6 +76,7 @@ internal fun MemoryScreen(
     anchorId: String?,
     conversationId: String?,
     model: AppViewModel,
+    searchState: MemorySearchState,
     connected: Boolean,
     revision: Long,
     canOpenChat: Boolean,
@@ -76,10 +91,10 @@ internal fun MemoryScreen(
     var start by rememberSaveable(friend.id) { mutableStateOf<Long?>(null) }
     var end by rememberSaveable(friend.id) { mutableStateOf<Long?>(null) }
     var picker by rememberSaveable { mutableStateOf("") }
-    var refresh by remember { mutableIntStateOf(0) }
+    var refresh by rememberSaveable { mutableIntStateOf(0) }
     var sourceRefresh by remember { mutableIntStateOf(0) }
     val request = MemoryQuery(friend.id, conversationId, query, keyword, start, end, revision, refresh)
-    var result by remember(request) { mutableStateOf(MemoryResults()) }
+    var result by remember(request, searchState) { searchState.resultsFor(request) }
     var sources by remember(friend.id, revision) { mutableStateOf(emptyList<MemorySource>()) }
     var sourceLoading by remember(friend.id) { mutableStateOf(true) }
     var sourceFailed by remember(friend.id) { mutableStateOf(false) }
@@ -100,7 +115,7 @@ internal fun MemoryScreen(
                 model.memoryPage(
                     roleId = request.role,
                     query = request.term,
-                    keyword = request.keyword,
+                    keyword = request.keyword || (before != null && result.keywordFallback),
                     before = before,
                     conversationId = request.source,
                     start = dateBoundary(request.start),
@@ -111,8 +126,8 @@ internal fun MemoryScreen(
                 else (result.records + page.records).distinctBy(MemoryRecord::id),
                 nextBefore = page.nextBefore,
                 semanticStatus = page.semanticStatus,
-                queryError = page.queryError,
-                keywordFallback = page.keywordFallback,
+                queryError = if (before == null) page.queryError else result.queryError,
+                keywordFallback = page.keywordFallback || (before != null && result.keywordFallback),
                 loaded = true,
                 loading = false,
             )
@@ -172,7 +187,7 @@ internal fun MemoryScreen(
             currentId = conversationId ?: friend.conversationId,
             loading = sourceLoading,
             failed = sourceFailed,
-            retry = { sourceRefresh++ },
+            retry = if (connected) ({ sourceRefresh++ }) else null,
             back = { picker = "" },
             select = {
                 picker = ""
@@ -379,7 +394,11 @@ private fun NearbyPage(
     }
     Header(title = "附近记录", back = back)
     if (failed) {
-        SettingRow(title = "加载失败，重试", click = { retry++ })
+        SettingRow(
+            title = if (connected) "加载失败" else "连接后查看附近记录",
+            value = if (connected) "重试" else "",
+            click = if (connected) ({ retry++ }) else null,
+        )
     } else if (records.isEmpty()) {
         LinearProgressIndicator(Modifier.fillMaxWidth())
     } else {

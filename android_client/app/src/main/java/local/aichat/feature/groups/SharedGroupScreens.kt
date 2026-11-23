@@ -338,7 +338,7 @@ internal fun SharedRosterPage(
 @Composable
 internal fun SharedPersonPage(
     state: AppState, group: SharedGroup, memberId: String, name: String, role: Boolean,
-    model: AppViewModel, back: () -> Unit, add: (String) -> Unit,
+    model: AppViewModel, back: () -> Unit, add: (String) -> Unit, openContact: () -> Unit,
 ) {
     val member = group.members.firstOrNull { it.id == memberId }
     val contact = state.chat.contacts.firstOrNull { it.id == memberId }
@@ -366,11 +366,11 @@ internal fun SharedPersonPage(
                 when (contact.availableAction()) {
                     ContactAction.Add -> SettingRow(title = "添加好友", click = { add(it) })
                     ContactAction.Accept -> SettingRow(title = "同意好友申请", click = {
-                        model.acceptContact(checkNotNull(contact?.requestId))
+                        model.acceptContact(checkNotNull(contact?.requestId), saved = openContact)
                     })
                     ContactAction.Pending -> SettingRow(title = "好友申请", value = "等待同意")
                     ContactAction.Stopped -> SettingRow(title = "好友关系", value = "已停用")
-                    ContactAction.Open -> Unit
+                    ContactAction.Open -> SettingRow(title = "好友资料", click = openContact)
                 }
             }
         }
