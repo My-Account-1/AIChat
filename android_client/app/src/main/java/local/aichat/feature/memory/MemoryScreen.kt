@@ -33,6 +33,28 @@ import local.aichat.ui.SettingRow
 import local.aichat.ui.SwitchRow
 import local.aichat.ui.messageTime
 
+private data class MemoryQuery(
+    val role: String,
+    val source: String?,
+    val term: String,
+    val keyword: Boolean,
+    val start: Long?,
+    val end: Long?,
+    val revision: Long,
+    val refresh: Int,
+)
+
+private data class MemoryResults(
+    val records: List<MemoryRecord> = emptyList(),
+    val nextBefore: Long? = null,
+    val semanticStatus: String? = null,
+    val queryError: String? = null,
+    val keywordFallback: Boolean = false,
+    val loading: Boolean = true,
+    val loaded: Boolean = false,
+    val error: String? = null,
+)
+
 /** 按来源和时间浏览角色记忆，选择记录后展开同一来源的上下文。 */
 @Composable
 internal fun MemoryScreen(
@@ -56,66 +78,48 @@ internal fun MemoryScreen(
     var picker by rememberSaveable { mutableStateOf("") }
     var refresh by remember { mutableIntStateOf(0) }
     var sourceRefresh by remember { mutableIntStateOf(0) }
-    var records by
-        remember(friend.id, conversationId, query, start, end, refresh, revision) {
-            mutableStateOf(emptyList<MemoryRecord>())
-        }
+    val request = MemoryQuery(friend.id, conversationId, query, keyword, start, end, revision, refresh)
+    var result by remember(request) { mutableStateOf(MemoryResults()) }
     var sources by remember(friend.id, revision) { mutableStateOf(emptyList<MemorySource>()) }
     var sourceLoading by remember(friend.id) { mutableStateOf(true) }
     var sourceFailed by remember(friend.id) { mutableStateOf(false) }
-    var semanticStatus by remember(friend.id, conversationId, query, start, end, refresh, revision) {
-        mutableStateOf<String?>(null)
-    }
-    var queryError by remember(friend.id, conversationId, query, start, end, refresh, revision) {
-        mutableStateOf<String?>(null)
-    }
-    var keywordFallback by remember(friend.id, conversationId, query, start, end, refresh, revision) {
-        mutableStateOf(false)
-    }
-    var nextBefore by remember(friend.id, conversationId, query, start, end, refresh, revision) {
-        mutableStateOf<Long?>(null)
-    }
-    var loading by remember(friend.id, conversationId, query, start, end, refresh, revision) { mutableStateOf(true) }
-    var initialLoaded by remember(friend.id, conversationId, query, start, end, refresh, revision) {
-        mutableStateOf(false)
-    }
-    var loadError by remember(friend.id, conversationId, query, start, end, refresh, revision) {
-        mutableStateOf<String?>(null)
-    }
-    val scope = key(friend.id, conversationId, query, start, end, refresh, revision, connected) {
+    val scope = key(request, connected) {
         rememberCoroutineScope()
     }
     val saves = rememberCoroutineScope()
     var savingSource by remember(friend.id) { mutableStateOf<String?>(null) }
     var accessError by remember(friend.id, conversationId) { mutableStateOf<String?>(null) }
-    val scroll = key(friend.id, conversationId, query, start, end, refresh, revision) { rememberLazyListState() }
+    val scroll = key(request) { rememberLazyListState() }
     val focus = LocalFocusManager.current
 
     suspend fun load(before: Long?) {
-        if (before != null && loading) return
-        loading = true
-        loadError = null
+        if (before != null && result.loading) return
+        result = result.copy(loading = true, error = null)
         try {
             val page =
                 model.memoryPage(
-                    roleId = friend.id,
-                    query = query,
-                    keyword = keyword,
+                    roleId = request.role,
+                    query = request.term,
+                    keyword = request.keyword,
                     before = before,
-                    conversationId = conversationId,
-                    start = dateBoundary(start),
-                    end = dateBoundary(end, nextDay = true),
+                    conversationId = request.source,
+                    start = dateBoundary(request.start),
+                    end = dateBoundary(request.end, nextDay = true),
                 )
-            records = if (before == null) page.records else (records + page.records).distinctBy(MemoryRecord::id)
-            initialLoaded = true
-            nextBefore = page.nextBefore
-            semanticStatus = page.semanticStatus
-            queryError = page.queryError
-            keywordFallback = page.keywordFallback
+            result = MemoryResults(
+                records = if (before == null) page.records
+                else (result.records + page.records).distinctBy(MemoryRecord::id),
+                nextBefore = page.nextBefore,
+                semanticStatus = page.semanticStatus,
+                queryError = page.queryError,
+                keywordFallback = page.keywordFallback,
+                loaded = true,
+                loading = false,
+            )
         } catch (error: IOException) {
-            loadError = (error as? ApiException)?.message ?: "加载失败"
+            result = result.copy(error = (error as? ApiException)?.message ?: "加载失败")
         } finally {
-            loading = false
+            if (result.loading) result = result.copy(loading = false)
         }
     }
 
@@ -142,15 +146,11 @@ internal fun MemoryScreen(
         }
     }
     val reading = anchorId == null && picker.isEmpty()
-    LaunchedEffect(friend.id, conversationId, query, start, end, refresh, revision, connected, reading) {
+    LaunchedEffect(request, connected, reading) {
         if (!reading) return@LaunchedEffect
         if (connected) {
-            if (!initialLoaded) load(before = null)
-            else if (loadError == "连接后查看记忆") loadError = null
-        } else {
-            loading = false
-            if (!initialLoaded) loadError = "连接后查看记忆"
-        }
+            if (!result.loaded) load(before = null)
+        } else if (!result.loaded) result = result.copy(loading = false, error = "连接后查看记忆")
     }
     if (anchorId != null) {
         BackHandler { select(null) }
@@ -264,7 +264,7 @@ internal fun MemoryScreen(
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                         keyboardActions = KeyboardActions(onSearch = { search() }),
                     )
-                    IconButton(onClick = { search() }, enabled = !loading) {
+                    IconButton(onClick = { search() }, enabled = !result.loading) {
                         Icon(Icons.Outlined.Search, contentDescription = "搜索")
                     }
                 }
@@ -286,9 +286,9 @@ internal fun MemoryScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.labelLarge,
                 )
-                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-                val status = when (semanticStatus) {
-                    "keyword_only" -> if (keywordFallback) null else "语义检索暂不可用"
+                if (result.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                val status = when (result.semanticStatus) {
+                    "keyword_only" -> if (result.keywordFallback) null else "语义检索暂不可用"
                     "pending", "partial" -> "语义索引构建中"
                     "partial_unavailable" -> "部分新记录等待建立语义索引"
                     else -> null
@@ -299,19 +299,19 @@ internal fun MemoryScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall,
                 )
-                if (keywordFallback) Text(
+                if (result.keywordFallback) Text(
                     "当前显示关键词结果",
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall,
                 )
-                queryError?.let { reason ->
+                result.queryError?.let { reason ->
                     Text(reason, Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                         color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
-        if (records.isEmpty() && !loading && loadError == null) {
+        if (result.records.isEmpty() && !result.loading && result.error == null) {
             item {
                 Text(
                     if (query.isBlank()) "暂无记录" else "没有找到相关记录",
@@ -320,26 +320,26 @@ internal fun MemoryScreen(
                 )
             }
         }
-        items(records, key = { it.id }) { record ->
+        items(result.records, key = { it.id }) { record ->
             RecordRow(record = record, open = { select(record.id) }, compact = true)
         }
-        val error = loadError
+        val error = result.error
         if (error != null)
             item {
                 SettingRow(
                     title = error,
                     value = if (connected) "重试" else "",
-                    click = if (connected) ({ if (!loading) scope.launch { load(before = nextBefore) } }) else null,
+                    click = if (connected) ({ if (!result.loading) scope.launch { load(before = result.nextBefore) } }) else null,
                 )
             }
-        else if (nextBefore != null)
+        else if (result.nextBefore != null)
             item {
                 SettingRow(
                     title = "更早记录",
                     click =
-                        if (loading || !connected) null
+                        if (result.loading || !connected) null
                         else {
-                            { scope.launch { load(before = nextBefore) } }
+                            { scope.launch { load(before = result.nextBefore) } }
                         },
                 )
             }

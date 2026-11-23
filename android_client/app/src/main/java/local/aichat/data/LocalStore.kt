@@ -5,6 +5,8 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import java.util.UUID
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 
 private const val SchemaVersion = 1
@@ -300,18 +302,25 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         session: Session,
         conversationId: String?,
         scopes: Map<String, HistoryAccess>,
+        term: String,
+        before: Long,
+        limit: Int,
+        context: CoroutineContext,
     ): List<ChatMessage> {
         val scope = if (conversationId == null) "" else " AND conversation_id = ?"
-        val arguments = listOfNotNull(session.serverId, session.accountId, conversationId).toTypedArray()
+        val arguments = listOfNotNull(session.serverId, session.accountId, before.toString(), conversationId).toTypedArray()
         return readableDatabase.rawQuery(
             """SELECT conversation_id, message_seq, payload FROM entities
-               WHERE server_id = ? AND account_id = ? AND kind = 'message'$scope""",
+               WHERE server_id = ? AND account_id = ? AND kind = 'message' AND message_seq < ?$scope
+               ORDER BY message_seq DESC""",
             arguments,
         ).use { rows ->
             buildList {
-                while (rows.moveToNext()) {
+                while (size < limit && rows.moveToNext()) {
+                    context.ensureActive()
                     if (scopes[rows.getString(0)]?.allows(rows.getLong(1)) == true) {
-                        add(ChatMessage.from(JSONObject(rows.getString(2))))
+                        val payload = rows.getString(2)
+                        if (cachedTextMatches(payload, term)) add(ChatMessage.from(JSONObject(payload)))
                     }
                 }
             }

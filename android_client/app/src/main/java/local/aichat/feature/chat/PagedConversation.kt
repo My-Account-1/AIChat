@@ -69,6 +69,13 @@ private fun ConversationWindow(
     var cachedNewer by remember { mutableStateOf<MessageWindow?>(null) }
     var cachedLatest by remember { mutableStateOf<MessageWindow?>(null) }
 
+    fun showCached(cached: MessageWindow) {
+        window = cached
+        loaded = true
+        failed = if (cached.confirmed) Load.Newer else Load.Initial
+        error = "已显示本机记录"
+    }
+
     suspend fun read(direction: Load) {
         if (loading) return
         if (!connection.httpReady) {
@@ -77,11 +84,7 @@ private fun ConversationWindow(
                 Load.Older -> cachedOlder
                 Load.Newer -> cachedNewer
             }
-            if (cached != null) {
-                window = cached
-                loaded = true
-                error = "已显示本机记录"
-            }
+            if (cached != null) showCached(cached)
             return
         }
         loading = true
@@ -89,7 +92,7 @@ private fun ConversationWindow(
         val current = window
         val verifyWindow = current?.confirmed == false
         val load = if (verifyWindow) Load.Initial else direction
-        val initial = if (verifyWindow) {
+        val initial = if (verifyWindow && (loaded || restoreId == null)) {
             savedId?.takeIf { id -> current.messages.any { it.id == id } } ?: current.messages.last().id
         } else restoreId
         val epoch = connection.httpEpoch
@@ -129,11 +132,8 @@ private fun ConversationWindow(
         if (connection.httpReady) {
             read(Load.Initial)
         } else {
-            if (cached?.confirmed == true && (restoreId == null || cached.messages.any { it.id == restoreId })) {
-                loaded = true
-                failed = Load.Newer
-            }
-            error = if (cached != null) "已显示本机记录" else "聊天记录加载失败"
+            if (cached != null && (restoreId == null || cached.messages.any { it.id == restoreId })) showCached(cached)
+            else error = if (cached != null) "已显示本机记录" else "聊天记录加载失败"
         }
     }
     LaunchedEffect(connection.httpReady, connection.httpEpoch, loading, error) {
@@ -196,10 +196,7 @@ private fun ConversationWindow(
             loadNewer = { scope.launch { read(Load.Newer) } },
             latest = {
                 if (connection.httpReady) latest()
-                else cachedLatest?.let {
-                    window = it
-                    loaded = true
-                }
+                else cachedLatest?.let(::showCached)
             },
             retry = if (connection.httpReady) ({ scope.launch { read(failed) }; Unit }) else null,
             locate = locate,

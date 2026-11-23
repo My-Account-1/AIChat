@@ -808,8 +808,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     internal suspend fun cachedChatNeighbor(id: String, scope: HistoryAccess, edge: Long, newer: Boolean) =
         withContext(Dispatchers.IO) { history.cachedWindow(id, scope, edge, newer) }
 
-    suspend fun cachedSearchMessages(id: String?, scopes: Map<String, HistoryAccess>): List<ChatMessage> =
-        withContext(Dispatchers.IO) { history.cachedSearch(id, scopes) }
+    suspend fun cachedSearchMessages(
+        id: String?, scopes: Map<String, HistoryAccess>, query: String, before: Long?,
+    ) = withContext(Dispatchers.IO) { history.cachedSearch(id, scopes, query, before) }
 
     suspend fun chatHistory(
         id: String, scope: HistoryAccess, before: Long? = null, after: Long? = null, anchor: String? = null,

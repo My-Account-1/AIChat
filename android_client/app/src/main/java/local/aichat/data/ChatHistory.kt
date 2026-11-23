@@ -1,6 +1,9 @@
 package local.aichat.data
 
 import android.net.Uri
+import java.util.TreeMap
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -41,15 +44,39 @@ private fun JSONObject.historyMessages(): List<ChatMessage> {
 
 /** 按会话授权读取带游标的历史窗口和搜索结果。 */
 internal class ChatHistory(private val accounts: AccountRepository) {
-    fun cachedSearch(id: String?, scopes: Map<String, HistoryAccess>): List<ChatMessage> {
-        val session = accounts.session ?: return emptyList()
-        val synced = accounts.local.searchTimeline(session, id, scopes)
-        val saved = accounts.local.historyWindows(session, id).asSequence().flatMap { (conversation, value) ->
-            val access = scopes[conversation] ?: return@flatMap emptySequence()
-            cachedPages(value, access).asSequence().flatMap { it.historyMessages().asSequence() }
-                .filter { access.allows(it.seq) }
+    suspend fun cachedSearch(
+        id: String?, scopes: Map<String, HistoryAccess>, query: String, before: Long?,
+    ): MessageSearch {
+        val session = accounts.session ?: return MessageSearch(emptyList(), null)
+        val context = currentCoroutineContext()
+        val term = query.searchFold()
+        val upper = before ?: Long.MAX_VALUE
+        val limit = 40
+        val matches = TreeMap<Long, ChatMessage>()
+        accounts.local.searchTimeline(session, id, scopes, term, upper, limit + 1, context).forEach {
+            matches[it.seq] = it
         }
-        return (synced.asSequence() + saved).distinctBy(ChatMessage::id).toList()
+        for ((conversation, value) in accounts.local.historyWindows(session, id)) {
+            context.ensureActive()
+            val access = scopes[conversation] ?: continue
+            for (page in cachedPages(value, access)) {
+                val rows = page.getJSONArray("messages")
+                for (index in 0 until rows.length()) {
+                    context.ensureActive()
+                    val row = rows.getJSONObject(index)
+                    val seq = row.getLong("seq")
+                    if (seq >= upper || !access.allows(seq) || seq in matches) continue
+                    if (matches.size > limit && seq < matches.firstKey()) continue
+                    if (term !in row.getString("text").searchFold() &&
+                        row.optJSONObject("asset")?.optString("name")?.searchFold()?.contains(term) != true
+                    ) continue
+                    matches[seq] = ChatMessage.from(row)
+                    if (matches.size > limit + 1) matches.pollFirstEntry()
+                }
+            }
+        }
+        val messages = matches.descendingMap().values.take(limit)
+        return MessageSearch(messages, if (matches.size > limit) messages.last().seq else null)
     }
 
     private data class CachedPage(val key: String, val window: MessageWindow) {
