@@ -16,7 +16,7 @@ internal data class SyncPage(
     val events: List<SyncItem>,
     val cursor: Long,
     @SerialName("has_more") val hasMore: Boolean,
-    @SerialName("recent_unread") val recentUnread: List<JsonObject> = emptyList(),
+    @SerialName("recent_unread") val recentUnread: List<RecoveredMessage> = emptyList(),
 ) {
     companion object {
         fun from(value: JSONObject): SyncPage = try {
@@ -25,6 +25,26 @@ internal data class SyncPage(
             throw IOException("同步响应格式不正确", error)
         }
     }
+}
+
+@Serializable
+internal data class RecoveredMessage(
+    val id: String,
+    val seq: Long,
+    @SerialName("conversation_id") val conversationId: String,
+    @SerialName("sender_id") val senderId: String,
+    @SerialName("sender_kind") val senderKind: String,
+    @SerialName("sender_name") val senderName: String,
+    val kind: String,
+    val text: String,
+    @SerialName("created_at") val createdAt: String,
+    @SerialName("reference_id") val referenceId: String?,
+    @SerialName("reference_preview") val referencePreview: JsonObject?,
+    @SerialName("mentioned_ids") val mentionedIds: List<String>,
+    @SerialName("nudge_target_id") val nudgeTargetId: String?,
+    val asset: JsonObject?,
+) {
+    fun payload() = JSONObject(wireJson.encodeToString(serializer(), this))
 }
 
 @Serializable

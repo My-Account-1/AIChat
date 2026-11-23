@@ -3,6 +3,9 @@ package local.aichat.ui
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -31,19 +34,22 @@ internal class DraftEditor(initial: ChatDraft, selection: TextRange) {
     private val pending = ArrayDeque<Edit>()
     private val history = mutableListOf(Snapshot(initial, selection))
     private var position = 0
+    var metadataRevision by mutableIntStateOf(0)
+        private set
     var maxLength = Int.MAX_VALUE
     val input = InputTransformation {
         val result = toString()
         val before = field.text.toString()
         if (!result.fitsTextLimit(maxLength)) {
             revertAllChanges()
-        } else if (changes.changeCount > 0 && result != before) {
+        } else if (changes.changeCount > 0) {
             val ranges = List(changes.changeCount) { index ->
                 val original = changes.getOriginalRange(index)
                 val inserted = changes.getRange(index)
                 DraftEdit(original.min, original.max, result.substring(inserted.min, inserted.max))
             }
             pending.addLast(Edit(before, field.selection, this.selection, ranges))
+            if (result == before) metadataRevision++
         }
     }
 
@@ -85,6 +91,7 @@ internal class DraftEditor(initial: ChatDraft, selection: TextRange) {
         if (next in history.indices) {
             position = next
             show(history[next])
+            metadataRevision++
         }
     }
 

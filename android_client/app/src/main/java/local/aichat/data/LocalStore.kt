@@ -282,13 +282,17 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
 
     internal fun recentMessages(
         session: Session, conversation: String, cutoff: Long? = null, limit: Int = 40,
-    ): List<ChatMessage> = readableDatabase.rawQuery(
+    ): List<ChatMessage> = timelineRows(session, conversation, cutoff, limit).map(ChatMessage::from)
+
+    internal fun timelineRows(
+        session: Session, conversation: String, cutoff: Long?, limit: Int,
+    ): List<JSONObject> = readableDatabase.rawQuery(
         """SELECT payload FROM entities WHERE server_id = ? AND account_id = ? AND conversation_id = ?
            AND message_seq <= ?
            ORDER BY message_seq DESC LIMIT ?""",
         arrayOf(session.serverId, session.accountId, conversation, (cutoff ?: Long.MAX_VALUE).toString(), limit.toString()),
     ).use { rows ->
-        buildList { while (rows.moveToNext()) add(ChatMessage.from(JSONObject(rows.getString(0)))) }.asReversed()
+        buildList { while (rows.moveToNext()) add(JSONObject(rows.getString(0))) }.asReversed()
     }
 
     /** 批量扫描当前分区，以会话截止位过滤后再解码消息。 */
@@ -519,9 +523,11 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
     }
 
     /** 只合入本次确认的已读位置，保留可能提前抵达的会话摘要。 */
-    internal fun confirmRead(session: Session, receipt: JSONObject) {
+    internal fun confirmRead(session: Session, receipt: JSONObject, generation: String?) {
         val id = receipt.getString("id")
         val current = entity(session, "conversation", id) ?: return
+        val currentGeneration = current.optString("membership_id").takeUnless { current.isNull("membership_id") }
+        if (generation != currentGeneration) return
         val confirmed = receipt.getLong("read_seq")
         if (confirmed <= current.getLong("read_seq")) return
         current.put("read_seq", confirmed)
@@ -562,6 +568,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                 db.execSQL("UPDATE accounts SET snapshot = snapshot + 1 WHERE server_id = ? AND account_id = ?", account)
             }
             val appliedThrough = if (replace) 0 else cursor(session)
+            val timelineEpoch = snapshotVersion(session)
             val timelines = mutableSetOf<String>()
             for (event in page.events) {
                 if (event.seq <= appliedThrough) continue
@@ -586,8 +593,14 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                     SyncKind.Contact, SyncKind.SharedGroup -> applyRevisionedEntity(
                         session, kind.entity, JSONObject(event.payload.toString()),
                     )
+                    SyncKind.Message -> {
+                        val message = JSONObject(event.payload.toString()).put("sync_snapshot", timelineEpoch)
+                        saveEntity(session, kind.entity, event.id, message)
+                        clearOutbox(session, event.id)
+                        timelines.add(message.getString("conversation_id"))
+                    }
                     SyncKind.Role, SyncKind.Conversation, SyncKind.Group, SyncKind.Sticker,
-                    SyncKind.Message, SyncKind.Preset, SyncKind.Moment, SyncKind.Memory,
+                    SyncKind.Preset, SyncKind.Moment, SyncKind.Memory,
                     SyncKind.ActivityLimits, SyncKind.Defaults -> {
                         saveEntity(
                             session,
@@ -595,10 +608,6 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                             event.id,
                             JSONObject(event.payload.toString()),
                         )
-                        if (kind == SyncKind.Message) {
-                            clearOutbox(session, event.id)
-                            timelines.add(JSONObject(event.payload.toString()).getString("conversation_id"))
-                        }
                     }
                 }
             }
@@ -614,11 +623,14 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                 )
             }
             for (recent in page.recentUnread) {
-                val message = JSONObject(recent.toString())
-                val id = message.getString("id")
-                saveEntity(session, "message", id, message)
-                clearOutbox(session, id)
-                timelines.add(message.getString("conversation_id"))
+                val existing = entity(session, "message", recent.id)
+                val message = recent.payload()
+                existing?.optLong("sync_snapshot", -1L)?.takeIf { it >= 0 }?.let {
+                    message.put("sync_snapshot", it)
+                }
+                saveEntity(session, "message", recent.id, message)
+                clearOutbox(session, recent.id)
+                timelines.add(recent.conversationId)
             }
             for (conversationId in timelines) trimTimeline(session, conversationId)
             db.update(

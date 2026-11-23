@@ -175,6 +175,7 @@ class ChatStore:
         value = self._summary(
             session = session, conversation = conversation, member = member, state = state, created_at = contact.added_at,
         )
+        value['membership_id'] = contact.accepted_id
         if publish:
             emit(
                 session = session, account_id = member.account_id, kind = 'conversation.upsert',
@@ -231,6 +232,7 @@ class ChatStore:
             state = 'active' if member.cutoff is None else 'archived',
             since = room.group.created_at,
         )
+        value['membership_id'] = member.membership_id
         if member.cutoff is None:
             value['reply_failures'] = self._failure_projection(failures = failures, account_id = member.account_id)
         if publish:

@@ -68,10 +68,10 @@ internal class ChatHistory(private val accounts: AccountRepository) {
     fun cachedWindow(id: String, access: HistoryAccess, edge: Long, newer: Boolean): MessageWindow? =
         cachedWindows(id, access).asSequence().filter { window ->
             if (newer) window.messages.last().seq > edge else window.messages.first().seq < edge
-        }.sortedBy { window ->
+        }.sortedWith(compareBy<MessageWindow> { window ->
             if (newer) window.messages.first { it.seq > edge }.seq
             else -window.messages.last { it.seq < edge }.seq
-        }.firstOrNull()
+        }.thenByDescending { it.confirmed }).firstOrNull()
 
     private fun cachedWindows(id: String, access: HistoryAccess): List<MessageWindow> {
         val session = accounts.session ?: return emptyList()
@@ -83,8 +83,8 @@ internal class ChatHistory(private val accounts: AccountRepository) {
                 page.copy(messages = rows, latestSeq = minOf(page.latestSeq, access.cutoff ?: Long.MAX_VALUE)),
             )
         }.sortedBy(CachedPage::first)
-        val recent = accounts.local.recentMessages(session, id, access.cutoff, limit = 160)
-        val tail = maxOf(pages.maxOfOrNull { it.window.latestSeq } ?: 0, recent.lastOrNull()?.seq ?: 0)
+        val recent = accounts.local.timelineRows(session, id, access.cutoff, limit = 160)
+        val tail = maxOf(pages.maxOfOrNull { it.window.latestSeq } ?: 0, recent.lastOrNull()?.getLong("seq") ?: 0)
         val groups = mutableListOf<List<CachedPage>>()
         for (page in pages) {
             val group = groups.lastOrNull()
@@ -101,10 +101,22 @@ internal class ChatHistory(private val accounts: AccountRepository) {
             val reachesStart = group.any { it.first == rows.first().seq && !it.window.older }
             MessageWindow(rows, older = !reachesStart, newer = rows.last().seq < tail, latestSeq = tail)
         }
-        val known = recent.takeIf { it.isNotEmpty() }?.let { rows ->
+        val spans = mutableListOf<MutableList<ChatMessage>>()
+        var previousEpoch = -1L
+        for (value in recent) {
+            val seq = value.getLong("seq")
+            val covered = windows.any { seq in it.messages.first().seq..it.messages.last().seq }
+            val epoch = value.optLong("sync_snapshot", -1L)
+            if (!covered) {
+                val row = ChatMessage.from(value)
+                if (epoch >= 0L && epoch == previousEpoch) spans.last().add(row)
+                else spans.add(mutableListOf(row))
+            }
+            previousEpoch = if (covered) -1L else epoch
+        }
+        return windows + spans.map { rows ->
             MessageWindow(rows, older = true, newer = rows.last().seq < tail, latestSeq = tail, confirmed = false)
         }
-        return windows + listOfNotNull(known)
     }
 
     private fun cachedPages(value: JSONObject?, access: HistoryAccess): List<JSONObject> {

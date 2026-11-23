@@ -31,11 +31,24 @@ import org.json.JSONObject
 
 class ApiException(val status: Int, message: String, val code: String? = null) : IOException(message)
 
+internal val ApiException.canResign: Boolean
+    get() = code == "server_instance" || code == "stale_proof"
+
+internal enum class RequestDisposition { Reconnect, Retry, Rejected }
+
+internal fun IOException.requestDisposition(): RequestDisposition = when {
+    this is SessionChanged || this is DeviceCredentialLost || this is ConnectionConfiguration ->
+        RequestDisposition.Reconnect
+    this is ApiException && (status == 401 || code == "device_time") -> RequestDisposition.Reconnect
+    this !is ApiException || canResign || status in 500..599 || status in setOf(408, 425, 429) ->
+        RequestDisposition.Retry
+    else -> RequestDisposition.Rejected
+}
+
 internal fun IOException.connectionFailure(): Boolean =
-    this is SessionChanged || this is ConnectionConfiguration || this is DeviceCredentialLost ||
+    requestDisposition() == RequestDisposition.Reconnect ||
         this is ConnectException || this is UnknownHostException ||
-        this is ApiException && (status == 401 || status in 502..504 ||
-            code in setOf("server_instance", "device_time", "stale_proof"))
+        this is ApiException && (status in 502..504 || code == "server_instance")
 
 /** HTTP 传递权威投影，WebSocket 仅提示补收。 */
 class RemoteApi {

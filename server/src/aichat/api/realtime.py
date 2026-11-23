@@ -25,13 +25,32 @@ class SyncEventView(BaseModel):
     created_at: str
 
 
+class RecoveredMessage(BaseModel):
+    """快照恢复的通知锚点采用正式消息字段。"""
+
+    id: str
+    seq: int
+    conversation_id: str
+    sender_id: str
+    sender_kind: str
+    sender_name: str
+    kind: str
+    text: str
+    created_at: str
+    reference_id: str | None
+    reference_preview: dict[str, JsonValue] | None
+    mentioned_ids: list[str]
+    nudge_target_id: str | None
+    asset: dict[str, JsonValue] | None
+
+
 class SyncPageView(BaseModel):
     """账号同步页与快照使用同一游标契约。"""
 
     events: list[SyncEventView]
     cursor: int
     has_more: bool
-    recent_unread: list[dict[str, JsonValue]] = []
+    recent_unread: list[RecoveredMessage] = []
 
 
 class LiveNotice(BaseModel):

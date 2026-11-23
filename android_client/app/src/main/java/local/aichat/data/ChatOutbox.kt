@@ -148,13 +148,14 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
             accounts.commit(session) { local.outboxStatus(session, message.id, "failed") }
             backoff.remove(conversation)
         } catch (error: IOException) {
-            if (error is SessionChanged || error is DeviceCredentialLost || error is ConnectionConfiguration ||
-                error is ApiException && (error.status == 401 || error.code == "device_time")
-            ) throw error
-            if (error is ApiException && error.status !in 500..599 && error.status !in listOf(408, 425, 429)) {
-                accounts.commit(session) { local.outboxStatus(session, message.id, "failed") }
-                backoff.remove(conversation)
-                return
+            when (error.requestDisposition()) {
+                RequestDisposition.Reconnect -> throw error
+                RequestDisposition.Rejected -> {
+                    accounts.commit(session) { local.outboxStatus(session, message.id, "failed") }
+                    backoff.remove(conversation)
+                    return
+                }
+                RequestDisposition.Retry -> Unit
             }
             val failures = ((previous?.failures ?: 0) + 1).coerceAtMost(5)
             val delay = (1000L shl failures).coerceAtMost(30_000L)

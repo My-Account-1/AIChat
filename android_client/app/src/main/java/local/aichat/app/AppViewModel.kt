@@ -34,7 +34,6 @@ data class AppState(
     val error: String? = null,
     val chat: ChatData = ChatData(),
     val momentDraft: MomentDraft? = null,
-    val typing: Set<String> = emptySet(),
     val alerts: AlertSettings = AlertSettings(),
     val pendingAlerts: List<MessageAlert> = emptyList(),
     val followingConversation: String? = null,
@@ -70,6 +69,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val projection = Mutex()
     private val localWrites = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     private val pendingDrafts = mutableMapOf<Pair<String, String>, ChatDraft>()
+    private val submittedDrafts = mutableMapOf<Pair<String, String>, ChatDraft>()
     private val draftSelections = mutableMapOf<Pair<String, String>, Pair<String, TextRange>>()
     private val submissions = mutableMapOf<Pair<String, String>, Job>()
     private val mutable = MutableStateFlow(AppState())
@@ -98,7 +98,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch {
             connection.state.collect { value ->
-                mutable.update { it.copy(connection = value, typing = value.typing) }
+                mutable.update { it.copy(connection = value) }
             }
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -148,8 +148,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             if (accounts.session !== session) return@withLock
             val identity = identity(session)
-            val drafts = pendingDrafts.entries.fold(data.first.drafts) { current, (key, draft) ->
+            val unsaved = pendingDrafts.entries.fold(data.first.drafts) { current, (key, draft) ->
                 if (key.first == identity) current.withDraft(key.second, draft) else current
+            }
+            val drafts = submittedDrafts.entries.fold(unsaved) { current, (key, draft) ->
+                if (key.first == identity && current[key.second] == draft) current - key.second else current
             }
             val previous = mutable.value
             mutable.update {
@@ -556,8 +559,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         membershipId: String? = null,
         originalDraft: ChatDraft? = null,
         enqueued: (Boolean) -> Unit = {},
-    ) {
-        val session = accounts.session ?: return
+    ): Boolean {
+        val session = accounts.session ?: return false
+        val key = identity(session) to conversationId
+        if (consumeDraft && originalDraft != null) {
+            if (key in submittedDrafts || chatDraft(conversationId) != originalDraft) return false
+            submittedDrafts[key] = originalDraft
+            mutable.update { it.copy(chat = it.chat.copy(drafts = it.chat.drafts - conversationId)) }
+        }
         val id = UUID.randomUUID().toString()
         submitMessage(session, conversationId) {
             val committed = CompletableDeferred<Boolean>()
@@ -578,10 +587,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 committed.complete(saved)
             }
             val saved = committed.await()
-            if (saved) refresh()
+            if (consumeDraft) submittedDrafts.remove(key)
+            if (saved || consumeDraft) refresh()
             if (accounts.session == session) enqueued(saved)
             if (saved) outbox.requestDelivery()
         }
+        return true
     }
 
     fun retryMessage(id: String, membershipId: String? = null) {

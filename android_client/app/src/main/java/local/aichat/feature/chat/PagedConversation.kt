@@ -25,7 +25,7 @@ internal data class ChatPaging(
     val loadOlder: () -> Unit,
     val loadNewer: () -> Unit,
     val latest: () -> Unit,
-    val retry: () -> Unit,
+    val retry: (() -> Unit)?,
     val locate: (String) -> Unit,
     val capturePosition: (String?, Int) -> Unit,
 )
@@ -87,22 +87,27 @@ private fun ConversationWindow(
         loading = true
         error = null
         val current = window
+        val verifyWindow = current?.confirmed == false
+        val load = if (verifyWindow) Load.Initial else direction
+        val initial = if (verifyWindow) {
+            savedId?.takeIf { id -> current.messages.any { it.id == id } } ?: current.messages.last().id
+        } else restoreId
         val epoch = connection.httpEpoch
         try {
             val result = try {
                 model.chatHistory(
                     id = target.id, scope = historyScope,
-                    before = if (direction == Load.Older) current?.messages?.firstOrNull()?.seq else null,
-                    after = if (direction == Load.Newer) current?.messages?.lastOrNull()?.seq ?: 0 else null,
-                    anchor = if (direction == Load.Initial) restoreId else null,
+                    before = if (load == Load.Older) current?.messages?.firstOrNull()?.seq else null,
+                    after = if (load == Load.Newer) current?.messages?.lastOrNull()?.seq ?: 0 else null,
+                    anchor = if (load == Load.Initial) initial else null,
                 )
             } catch (failure: ApiException) {
-                if (direction != Load.Initial || restoreId == null || failure.status != 404) throw failure
+                if (load != Load.Initial || initial == null || failure.status != 404) throw failure
                 model.chatHistory(id = target.id, scope = historyScope)
             }
             window = when {
-                current == null || direction == Load.Initial -> result
-                else -> current.extend(result, towardNewer = direction == Load.Newer)
+                current == null || load == Load.Initial -> result
+                else -> current.extend(result, towardNewer = load == Load.Newer)
             }
             loaded = true
         } catch (failure: IOException) {
@@ -196,7 +201,7 @@ private fun ConversationWindow(
                     loaded = true
                 }
             },
-            retry = { scope.launch { read(failed) } },
+            retry = if (connection.httpReady) ({ scope.launch { read(failed) }; Unit }) else null,
             locate = locate,
             capturePosition = { id, offset ->
                 savedId = id

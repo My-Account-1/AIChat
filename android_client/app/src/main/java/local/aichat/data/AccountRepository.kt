@@ -152,8 +152,8 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
             val reply = try {
                 request(authenticate(expected))
             } catch (error: ApiException) {
-                if (error.code != "server_instance" || requestEpoch != epoch) throw error
-                request(authenticate(expected, fresh = true))
+                if (!error.canResign || requestEpoch != epoch) throw error
+                request(authenticate(expected, fresh = error.code == "server_instance"))
             }
             requireCurrent(expected)
             return reply
@@ -206,6 +206,12 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
 
     private fun applyPage(expected: Session, page: SyncPage, replace: Boolean = false) =
         commit(expected) { local.applyPage(expected, page, replace) }
+
+    /** 等待已发出的同步读取先入库，再合入服务端已经确认的已读位置。 */
+    internal suspend fun confirmRead(expected: Session, receipt: JSONObject, generation: String?) =
+        eventsLock.withLock {
+            commit(expected) { local.confirmRead(expected, receipt, generation) }
+        }
 
     /** 连接变更与旧请求的本地提交共用同一个会话检查。 */
     @Synchronized
