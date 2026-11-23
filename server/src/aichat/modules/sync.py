@@ -108,7 +108,7 @@ class SyncLog:
         eligible = select(
             Message.id,
             func.row_number().over(partition_by = Message.conversation_id, order_by = Message.seq.desc()).label('rank'),
-        ).where(
+        ).join(Conversation, Conversation.id == Message.conversation_id).where(
             Message.sender_id != account_id,
             visible_records(account_id = account_id, message_seq = Message.seq),
             or_(*(
