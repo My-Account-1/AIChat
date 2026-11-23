@@ -504,12 +504,13 @@ class Memory:
         if scope.conversation_id == SOURCE:
             return await self.moments.search(scope = scope, request = request, excluded = excluded, task_id = task_id)
         status = await asyncio.to_thread(self._shared_semantic, scope = scope)
+        keyword_only = self.semantic is None or status in ('keyword_only', 'pending')
         if not await asyncio.to_thread(self.available, scope = scope, excluded = excluded):
-            return {'hits': [], 'semantic_status': status}
+            return {'hits': [], 'semantic_status': status, 'keyword_fallback': keyword_only}
         query_terms = set(await asyncio.to_thread(terms, query))
         vector = None
         query_error = None
-        if self.semantic is not None and status not in ('keyword_only', 'pending'):
+        if not keyword_only:
             try:
                 (vector,) = await self.semantic.embed(
                     texts = [query], kind = 'query', account_id = scope.account_id, task_id = task_id,
