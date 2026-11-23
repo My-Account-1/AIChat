@@ -163,6 +163,27 @@ class GroupRouter:
             for row in usable
         )
 
+    def unrouted_direct(
+        self, *, session: Session, room: GroupRoom, role: Role, rows: list[Message],
+    ) -> set[str]:
+        """新增的明确指向留给收件箱，进入回复后才能随轮次一起结算。"""
+        pending = [row for row in rows if row.seq > room.routed_seq]
+        if not pending:
+            return set()
+        member = session.get(entity = GroupMember, ident = (room.id, role.id))
+        usable = _usable(
+            rows = pending,
+            room = room,
+            member = member,
+            recent_human = room.shared and self._recent_human(session = session, room = room, now = time.time()),
+        )
+        targets = directed_targets(session = session, links = read_links(session = session, rows = usable))
+        events = Events(rows = usable, targets = targets, eligible = usable)
+        return {
+            row.id for row in usable
+            if events.points_to(row = row, role = role, allow_direct = member.allow_direct)
+        }
+
     def _recent_human(self, *, session: Session, room: GroupRoom, now: float) -> bool:
         return session.scalar(statement = select(Message.id).where(
             Message.conversation_id == room.id, Message.sender_kind == 'user',

@@ -18,7 +18,7 @@ from aichat.modules.groups.inputs import ROLE_DIRECT, inbox, input_rank, revoke_
 from aichat.storage.database import Database
 from aichat.storage.groups import GroupInput, GroupMember, GroupRoom
 from aichat.storage.tables import (
-    OPEN_REPLY_STATES, RUNNING_REPLY_STATES, Account, Appointment, Conversation, Message, ReplyTask, Role,
+    OPEN_REPLY_STATES, RUNNING_REPLY_STATES, Account, Appointment, Conversation, Message, ReplyRound, ReplyTask, Role,
 )
 
 
@@ -196,6 +196,14 @@ class ActivitySchedule:
                 ReplyTask.status == 'queued',
             ),
         ):
+            if task.autonomous:
+                published_round = session.scalar(statement = select(ReplyRound)
+                    .join(Message, and_(Message.task_id == ReplyRound.task_id, Message.generation == ReplyRound.generation))
+                    .where(ReplyRound.task_id == task.id).order_by(Message.seq.desc()).limit(1))
+                if published_round is not None and published_round.context['autonomous_scene'] is None:
+                    task.activity_after = 0
+                    task.claim_after = 0
+                    continue
             if task.wake_id is None or task.config_snapshot is not None:
                 task.activity_after = max(task.activity_after, now + self.spread(key = task.id))
 
@@ -456,7 +464,7 @@ class ActivitySchedule:
         if room:
             if not (room.allow_autonomy and member.allow_autonomy):
                 if wake and wake.role_id is None:
-                    self._advance_probe(wake = wake, now = now, spoke = False)
+                    self._advance_probe(wake = wake, now = now, spoke = False, asked = False)
                     task.wake_id = None
                 if inputs:
                     task.claim_after = None
@@ -487,7 +495,7 @@ class ActivitySchedule:
         due = max(task.activity_after, (wake.due_at or 0) if wake else 0, wake.deferred_until if wake else 0)
         if due > now:
             if kind == 'group_default':
-                self._advance_probe(wake = wake, now = now, spoke = False, deferred = due)
+                self._advance_probe(wake = wake, now = now, spoke = False, asked = False, deferred = due)
                 task.status = 'paused'
             else:
                 task.claim_after = due
@@ -503,7 +511,7 @@ class ActivitySchedule:
         )
         if eligible_at > now:
             if kind == 'group_default':
-                self._advance_probe(wake = wake, now = now, spoke = False, deferred = eligible_at)
+                self._advance_probe(wake = wake, now = now, spoke = False, asked = False, deferred = eligible_at)
                 task.status = 'paused'
             else:
                 task.claim_after = eligible_at if math.isfinite(eligible_at) else None
@@ -561,10 +569,10 @@ class ActivitySchedule:
             wake.decision = wake.decision | {'opened_by': task.id}
 
     def _advance_probe(
-        self, *, wake: Appointment, now: float, spoke: bool, deferred: float | None = None,
+        self, *, wake: Appointment, now: float, spoke: bool, asked: bool = True, deferred: float | None = None,
     ) -> None:
         remaining = wake.decision['candidates'][1:]
-        attempts_left = wake.decision.get('attempts_left', self.options.group_candidates) - 1
+        attempts_left = wake.decision.get('attempts_left', self.options.group_candidates) - int(asked)
         deferred_times = wake.decision.get('candidate_ready_at', {})
         if deferred is not None and math.isfinite(deferred):
             deferred_times = deferred_times | {wake.decision['candidates'][0]: deferred}

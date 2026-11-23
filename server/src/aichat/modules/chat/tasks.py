@@ -41,6 +41,8 @@ from aichat.storage.tables import (
 def autonomous_scene(*, task: ReplyTask, context: dict) -> str | None:
     """以实际进入当前阶段的输入区分真人回复与自主交流。"""
     input_ids = set(context['input_ids'])
+    if not input_ids and 'published_scene' in context:
+        return context['published_scene']
     human_input = any(
         message['id'] in input_ids and message['sender_kind'] == 'user'
         for message in context['messages']
@@ -269,18 +271,26 @@ class ReplyStore:
                     .order_by(Message.seq)
                 )
             )
+            provenance = {}
+            if published:
+                origin = session.get(entity = ReplyRound, ident = (task.id, published[-1].generation))
+                provenance['published_scene'] = origin.context['autonomous_scene']
             # 重组和重启续接以本任务已经说过的话为准。
             selected.extend(published)
             selected_ids.update(row.id for row in published)
             used += sum(estimate_tokens(text = row.text) for row in published)
-            recent = session.scalars(
+            recent = list(session.scalars(
                 statement = select(Message)
                 .where(Message.conversation_id == task.conversation_id)
                 .order_by(Message.seq.desc())
                 .limit(self.options.recent_token_budget)
+            ))
+            waiting = (
+                self.groups.unrouted_direct(session = session, room = room, role = role, rows = recent)
+                if room else set()
             )
             for row in recent:
-                if row.id in selected_ids or (
+                if row.id in selected_ids or row.id in waiting or (
                     not room and row.sender_kind == 'user' and row.handled_by is None and row.seq > cutoff
                 ):
                     continue
@@ -311,6 +321,7 @@ class ReplyStore:
                     'shared': room.shared,
                 }
             return {
+                **provenance,
                 'conversation_id': task.conversation_id,
                 'memory_revision': role.memory_revision,
                 'snapshot': task.config_snapshot,
