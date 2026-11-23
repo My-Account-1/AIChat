@@ -136,9 +136,12 @@ internal class SharedGroupRepository(private val accounts: AccountRepository) {
         body = JSONObject().put("membership_id", group.membershipId).put("role_ids", JSONArray(roles.toList())),
     )
 
-    suspend fun editRole(groupId: String, member: SharedGroupMember, field: String, value: Any) = update(
-        path = url(groupId) + "/roles/${member.id}", method = "PATCH",
-        body = JSONObject().put("membership_id", member.membershipId).put(field, value),
+    suspend fun editRole(group: SharedGroup, member: SharedGroupMember, field: String, value: Any) = update(
+        path = url(group.id) + "/roles/${member.id}", method = "PATCH",
+        body = JSONObject()
+            .put("membership_id", member.membershipId)
+            .put("actor_membership_id", group.membershipId)
+            .put(field, value),
     )
 
     suspend fun manage(group: SharedGroup, member: SharedGroupMember, action: SharedMemberAction) = update(

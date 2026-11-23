@@ -54,9 +54,10 @@ class NewRoles(BaseModel):
 
 
 class RoleEdit(BaseModel):
-    """操作绑定到角色的入群代次。"""
+    """操作绑定到真人操作者与角色的入群代次。"""
 
     membership_id: UUID
+    actor_membership_id: UUID
     remove: bool = False
     nickname: Nickname | None = None
     allow_direct: bool | None = None
@@ -122,7 +123,8 @@ async def manage_role(
     return await run_in_threadpool(
         service.shared_groups.manage_role, group_id = str(group_id), account_id = account_id,
         role_id = str(role_id), membership_id = str(body.membership_id),
-        **body.model_dump(exclude = {'membership_id'}, exclude_unset = True),
+        actor_membership_id = str(body.actor_membership_id),
+        **body.model_dump(exclude = {'membership_id', 'actor_membership_id'}, exclude_unset = True),
     )
 
 

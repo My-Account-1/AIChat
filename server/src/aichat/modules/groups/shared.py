@@ -215,12 +215,13 @@ class SharedGroups:
             return self._current(session = session, room = room, member = actor)
 
     def manage_role(
-        self, *, account_id: str, group_id: str, role_id: str, membership_id: str,
+        self, *, account_id: str, group_id: str, role_id: str, membership_id: str, actor_membership_id: str,
         remove: bool = False, nickname: str | None = None, allow_direct: bool | None = None,
         allow_autonomy: bool | None = None, allow_personal_memory: bool | None = None,
     ) -> dict:
         with self.database.session(write = True) as session:
             room, actor = self._access(session = session, group_id = group_id, account_id = account_id)
+            check_shared_generation(member = actor, membership_id = actor_membership_id)
             require_active_shared(actor)
             row = session.get(entity = GroupMember, ident = (group_id, role_id))
             if row is None or not row.active:

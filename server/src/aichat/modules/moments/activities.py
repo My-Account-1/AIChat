@@ -448,7 +448,7 @@ class MomentActivity:
             with self.database.session() as session:
                 task = session.get(entity = ReplyTask, ident = task_id)
             context = self._context(task = task)
-            with guard_requests(lambda session: self._check_request(
+            with guard_requests(task_id = task_id, check = lambda session: self._check_request(
                 session = session, task_id = task_id, context = context,
             )):
                 try:

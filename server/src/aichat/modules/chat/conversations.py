@@ -214,7 +214,6 @@ class ChatStore:
                 'role_id': role_id,
                 'name': name,
                 'error': task.error if creator == account_id else '角色暂时无法回复',
-                'retry': creator == account_id,
             } | ({'failure_id': ChatStore._failure_id(task = task)} if creator == account_id else {})
             for role_id, creator, name, task in failures
         ]

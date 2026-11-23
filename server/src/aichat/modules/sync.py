@@ -11,27 +11,24 @@ from sqlalchemy.orm import Session
 
 from aichat.contract import SyncKind
 from aichat.storage.database import Database
-from aichat.storage.tables import Conversation, ConversationKind, Message, SyncEvent, SyncFloor, SyncProjection
-
-
-CURRENT_FAMILIES = frozenset({'conversation', 'contact', 'shared_group', 'moment'})
+from aichat.storage.tables import Conversation, Message, SyncEvent, SyncFloor, SyncProjection
 
 
 def emit(*, session: Session, account_id: str, kind: str, entity_id: str, payload: dict) -> None:
     """业务实体、轻量收件事件和当前投影共用一次事务。"""
-    kind = SyncKind(kind).value
-    family = kind.partition('.')[0]
+    kind = SyncKind(kind)
+    family = kind.family
     event = SyncEvent(
         id = str(uuid4()),
         account_id = account_id,
         kind = kind,
         entity_id = entity_id,
-        payload = {} if family in CURRENT_FAMILIES or family == 'message' else payload,
+        payload = {} if kind.replays_current or kind is SyncKind.MESSAGE else payload,
         created_at = datetime.now(tz = timezone.utc).isoformat(),
     )
     session.add(instance = event)
     session.info.setdefault('sync_recipients', set()).add(account_id)
-    if family == 'message':
+    if kind is SyncKind.MESSAGE:
         return
     session.flush()
     projection = {
@@ -102,10 +99,11 @@ class SyncLog:
         return {key: getattr(row, key) for key in fields}
 
     def _page(self, *, session: Session, account_id: str, selected: list[SyncEvent]) -> list[dict]:
-        from aichat.modules.chat.access import visible_records
+        from aichat.modules.chat.access import exposes_media_notes, visible_records
         from aichat.modules.chat.messages import message_payloads
 
-        messages = {row.entity_id for row in selected if row.kind == 'message.upsert'}
+        selected_kinds = [(row, SyncKind(row.kind)) for row in selected]
+        messages = {row.entity_id for row, kind in selected_kinds if kind is SyncKind.MESSAGE}
         records = {}
         if messages:
             allowed = session.execute(statement = select(Message, Conversation.kind).join(
@@ -116,15 +114,14 @@ class SyncLog:
             )).all()
             for personal in (False, True):
                 rows = [message for message, kind in allowed
-                        if (kind in (ConversationKind.PRIVATE, ConversationKind.GROUP)) == personal]
+                        if exposes_media_notes(kind) == personal]
                 if rows:
                     records.update((value['id'], value) for value in message_payloads(
                         session = session, rows = rows, include_notes = personal,
                     ))
         latest = {
-            (family, row.entity_id): row.seq
-            for row in selected
-            if (family := row.kind.partition('.')[0]) in CURRENT_FAMILIES
+            (kind.family, row.entity_id): row.seq
+            for row, kind in selected_kinds if kind.replays_current
         }
         current = {}
         if latest:
@@ -134,12 +131,12 @@ class SyncLog:
             ))
             current = {(row.family, row.entity_id): row for row in projections}
         result = []
-        for row in selected:
-            if row.kind == 'message.upsert':
+        for row, kind in selected_kinds:
+            if kind is SyncKind.MESSAGE:
                 if row.entity_id in records:
                     result.append(self._value(row) | {'payload': records[row.entity_id]})
-            elif (family := row.kind.partition('.')[0]) in CURRENT_FAMILIES:
-                key = (family, row.entity_id)
+            elif kind.replays_current:
+                key = (kind.family, row.entity_id)
                 if row.seq == latest[key]:
                     value = current[key]
                     result.append(self._value(row) | {'kind': value.kind, 'payload': value.payload})

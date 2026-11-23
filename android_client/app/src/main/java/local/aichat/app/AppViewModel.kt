@@ -794,8 +794,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun addSharedRoles(group: SharedGroup, roles: Set<String>, saved: () -> Unit) =
         action(block = { sharedGroups.addRoles(group, roles) }, completed = saved)
 
-    fun editSharedRole(groupId: String, member: SharedGroupMember, field: String, value: Any) =
-        action(block = { sharedGroups.editRole(groupId, member, field, value) })
+    fun editSharedRole(group: SharedGroup, member: SharedGroupMember, field: String, value: Any) =
+        action(block = { sharedGroups.editRole(group, member, field, value) })
 
     fun manageShared(group: SharedGroup, member: SharedGroupMember, operation: SharedMemberAction) =
         action(block = { sharedGroups.manage(group, member, operation) })

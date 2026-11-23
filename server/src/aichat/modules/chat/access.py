@@ -12,6 +12,11 @@ from aichat.storage.groups import GroupRoom
 from aichat.storage.tables import Account, Conversation, ConversationKind, Message, Role
 
 
+def exposes_media_notes(kind: ConversationKind) -> bool:
+    """共享会话的消息投影只包含正式发送内容。"""
+    return kind in (ConversationKind.PRIVATE, ConversationKind.GROUP)
+
+
 @dataclass(frozen = True)
 class ChatAccess:
     """当前账号可见的会话与独立的真人成员状态。"""
@@ -23,7 +28,7 @@ class ChatAccess:
 
     @property
     def exposes_media_notes(self) -> bool:
-        return self.conversation.kind in (ConversationKind.PRIVATE, ConversationKind.GROUP)
+        return exposes_media_notes(self.conversation.kind)
 
     def interaction_state(self, *, session: Session) -> str:
         """私聊关系与群成员范围各自决定当前发言资格。"""

@@ -120,13 +120,13 @@ internal fun SharedRolePage(
                 editNickname = true
             })
             RoleSwitch("允许他人直接触发回复", settings.direct, !state.busy) {
-                model.editSharedRole(group.id, member, "allow_direct", it)
+                model.editSharedRole(group, member, "allow_direct", it)
             }
             RoleSwitch("允许自主发言", settings.autonomy, !state.busy) {
-                model.editSharedRole(group.id, member, "allow_autonomy", it)
+                model.editSharedRole(group, member, "allow_autonomy", it)
             }
             RoleSwitch("在本群使用个人会话记忆", settings.personalMemory, !state.busy) {
-                model.editSharedRole(group.id, member, "allow_personal_memory", it)
+                model.editSharedRole(group, member, "allow_personal_memory", it)
             }
         }
         Spacer(Modifier.height(10.dp))
@@ -143,7 +143,7 @@ internal fun SharedRolePage(
         confirmButton = {
             TextButton(onClick = {
                 editNickname = false
-                model.editSharedRole(group.id, member, "nickname", nickname.trim())
+                model.editSharedRole(group, member, "nickname", nickname.trim())
             }) { Text("保存") }
         },
         dismissButton = { TextButton(onClick = { editNickname = false }) { Text("取消") } },
@@ -155,7 +155,7 @@ internal fun SharedRolePage(
         confirmButton = {
             TextButton(onClick = {
                 confirm = false
-                model.editSharedRole(group.id, member, "remove", true)
+                model.editSharedRole(group, member, "remove", true)
             }) { Text("移出", color = MaterialTheme.colorScheme.error) }
         },
         dismissButton = { TextButton(onClick = { confirm = false }) { Text("取消") } },

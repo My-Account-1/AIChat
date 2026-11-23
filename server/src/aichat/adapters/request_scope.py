@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
@@ -11,13 +12,21 @@ class ReplyScopeChanged(Exception):
     """当前回合的发言资格或记忆授权已发生变化。"""
 
 
-_reply_scope: ContextVar[Callable[[Session], None] | None] = ContextVar('reply_scope', default = None)
+@dataclass(frozen = True)
+class ReplyCallScope:
+    """每一笔角色调用绑定到授权它的具体任务。"""
+
+    task_id: str
+    check: Callable[[Session], None]
+
+
+_reply_scope: ContextVar[ReplyCallScope] = ContextVar('reply_scope')
 
 
 @contextmanager
-def guard_requests(check: Callable[[Session], None]) -> Iterator[None]:
+def guard_requests(*, task_id: str, check: Callable[[Session], None]) -> Iterator[None]:
     """同一次活动的模型、检索和媒体请求沿用发布时的授权。"""
-    token = _reply_scope.set(check)
+    token = _reply_scope.set(ReplyCallScope(task_id = task_id, check = check))
     try:
         yield
     finally:
@@ -26,11 +35,15 @@ def guard_requests(check: Callable[[Session], None]) -> Iterator[None]:
 
 def check_reply_scope(*, session: Session) -> None:
     """后台索引和管理操作独立于聊天回合。"""
-    if check := _reply_scope.get():
-        check(session)
+    if scope := _reply_scope.get(None):
+        scope.check(session)
 
 
 def admit_call(*, session: Session, record) -> None:
     """提交调用记录的事务授予派发许可，结果写回时重新核对授权。"""
-    check_reply_scope(session = session)
+    if record.task_id is not None:
+        scope = _reply_scope.get()
+        if scope.task_id != record.task_id:
+            raise ReplyScopeChanged()
+        scope.check(session)
     session.add(instance = record)

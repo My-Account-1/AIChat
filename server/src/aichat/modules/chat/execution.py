@@ -112,7 +112,7 @@ class ReplyWorker:
                 generation = self.store.begin_round(task_id = task_id, context = context)
                 if generation is None:
                     return
-                with guard_requests(lambda session, round_number = generation: self.store.check_request(
+                with guard_requests(task_id = task_id, check = lambda session, round_number = generation: self.store.check_request(
                     session = session, task_id = task_id, generation = round_number,
                 )):
                     prepared = context

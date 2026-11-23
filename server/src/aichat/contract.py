@@ -27,3 +27,11 @@ class SyncKind(StrEnum):
     MEMORY = 'memory.upsert'
     ACTIVITY_LIMITS = 'activity_limits.upsert'
     DEFAULTS = 'defaults.upsert'
+
+    @property
+    def family(self) -> str:
+        return self.value.partition('.')[0]
+
+    @property
+    def replays_current(self) -> bool:
+        return self.family in {'conversation', 'contact', 'shared_group', 'moment'}
