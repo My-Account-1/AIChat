@@ -59,6 +59,11 @@ data class SharedGroup(
 ) {
     val active get() = cutoff == null
 
+    fun ownedBy(accountId: String?): Boolean = active && ownerId == accountId
+
+    fun canManageRole(accountId: String?, roleId: String): Boolean =
+        active && members.any { it.id == roleId && it.isRole } && (roleId in roleSettings || ownedBy(accountId))
+
     fun orderedMembers(viewerId: String?): List<SharedGroupMember> = members.sortedWith(
         compareBy({ it.id != ownerId }, { it.id != viewerId }, { !it.isRole }, { it.displayName }, { it.id }),
     )

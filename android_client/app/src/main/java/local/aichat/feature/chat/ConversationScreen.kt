@@ -41,6 +41,8 @@ import local.aichat.data.ContactChange
 import local.aichat.data.MessageLinks
 import local.aichat.platform.voiceInput
 import local.aichat.ui.*
+import local.aichat.feature.groups.mentionOptions
+import local.aichat.app.imageAssets
 
 private fun startsMessageGroup(message: ChatMessage, older: ChatMessage?): Boolean {
     if (older == null) return true
@@ -131,18 +133,7 @@ internal fun ConversationPage(
                 detail = "AI 角色",
                 identity = it.remark.ifBlank { it.nickname.takeIf { name -> name != group.groupName(it) }.orEmpty() },
             )
-        } else shared?.orderedMembers(accountId).orEmpty().filter { it.id != accountId }.map {
-            MentionOption(
-                id = it.id, name = it.displayName, avatar = null,
-                aliases = listOf(it.person.nickname, contacts[it.id]?.remark.orEmpty(), friends[it.id]?.remark.orEmpty()),
-                detail = if (it.isRole) "AI 角色" else null,
-                avatarId = it.avatarId,
-                identity = it.person.username.takeIf { name -> name.isNotBlank() }
-                    ?: friends[it.id]?.remark?.takeIf(String::isNotBlank)
-                    ?: it.creatorId?.let { creator -> people[creator]?.displayName }?.takeIf(String::isNotBlank)
-                    ?: it.person.nickname.takeIf { original -> original != it.displayName },
-            )
-        }
+        } else shared?.mentionOptions(state.chat, accountId).orEmpty().filter { it.id != accountId }
     }
     val participantIds = remember(mentionOptions) { mentionOptions.mapTo(hashSetOf()) { it.id } }
     fun name(id: String, fallback: String): String {
@@ -225,8 +216,8 @@ internal fun ConversationPage(
         model.send(conversationId, "", MessageLinks(nudge = roleId), membershipId = membershipId)
     }
 
-    LaunchedEffect(focusComposer, mentionPicker, target.state) {
-        if (focusComposer && !mentionPicker && target.state == "active" && !voiceMode) {
+    LaunchedEffect(focusComposer, mentionPicker, access.canSend) {
+        if (focusComposer && !mentionPicker && access.canSend && !voiceMode) {
             fieldFocus.requestFocus()
             keyboard?.show()
             focusComposer = false
@@ -342,7 +333,7 @@ internal fun ConversationPage(
             mediaPanel = next
         }
     }
-    BackHandler(enabled = mediaPanel != null && target.state == "active") { mediaPanel = null }
+    BackHandler(enabled = mediaPanel != null && access.canSend) { mediaPanel = null }
     LaunchedEffect(initialIndex, paging.anchorSettled) {
         if (pendingAnchor && initialIndex >= 0) {
             list.scrollToItem(initialIndex, initialScrollOffset)
@@ -399,7 +390,7 @@ internal fun ConversationPage(
         title = target.title,
         back = back,
         subtitle =
-            if (conversationId in state.typing && target.state == "active") "对方正在输入…" else null,
+            if (conversationId in state.typing && access.canSend) "对方正在输入…" else null,
         wideActions = search != null && group == null && shared == null,
         titleEnd = {
             if (group != null) {
@@ -492,7 +483,7 @@ internal fun ConversationPage(
                     }
                     val actor = friends[message.senderId] ?: direct
                     val actionActor = actor?.takeIf {
-                        target.state == "active" && (group == null || it.id in participantIds)
+                        access.canSend && (group == null || it.id in participantIds)
                     }
                     val sender = name(message.senderId, message.senderName)
                     val person = people[message.senderId]
@@ -512,7 +503,7 @@ internal fun ConversationPage(
                         reference = preview?.let(::quoteText),
                         onReference = message.links.reference?.let { id -> ({ locateReference(id) }) },
                         actions =
-                            if (message.status == "sent" && target.state == "active")
+                            if (message.status == "sent" && access.canSend)
                                 ({ actionMessage = message })
                             else null,
                         profile =
@@ -525,14 +516,14 @@ internal fun ConversationPage(
                                 else -> ({ memberProfile(actor.id, sender, true) })
                             },
                         nudgeActor = when {
-                            human != null && target.state == "active" -> ({ nudge(human.id) })
+                            human != null && access.canSend -> ({ nudge(human.id) })
                             shared?.active == true && mentionTarget != null -> ({ nudge(mentionTarget.id) })
                             shared == null && actionActor != null -> ({ nudge(actionActor.id) })
                             else -> null
                         },
-                        mentionActor = if (target.state == "active" && mentionTarget != null)
+                        mentionActor = if (access.canSend && mentionTarget != null)
                             ({ mention(mentionTarget) }) else null,
-                        retry = if (target.state == "active") ({
+                        retry = if (access.canSend) ({
                             if (message.originalDraft == null) model.retryMessage(message.id, membershipId)
                             else failedMessage = message
                         }) else null,
@@ -578,10 +569,10 @@ internal fun ConversationPage(
                 }
             }
         }
-        ReplyStatus(summary?.replyFailures.orEmpty(), state.busy || target.state != "active", ::name) { role, failure ->
+        ReplyStatus(summary?.replyFailures.orEmpty(), state.busy || !access.canSend, ::name) { role, failure ->
             model.retryReply(conversationId, role, failure)
         }
-        if (target.state == "active") {
+        if (access.canSend) {
             draft.reference?.let { id ->
                 val preview = messageIndex[id]?.let { ReferencePreview.from(displayed[it]) } ?: draft.referencePreview
                 if (preview != null) {
@@ -643,8 +634,16 @@ internal fun ConversationPage(
             )
         }
     }
-    previewAsset?.let { asset -> ImagePreview(asset, model) { previewAsset = null } }
-    if (mentionPicker && target.state == "active") {
+    previewAsset?.let { asset ->
+        val gallery = remember(asset.id) {
+            val photos = if (asset.kind == "image") {
+                displayed.asReversed().mapNotNull { it.links.asset?.takeIf { image -> image.kind == "image" } }
+            } else emptyList()
+            (photos + asset).distinctBy { it.id }
+        }
+        ImagePreview(asset = asset, images = model.imageAssets(), gallery = gallery) { previewAsset = null }
+    }
+    if (mentionPicker && access.canSend) {
         MentionPicker(
             title = "提及成员",
             options = mentionOptions,

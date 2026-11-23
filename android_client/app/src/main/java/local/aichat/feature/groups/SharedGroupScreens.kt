@@ -119,44 +119,32 @@ internal fun SharedGroupSettings(
     invite: () -> Unit, search: () -> Unit, edit: (String) -> Unit, roles: () -> Unit,
 ) {
     val me = group.members.firstOrNull { it.id == state.profile?.id }
-    val owner = me?.id == group.ownerId
+    val owner = group.ownedBy(me?.id)
     val preview = remember(group, me) { group.orderedMembers(me?.id) }
+    val identities = group.mentionOptions(state.chat, me?.id, displayRemarks = true).distinctIdentities()
     var leaving by rememberSaveable { mutableStateOf(false) }
     var confirmation by remember(group.membershipId, owner, group.active) { mutableStateOf<JSONObject?>(null) }
     Header(title = "群聊信息", back = back)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         SettingRow(title = "群成员", value = group.members.size.toString(), click = members)
-        Row(
-            Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-        ) {
+        GroupMemberPreview {
             val visible = if (group.active) 4 else 5
             preview.take(visible).forEach { member ->
                 key(member.id) {
-                    Column(
-                        Modifier.weight(1f).heightIn(min = 84.dp).clickable { profile(member) }.padding(vertical = 4.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                    MemberPreviewTile(
+                        name = state.chat.displayName(member.id, member.displayName),
+                        identity = identities[member.id]?.substringAfterLast(" · "),
+                        open = { profile(member) },
                     ) {
                         Avatar(size = 40, imageData = sharedAvatarData(group.id, member.avatarId, state.connected, model))
-                        Text(
-                            state.chat.displayName(member.id, member.displayName), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
-                            style = MaterialTheme.typography.bodySmall,
-                        )
                     }
                 }
             }
-            if (group.active) Column(
-                Modifier.weight(1f).heightIn(min = 84.dp).clickable(onClick = invite).padding(vertical = 4.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
+            if (group.active) MemberPreviewTile(name = "邀请好友", open = invite) {
                 Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
                     Icon(Icons.Outlined.Add, contentDescription = null)
                 }
-                Text("邀请好友", Modifier.padding(vertical = 4.dp), style = MaterialTheme.typography.bodySmall)
             }
-            repeat(visible - group.members.size.coerceAtMost(visible)) { Spacer(Modifier.weight(1f)) }
         }
         Spacer(Modifier.height(10.dp))
         SettingRow(title = "群聊名称", value = group.title, click = if (owner && group.active) ({ edit("title") }) else null)
@@ -256,7 +244,8 @@ internal fun SharedRosterPage(
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
     var action by remember { mutableStateOf<SharedMemberAction?>(null) }
-    val owner = group.active && group.ownerId == state.profile?.id
+    val owner = group.ownedBy(state.profile?.id)
+    val identities = group.mentionOptions(state.chat, state.profile?.id, displayRemarks = true).distinctIdentities()
     Header(title = "群成员（${group.members.size}）", back = back)
     val term = query.trim()
     val shown = remember(group.members, group.ownerId, state.profile?.id, state.chat.contacts, state.chat.friends, term) {
@@ -287,7 +276,10 @@ internal fun SharedRosterPage(
             val manageable = owner && member.id != group.ownerId && !member.isRole
             PersonRow(
                 name = name, avatar = sharedAvatarData(group.id, member.avatarId, state.connected, model),
-                detail = if (member.isRole) "AI 角色" else "群主".takeIf { member.id == group.ownerId },
+                 detail = listOfNotNull(
+                     if (member.isRole) "AI 角色" else "群主".takeIf { member.id == group.ownerId },
+                     identities[member.id],
+                 ).joinToString(" · ").ifBlank { null },
                 open = { profile(member) },
             ) {
                 if (manageable) IconButton(onClick = { selected = member.membershipId }) {
@@ -344,10 +336,12 @@ internal fun SharedRosterPage(
 @Composable
 internal fun SharedPersonPage(
     state: AppState, group: SharedGroup, memberId: String, name: String, role: Boolean,
-    model: AppViewModel, back: () -> Unit,
+    model: AppViewModel, back: () -> Unit, add: (String) -> Unit,
 ) {
     val member = group.members.firstOrNull { it.id == memberId }
     val label = if (member?.isRole ?: role) "AI 角色" else "群成员"
+    val identity = group.mentionOptions(state.chat, state.profile?.id, displayRemarks = true)
+        .distinctIdentities()[memberId]
     Header(title = "成员资料", back = back)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Row(
@@ -358,12 +352,17 @@ internal fun SharedPersonPage(
             Spacer(Modifier.width(16.dp))
             Column {
                 Text(state.chat.displayName(memberId, member?.displayName ?: name), style = MaterialTheme.typography.titleLarge)
-                Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                 Text(listOfNotNull(label, identity).joinToString(" · "), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         Spacer(Modifier.height(10.dp))
         SettingRow(title = "群聊", value = group.title)
-        member?.person?.username?.takeIf(String::isNotBlank)?.let { SettingRow(title = "账号", value = it) }
+        member?.person?.username?.takeIf(String::isNotBlank)?.let {
+            SettingRow(title = "账号", value = it)
+            if (group.active && member.id != state.profile?.id && state.chat.contacts.none { contact -> contact.id == member.id }) {
+                SettingRow(title = "添加好友", click = { add(it) })
+            }
+        }
         if (member != null && member.displayName != member.person.nickname) {
             SettingRow(title = "昵称", value = member.person.nickname)
         }

@@ -29,6 +29,7 @@ import androidx.core.content.FileProvider
 import java.io.File
 import java.io.IOException
 import local.aichat.app.AppViewModel
+import local.aichat.app.imageAssets
 import local.aichat.data.MediaAsset
 import local.aichat.ui.AssetImage
 import local.aichat.data.MediaInput
@@ -209,7 +210,7 @@ private fun StickerPicker(
             items(items, key = { it.id }) { asset ->
                 AssetImage(
                     asset,
-                    model,
+                    model.imageAssets(),
                     Modifier.height(66.dp).clickable(enabled = !busy) { send(asset) },
                     bound = 192,
                 )

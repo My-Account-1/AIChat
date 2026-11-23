@@ -40,9 +40,10 @@ internal fun FindPersonPage(
     model: AppViewModel,
     back: () -> Unit,
     open: (String) -> Unit,
+    initialAccount: String = "",
 ) {
-    var username by rememberSaveable { mutableStateOf("") }
-    var searched by rememberSaveable { mutableStateOf("") }
+    var username by rememberSaveable(initialAccount) { mutableStateOf(initialAccount) }
+    var searched by rememberSaveable(initialAccount) { mutableStateOf(initialAccount) }
     var refresh by rememberSaveable { mutableIntStateOf(0) }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current

@@ -24,6 +24,19 @@ internal data class MentionOption(
     val detail: String? = null, val avatarId: String? = null, val identity: String? = null,
 )
 
+/** 同名时先显示公开身份或本人备注，再以稳定 ID 消除剩余冲突。 */
+internal fun List<MentionOption>.distinctIdentities(): Map<String, String> =
+    groupBy(MentionOption::name).values.filter { it.size > 1 }.flatMap { group ->
+        val repeated = group.groupingBy { it.identity.orEmpty() }.eachCount()
+        group.map { person ->
+            val label = person.identity.orEmpty()
+            val identity = if (label.isBlank() || repeated.getValue(label) > 1) {
+                listOf(label, person.id.takeLast(6)).filter(String::isNotBlank).joinToString(" · ")
+            } else label
+            person.id to identity
+        }
+    }.toMap()
+
 @Composable
 internal fun MentionPicker(
     title: String,
@@ -33,7 +46,7 @@ internal fun MentionPicker(
     avatarData: @Composable (MentionOption) -> String? = { it.avatar },
 ) {
     var search by rememberSaveable { mutableStateOf("") }
-    val repeated = remember(options) { options.groupingBy { it.name }.eachCount() }
+    val identities = remember(options) { options.distinctIdentities() }
     val term = search.trim()
     val matches = options.filter {
         it.name.contains(term, ignoreCase = true) || it.identity?.contains(term, ignoreCase = true) == true ||
@@ -54,13 +67,7 @@ internal fun MentionPicker(
                     Spacer(Modifier.width(12.dp))
                     Column {
                         Text(person.name, color = MaterialTheme.colorScheme.onSurface)
-                        val identity = if (repeated.getValue(person.name) > 1) {
-                            val label = person.identity.orEmpty()
-                            val ambiguous = options.count { it.name == person.name && it.identity.orEmpty() == label } > 1
-                            if (ambiguous || label.isBlank()) listOf(label, person.id.takeLast(6)).filter(String::isNotBlank)
-                                .joinToString(" · ") else label
-                        } else null
-                        val note = listOfNotNull(person.detail, identity)
+                        val note = listOfNotNull(person.detail, identities[person.id])
                         if (note.isNotEmpty()) Text(note.joinToString(" · "),
                             color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                     }

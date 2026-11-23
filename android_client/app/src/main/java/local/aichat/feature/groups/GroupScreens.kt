@@ -28,10 +28,12 @@ internal fun SelectGroupMembers(
     state: AppState,
     group: GroupInfo?,
     back: () -> Unit,
+    rename: ((String, String) -> Unit)? = null,
     save: (String, Set<String>) -> Unit,
 ) {
     var title by rememberSaveable(group?.id) { mutableStateOf(group?.title.orEmpty()) }
     var memberSearch by rememberSaveable(group?.id) { mutableStateOf("") }
+    var nicknameRole by remember(group?.id) { mutableStateOf<Friend?>(null) }
     var selected by
         rememberSaveable(group?.id) {
             mutableStateOf<List<String>>(
@@ -74,11 +76,16 @@ internal fun SelectGroupMembers(
                     Checkbox(checked, onCheckedChange = null, modifier = Modifier.padding(8.dp))
                     Avatar(size = 38, imageData = friend.avatar)
                     Text(
-                        friend.displayName,
+                        group?.displayName(friend) ?: friend.displayName,
                         modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (rename != null && group?.members?.any { it.roleId == friend.id && it.active } == true) {
+                        TextButton(onClick = { nicknameRole = friend }, enabled = !state.busy) {
+                            Text("群昵称")
+                        }
+                    }
                 }
                 HorizontalDivider(Modifier.padding(start = 86.dp), thickness = .5.dp)
             }
@@ -91,6 +98,14 @@ internal fun SelectGroupMembers(
                 click = { save(title.trim(), selected.toSet()) },
             )
         }
+    }
+    nicknameRole?.let { role ->
+        val member = group?.members?.firstOrNull { it.roleId == role.id && it.active }
+        if (member != null) EditGroupDialog(
+            field = EditGroupValue("群昵称", member.nickname) { rename?.invoke(role.id, it) },
+            dismiss = { nicknameRole = null },
+            busy = state.busy,
+        )
     }
 }
 
@@ -116,14 +131,24 @@ internal fun GroupSettings(
     var confirmation by remember { mutableStateOf<JSONObject?>(null) }
     val friends = state.chat.friends.associateBy { it.id }
     val active = remember(group.members) { group.members.filter { it.active } }
-    var memberSearch by rememberSaveable(group.id) { mutableStateOf("") }
-    val term = memberSearch.trim()
-    val found = active.filter { member -> friends[member.roleId]?.matchesName(term, member.nickname) == true }
+    val identities = active.mapNotNull { member ->
+        friends[member.roleId]?.let { friend ->
+            MentionOption(friend.id, group.displayName(friend), friend.avatar, listOf(friend.nickname), identity = friend.nickname)
+        }
+    }.distinctIdentities()
     Header(title = "群聊信息", back = back)
     LazyColumn(Modifier.fillMaxSize().imePadding()) {
         item {
             SettingRow("群成员", value = active.size.toString(), click = manage)
-            HorizontalDivider(thickness = .5.dp)
+            GroupMemberPreview {
+                active.mapNotNull { friends[it.roleId] }.take(5).forEach { friend ->
+                    MemberPreviewTile(
+                        name = group.displayName(friend),
+                        identity = identities[friend.id]?.substringAfterLast(" · "),
+                        open = { profile(friend.id) },
+                    ) { Avatar(size = 40, imageData = friend.avatar) }
+                }
+            }
         }
         item {
             Spacer(Modifier.height(12.dp))
@@ -165,48 +190,6 @@ internal fun GroupSettings(
                 modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
             ) { model.groupAutonomy(group.id, enabled = it) }
         }
-        if (active.size >= 8 || memberSearch.isNotEmpty()) {
-            item {
-                Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
-                    Field(memberSearch, { memberSearch = it }, "搜索群成员", enabled = true)
-                }
-            }
-        }
-        if (term.isNotEmpty() && found.isEmpty()) item {
-            Text("没有匹配的群成员", modifier = Modifier.padding(20.dp))
-        }
-        items(found, key = { it.roleId }) { member ->
-            val friend = friends[member.roleId] ?: return@items
-            Row(
-                Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(
-                    Modifier.weight(1f).heightIn(min = 56.dp).clickable { profile(friend.id) },
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Avatar(size = 34, imageData = friend.avatar)
-                    Text(
-                        group.displayName(friend),
-                        Modifier.weight(1f).padding(start = 12.dp),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                TextButton(
-                    onClick = {
-                        edit =
-                            EditGroupValue("群昵称", member.nickname) {
-                                model.groupNickname(group.id, friend.id, it)
-                            }
-                    },
-                    enabled = !state.busy,
-                ) {
-                    Text("群昵称")
-                }
-            }
-            HorizontalDivider(Modifier.padding(start = 62.dp), thickness = .5.dp)
-        }
         item {
             Spacer(Modifier.height(12.dp))
             SettingRow(
@@ -226,24 +209,7 @@ internal fun GroupSettings(
         }
     }
     edit?.let { field ->
-        var value by remember(field) { mutableStateOf(field.value) }
-        AlertDialog(
-            onDismissRequest = { edit = null },
-            title = { Text(field.title) },
-            text = { Field(value, { value = it.take(64) }, field.title, enabled = true) },
-            confirmButton = {
-                TextButton(
-                    enabled = field.optional || value.isNotBlank(),
-                    onClick = {
-                        edit = null
-                        field.save(value.trim())
-                    },
-                ) {
-                    Text("保存")
-                }
-            },
-            dismissButton = { TextButton(onClick = { edit = null }) { Text("取消") } },
-        )
+        EditGroupDialog(field, dismiss = { edit = null }, busy = state.busy)
     }
     confirmation?.let { token ->
         val id = token.getString("confirmation_id")
@@ -256,6 +222,23 @@ internal fun GroupSettings(
             confirm = { model.dissolveGroup(group.id, id) },
         )
     }
+}
+
+@Composable
+private fun EditGroupDialog(field: EditGroupValue, dismiss: () -> Unit, busy: Boolean) {
+    var value by remember(field) { mutableStateOf(field.value) }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(field.title) },
+        text = { Field(value, { value = it.take(64) }, field.title, enabled = !busy) },
+        confirmButton = {
+            TextButton(enabled = !busy && (field.optional || value.isNotBlank()), onClick = {
+                dismiss()
+                field.save(value.trim())
+            }) { Text("保存") }
+        },
+        dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
+    )
 }
 
 @Composable

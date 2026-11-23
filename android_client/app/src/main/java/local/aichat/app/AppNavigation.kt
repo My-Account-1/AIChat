@@ -37,7 +37,7 @@ private sealed interface Page : Serializable {
     data object Limits : Page
     data object ChoosePreset : Page
     data object AddContact : Page
-    data object FindPerson : Page
+    data class FindPerson(val account: String = "") : Page
     data object ContactRequests : Page
     data object StoppedContacts : Page
     data object Presets : Page
@@ -105,8 +105,7 @@ private sealed interface Page : Serializable {
             is SharedRoles -> shared(id, activeOnly = true)
             is SharedRolePicker -> shared(id, activeOnly = true)
             is SharedRole -> state.chat.sharedGroups.any { group ->
-                group.id == id && group.active && group.members.any { it.id == roleId && it.isRole } &&
-                    (roleId in group.roleSettings || group.ownerId == state.profile?.id)
+                group.id == id && group.canManageRole(state.profile?.id, roleId)
             }
             is NewSharedGroup -> source == null || group(source)
             is CommonGroups -> role(roleId)
@@ -348,12 +347,13 @@ internal fun AppNavigation(
                                 edit(CharacterEditKind.NewRole, config ?: state.chat.defaults)
                             }
                             Page.AddContact -> AddContactPage(
-                                find = { push(Page.FindPerson) },
+                                find = { push(Page.FindPerson()) },
                                 addRole = { push(Page.ChoosePreset) },
                                 back = ::back,
                             )
-                            Page.FindPerson -> FindPersonPage(
+                            is Page.FindPerson -> FindPersonPage(
                                 state, model, back = ::back, open = { push(Page.HumanProfile(it)) },
+                                initialAccount = page.account,
                             )
                             Page.ContactRequests -> ContactRequestsPage(
                                 state = state,
@@ -362,7 +362,7 @@ internal fun AppNavigation(
                                         if (stack.last().key == entry.key) push(Page.HumanProfile(contact.id))
                                     }
                                 },
-                                find = { push(Page.FindPerson) },
+                                find = { push(Page.FindPerson()) },
                                 back = ::back,
                             )
                             Page.StoppedContacts -> StoppedContactsPage(state, model, back = ::back)
@@ -521,6 +521,7 @@ internal fun AppNavigation(
                             is Page.SharedPerson -> SharedPersonPage(
                                 state = state, group = state.chat.sharedGroups.first { it.id == page.id },
                                 memberId = page.member, name = page.name, role = page.role, model = model, back = ::back,
+                                add = { push(Page.FindPerson(it)) },
                             )
                             is Page.SharedInvite -> {
                                 val group = state.chat.sharedGroups.first { it.id == page.id }
@@ -555,7 +556,10 @@ internal fun AppNavigation(
                             }
                             is Page.GroupMembers -> {
                                 val group = state.chat.groups.first { it.id == page.id }
-                                SelectGroupMembers(state, group = group, back = ::back) { _, roles ->
+                                SelectGroupMembers(
+                                    state, group = group, back = ::back,
+                                    rename = { role, name -> model.groupNickname(group.id, role, name) },
+                                ) { _, roles ->
                                     model.groupMembers(group.id, roles) { if (stack.last().key == entry.key) back() }
                                 }
                             }

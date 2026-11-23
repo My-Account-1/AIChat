@@ -24,40 +24,42 @@ import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import java.io.File
 import java.io.IOException
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
-import local.aichat.app.AppViewModel
 import local.aichat.data.ApiException
 import local.aichat.data.MediaAsset
+
+/** 页面限定账号范围并提供可取消的图片加载。 */
+internal data class ImageAssets(
+    val identity: String,
+    val connected: Boolean,
+    val load: suspend (MediaAsset) -> File,
+)
 
 @Composable
 internal fun AssetImage(
     asset: MediaAsset,
-    model: AppViewModel,
+    images: ImageAssets,
     modifier: Modifier,
     bound: Int = 540,
     fitPhoto: Boolean = false,
     crop: Boolean = false,
 ) {
-    val identity by remember(model) { model.state.map { it.identityKey }.distinctUntilChanged() }
-        .collectAsState(initial = "")
+    val identity = images.identity
     var source by remember(identity, asset.id, bound) { mutableStateOf<File?>(null) }
     var ratio by remember(identity, asset.id) { mutableFloatStateOf(1f) }
     val context = LocalContext.current
     var failed by remember(asset.id, bound) { mutableStateOf(false) }
     var retryable by remember(asset.id, bound) { mutableStateOf(false) }
     var attempt by remember(asset.id, bound) { mutableIntStateOf(0) }
-    val connected by remember(model) { model.state.map { it.connected }.distinctUntilChanged() }
-        .collectAsState(initial = false)
+    val connected = images.connected
     LaunchedEffect(connected) {
         if (connected && retryable) attempt++
     }
-    LaunchedEffect(identity, asset.id, asset.status, bound, model, attempt) {
+    LaunchedEffect(identity, asset.id, asset.status, bound, attempt) {
         if (identity.isEmpty()) return@LaunchedEffect
         failed = false
         retryable = false
         try {
-            source = model.assetFile(asset)
+            source = images.load(asset)
         } catch (error: IOException) {
             failed = true
             retryable = error !is ApiException || error.status in 500..599 || error.status == 429
@@ -107,14 +109,14 @@ internal fun AssetImage(
 @Composable
 internal fun ImagePreview(
     asset: MediaAsset,
-    model: AppViewModel,
-    gallery: List<MediaAsset> = listOf(asset),
+    images: ImageAssets,
+    gallery: List<MediaAsset>,
     dismiss: () -> Unit,
 ) {
     PhotoPreview(
-        count = gallery.size, initial = gallery.indexOf(asset), dismiss = dismiss,
+        count = gallery.size, initial = gallery.indexOfFirst { it.id == asset.id }, dismiss = dismiss,
     ) { index, modifier ->
-        AssetImage(gallery[index], model, modifier, bound = 1800)
+        AssetImage(gallery[index], images, modifier, bound = 1800)
     }
 }
 

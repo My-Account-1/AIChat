@@ -33,6 +33,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import local.aichat.app.AppViewModel
+import local.aichat.app.imageAssets
 import local.aichat.data.ApiException
 import local.aichat.data.MediaAsset
 import local.aichat.ui.AssetImage
@@ -123,7 +124,7 @@ internal fun ChatAttachment(
             val size = if (asset.kind == "sticker") Modifier.size(110.dp) else Modifier
             AssetImage(
                 asset,
-                model,
+                model.imageAssets(),
                 size.clip(RoundedCornerShape(8.dp)).clickable { preview(asset) },
                 fitPhoto = asset.kind == "image",
             )

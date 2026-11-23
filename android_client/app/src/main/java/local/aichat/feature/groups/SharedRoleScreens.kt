@@ -37,16 +37,17 @@ internal fun SharedRolesPage(
 ) {
     val people = group.members.associateBy { it.id }
     val roles = group.members.filter { it.isRole }.sortedBy { it.displayName }
+    val identities = group.mentionOptions(state.chat, state.profile?.id, displayRemarks = true).distinctIdentities()
     Header(title = "群内 AI", back = back)
     LazyColumn(Modifier.fillMaxSize()) {
         item { SettingRow(title = "添加 AI 角色", click = add) }
         if (roles.isEmpty()) item { MemberSection("暂无 AI 角色") }
         items(roles, key = { it.id }) { member ->
-            val canManage = member.id in group.roleSettings || group.ownerId == state.profile?.id
+            val canManage = group.canManageRole(state.profile?.id, member.id)
             PersonRow(
                 name = state.chat.displayName(member.id, member.displayName),
                 avatar = sharedAvatarData(group.id, member.avatarId, state.connected, model),
-                detail = people[member.creatorId]?.displayName,
+                detail = (identities[member.id] ?: people[member.creatorId]?.displayName),
                 open = if (canManage) ({ open(member.id) }) else null,
             ) {
                 if (canManage) Icon(
@@ -110,9 +111,11 @@ internal fun SharedRolePage(
     var editNickname by remember(member.membershipId, group.membershipId) { mutableStateOf(false) }
     var nickname by remember(member.membershipId, group.membershipId) { mutableStateOf(member.nickname) }
     val display = state.chat.displayName(member.id, member.displayName)
+    val identity = group.mentionOptions(state.chat, state.profile?.id, displayRemarks = true)
+        .distinctIdentities()[member.id]
     Header(title = "群内角色设置", back = back)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        PersonRow(name = display, avatar = sharedAvatarData(group.id, member.avatarId, state.connected, model))
+        PersonRow(name = display, avatar = sharedAvatarData(group.id, member.avatarId, state.connected, model), detail = identity)
         if (settings != null) {
             Spacer(Modifier.height(10.dp))
             SettingRow(title = "群昵称", value = member.nickname, click = {

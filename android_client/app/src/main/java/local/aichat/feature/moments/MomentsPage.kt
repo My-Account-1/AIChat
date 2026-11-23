@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.filter
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
+import local.aichat.app.imageAssets
 import local.aichat.data.Friend
 import local.aichat.data.MediaAsset
 import local.aichat.data.MomentPerson
@@ -178,7 +179,7 @@ internal fun MomentsPage(
         val selected = gallery.first { it.id == previewId }
         ImagePreview(
             asset = selected,
-            model = model,
+            images = model.imageAssets(),
             gallery = gallery,
             dismiss = {
                 previewPost = null
@@ -365,13 +366,14 @@ private fun MomentInteractions(
 
 @Composable
 private fun MomentPhotos(assets: List<MediaAsset>, model: AppViewModel, preview: (MediaAsset) -> Unit) {
+    val images = model.imageAssets()
     val columns = if (assets.size == 2 || assets.size == 4) 2 else 3
     val shape = RoundedCornerShape(5.dp)
     val placeholder = MaterialTheme.colorScheme.surfaceVariant
     if (assets.size == 1) {
         val image = assets.single()
         AssetImage(
-            asset = image, model = model,
+            asset = image, images = images,
             modifier = Modifier.widthIn(max = 196.dp).fillMaxWidth().height(146.dp).clip(shape)
                 .background(placeholder).clickable(onClickLabel = "查看图片") { preview(image) },
             bound = 540, crop = true,
@@ -384,7 +386,7 @@ private fun MomentPhotos(assets: List<MediaAsset>, model: AppViewModel, preview:
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 row.forEach { image ->
                     AssetImage(
-                        asset = image, model = model,
+                        asset = image, images = images,
                         modifier = Modifier.weight(1f).aspectRatio(1f).clip(shape)
                             .background(placeholder).clickable(onClickLabel = "查看图片") { preview(image) },
                         bound = 420, crop = true,
