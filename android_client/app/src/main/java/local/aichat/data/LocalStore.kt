@@ -566,9 +566,15 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         if (summary.getString("type") != "human") return null
         return readableDatabase.rawQuery(
             """SELECT payload FROM entities WHERE server_id = ? AND account_id = ? AND kind = 'contact'
-               AND json_extract(payload, '$.conversation_id') = ? LIMIT 1""",
-            arrayOf(session.serverId, session.accountId, id),
-        ).use { row -> if (row.moveToFirst()) HumanContact.from(JSONObject(row.getString(0))).historyAccess else null }
+               AND payload IS NOT NULL""",
+            arrayOf(session.serverId, session.accountId),
+        ).use { rows ->
+            while (rows.moveToNext()) {
+                val value = JSONObject(rows.getString(0))
+                if (value.optionalString("conversation_id") == id) return HumanContact.from(value).historyAccess
+            }
+            null
+        }
     }
 
     private fun trimTimeline(session: Session, conversationId: String) {
