@@ -14,7 +14,20 @@ from aichat.storage.database import Database
 from aichat.storage.tables import Conversation, Message, SyncEvent, SyncFloor, SyncProjection
 
 
-def emit(*, session: Session, account_id: str, kind: str, entity_id: str, payload: dict) -> None:
+def projection_value(*, kind: SyncKind, payload: dict, seq: int) -> dict:
+    """需要立即落地的资料回执与同步正文使用同一个版本。"""
+    if kind in (SyncKind.PROFILE, SyncKind.GROUP):
+        return payload | {'projection_seq': seq}
+    return payload
+
+
+def current_projection(*, session: Session, account_id: str, kind: SyncKind, entity_id: str) -> dict:
+    """登录和幂等重试读取已提交的资料及其实际版本。"""
+    value = session.get(entity = SyncProjection, ident = (account_id, kind.family, entity_id))
+    return projection_value(kind = kind, payload = value.payload, seq = value.seq)
+
+
+def emit(*, session: Session, account_id: str, kind: str, entity_id: str, payload: dict) -> dict:
     """业务实体、轻量收件事件和当前投影共用一次事务。"""
     kind = SyncKind(kind)
     family = kind.family
@@ -29,7 +42,7 @@ def emit(*, session: Session, account_id: str, kind: str, entity_id: str, payloa
     session.add(instance = event)
     session.info.setdefault('sync_recipients', set()).add(account_id)
     if kind is SyncKind.MESSAGE:
-        return
+        return payload
     session.flush()
     projection = {
         'seq': event.seq, 'id': event.id, 'kind': kind, 'payload': payload, 'created_at': event.created_at,
@@ -39,6 +52,7 @@ def emit(*, session: Session, account_id: str, kind: str, entity_id: str, payloa
     ).on_conflict_do_update(
         index_elements = ('account_id', 'family', 'entity_id'), set_ = projection,
     ))
+    return projection_value(kind = kind, payload = payload, seq = event.seq)
 
 
 class SyncLog:
@@ -125,7 +139,9 @@ class SyncLog:
     @staticmethod
     def _value(row: SyncProjection | SyncEvent) -> dict:
         fields = ('seq', 'id', 'account_id', 'kind', 'entity_id', 'payload', 'created_at')
-        return {key: getattr(row, key) for key in fields}
+        return {key: getattr(row, key) for key in fields} | {
+            'payload': projection_value(kind = SyncKind(row.kind), payload = row.payload, seq = row.seq),
+        }
 
     def _page(self, *, session: Session, account_id: str, selected: list[SyncEvent]) -> list[dict]:
         from aichat.modules.chat.access import visible_records
@@ -164,7 +180,7 @@ class SyncLog:
                 key = (kind.family, row.entity_id)
                 if row.seq == latest[key]:
                     value = current[key]
-                    result.append(self._value(row) | {'kind': value.kind, 'payload': value.payload})
+                    result.append(self._value(row) | {'kind': value.kind, 'payload': self._value(value)['payload']})
             else:
                 result.append(self._value(row))
         return result

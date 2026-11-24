@@ -14,8 +14,9 @@ from sqlalchemy.exc import IntegrityError
 
 from aichat.storage.shared_groups import SharedAvatar
 from aichat.config import ServerOptions
+from aichat.contract import SyncKind
 from aichat.storage.database import Database
-from aichat.modules.sync import emit
+from aichat.modules.sync import current_projection, emit
 from aichat.storage.tables import Account, DeviceSession, ReplyTask
 
 
@@ -132,7 +133,12 @@ class Accounts:
                         expires_at = time.time() + self.options.session_days * 86400,
                     )
                 )
-                result = {'session_id': session_id, 'account': profile(account)}
+                result = {
+                    'session_id': session_id,
+                    'account': current_projection(
+                        session = session, account_id = account.id, kind = SyncKind.PROFILE, entity_id = account.id,
+                    ),
+                }
         if failure:
             raise failure
         return result
@@ -167,18 +173,19 @@ class Accounts:
                 setattr(account, name, value)
             if 'avatar' in changes:
                 account.avatar_id = store_avatar(session = session, avatar = account.avatar)
-            value = profile(account)
-            emit(
+            result = emit(
                 session = session,
                 account_id = account_id,
                 kind = 'profile.upsert',
                 entity_id = account_id,
-                payload = value,
+                payload = profile(account),
             )
             if changes.keys() & {'nickname', 'avatar'}:
                 project_contacts(session = session, account_id = account_id)
-            return value
+            return result
 
     def get(self, *, account_id: str) -> dict:
         with self.database.session() as session:
-            return profile(session.get(entity = Account, ident = account_id))
+            return current_projection(
+                session = session, account_id = account_id, kind = SyncKind.PROFILE, entity_id = account_id,
+            )

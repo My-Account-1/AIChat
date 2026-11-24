@@ -711,9 +711,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             block = {
                 groupId =
                     chats
-                        .create(
+                        .groupCommand(
                             path = "/v1/groups",
-                            kind = "group",
+                            method = "POST",
                             body = JSONObject()
                                 .put("id", requestId)
                                 .put("title", title)
@@ -728,7 +728,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun groupMembers(id: String, roles: Set<String>, saved: () -> Unit) =
         action(
             block = {
-                chats.command(
+                chats.groupCommand(
                     "/v1/groups/$id/members",
                     "PUT",
                     JSONObject().put("role_ids", JSONArray(roles.toList())),
@@ -738,19 +738,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         )
 
     fun groupField(id: String, field: String, value: String) =
-        action(block = { chats.command("/v1/groups/$id", "PATCH", JSONObject().put(field, value)) })
+        action(block = { chats.groupCommand("/v1/groups/$id", "PATCH", JSONObject().put(field, value)) })
 
     fun groupAutonomy(id: String, enabled: Boolean) =
         action(
             block = {
-                chats.command("/v1/groups/$id", "PATCH", JSONObject().put("allow_autonomy", enabled))
+                chats.groupCommand("/v1/groups/$id", "PATCH", JSONObject().put("allow_autonomy", enabled))
             },
         )
 
     fun groupNickname(id: String, roleId: String, value: String) =
         action(
             block = {
-                chats.command(
+                chats.groupCommand(
                     "/v1/groups/$id/members/$roleId/nickname",
                     "PUT",
                     JSONObject().put("nickname", value),
@@ -761,7 +761,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun groupActive(id: String, active: Boolean) =
         action(
             block = {
-                chats.command(
+                chats.groupCommand(
                     "/v1/groups/$id/state",
                     "PUT",
                     JSONObject().put("state", if (active) "active" else "inactive"),
@@ -782,7 +782,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun dissolveGroup(id: String, confirmation: String) =
         action(
             block = {
-                chats.command(
+                chats.groupCommand(
                     "/v1/groups/$id/dissolve",
                     "POST",
                     JSONObject().put("confirmation_id", confirmation),

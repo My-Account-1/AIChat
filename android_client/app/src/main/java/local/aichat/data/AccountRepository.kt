@@ -97,7 +97,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
             synchronized(this) {
                 checkSelection(attempt)
                 val previous = local.session(server.id, signedIn.accountId)
-                local.saveProfile(signedIn, account)
+                local.saveConfirmedProjection(signedIn, SyncKind.Profile, account, replace = true)
                 local.saveSession(signedIn)
                 session = signedIn
                 verified = Verified(signedIn, generation, server)
@@ -289,9 +289,25 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         }
     }
 
-    internal suspend fun update(changes: JSONObject, expected: Session = current()) {
-        command(session = expected, path = "/v1/me", method = "PATCH", body = changes)
+    internal suspend fun update(changes: JSONObject, expected: Session = current()) =
+        writeConfirmed(path = "/v1/me", method = "PATCH", kind = SyncKind.Profile, body = changes, expected = expected)
+
+    /** 设置保存优先应用服务器确认值，再独立补收其他受影响的投影。 */
+    internal suspend fun writeConfirmed(
+        path: String,
+        method: String,
+        kind: SyncKind,
+        body: JSONObject,
+        expected: Session = current(),
+    ): JSONObject {
+        val result = projectionCommand(
+            scope = projectionScope(expected),
+            path = path,
+            method = method,
+            body = body,
+        ) { local.saveConfirmedProjection(expected, kind, it) }
         pullAfterWrite(expected)
+        return result
     }
 
     @Synchronized

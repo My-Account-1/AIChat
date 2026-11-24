@@ -9,11 +9,12 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from aichat.config import Settings
+from aichat.contract import SyncKind
 from aichat.modules.accounts import AccountError
 from aichat.modules.memory.scope import invalidate_memory
 from aichat.modules.moments.access import freeze_on_loss
 from aichat.modules.activity.schedule import ActivitySchedule, cancel_wakes
-from aichat.modules.sync import emit
+from aichat.modules.sync import current_projection, emit
 from aichat.storage.groups import GroupBoundary, GroupInput, GroupMember, GroupName, GroupRoom
 from aichat.storage.shared_groups import SharedMember
 from aichat.storage.tables import (
@@ -106,15 +107,13 @@ def group_payload(*, session: Session, room: GroupRoom) -> dict:
 
 def emit_group(*, session: Session, room: GroupRoom, account_id: str) -> dict:
     session.flush()
-    value = group_payload(session = session, room = room)
-    emit(
+    return emit(
         session = session,
         account_id = account_id,
         kind = 'group.upsert',
         entity_id = room.id,
-        payload = value,
+        payload = group_payload(session = session, room = room),
     )
-    return value
 
 
 def pause_tasks(*, session: Session, group_id: str, role_id: str | None = None) -> None:
@@ -233,9 +232,9 @@ class Groups:
             if conversation is not None:
                 if conversation.account_id != account_id or conversation.role_id is not None:
                     raise AccountError(message = '群聊标识已使用', status = 409)
-                return group_payload(
-                    session = session,
-                    room = self._room(session = session, account_id = account_id, group_id = group_id),
+                self._room(session = session, account_id = account_id, group_id = group_id)
+                return current_projection(
+                    session = session, account_id = account_id, kind = SyncKind.GROUP, entity_id = group_id,
                 )
             self._available(session = session, account_id = account_id, role_ids = role_ids)
             session.add(instance = Conversation(id = group_id, account_id = account_id, kind = ConversationKind.GROUP))
@@ -251,9 +250,9 @@ class Groups:
 
     def get(self, *, account_id: str, group_id: str) -> dict:
         with self.database.session() as session:
-            return group_payload(
-                session = session,
-                room = self._room(session = session, account_id = account_id, group_id = group_id),
+            self._room(session = session, account_id = account_id, group_id = group_id)
+            return current_projection(
+                session = session, account_id = account_id, kind = SyncKind.GROUP, entity_id = group_id,
             )
 
     def update(

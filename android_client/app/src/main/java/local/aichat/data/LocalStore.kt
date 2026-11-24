@@ -174,14 +174,35 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         )
     }
 
-    fun saveProfile(session: Session, profile: JSONObject) {
-        ensureAccount(session)
-        writableDatabase.update(
-            "accounts",
-            ContentValues().apply { put("profile", profile.toString()) },
-            "server_id = ? AND account_id = ?",
-            arrayOf(session.serverId, session.accountId),
-        )
+    /** 回执与同步都按同一资料版本更新，增量游标由整页同步维护。 */
+    internal fun saveConfirmedProjection(
+        session: Session,
+        kind: SyncKind,
+        value: JSONObject,
+        replace: Boolean = false,
+    ) {
+        val id = value.getString("id")
+        val isProfile = kind == SyncKind.Profile
+        val account = arrayOf(session.serverId, session.accountId)
+        val current = if (isProfile) {
+            readableDatabase.rawQuery(
+                "SELECT profile FROM accounts WHERE server_id = ? AND account_id = ?", account,
+            ).use { row -> if (row.moveToFirst()) row.getString(0)?.let(::JSONObject) else null }
+        } else {
+            entity(session, kind.entity, id)
+        }
+        if (!replace && value.getLong("projection_seq") <= (current?.optLong("projection_seq") ?: 0L)) return
+        if (isProfile) {
+            ensureAccount(session)
+            writableDatabase.update(
+                "accounts",
+                ContentValues().apply { put("profile", value.toString()) },
+                "server_id = ? AND account_id = ?",
+                account,
+            )
+        } else {
+            saveEntity(session, kind.entity, id, value)
+        }
     }
 
     private fun ensureAccount(session: Session) {
@@ -633,15 +654,12 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                 if (event.seq <= appliedThrough) continue
                 val kind = event.kind
                 when (kind) {
-                    SyncKind.Profile ->
-                        db.update(
-                            "accounts",
-                            ContentValues().apply {
-                                put("profile", event.payload.toString())
-                            },
-                            "server_id = ? AND account_id = ?",
-                            arrayOf(session.serverId, session.accountId),
-                        )
+                    SyncKind.Profile, SyncKind.Group -> saveConfirmedProjection(
+                        session = session,
+                        kind = kind,
+                        value = JSONObject(event.payload.toString()),
+                        replace = rewind,
+                    )
                     SyncKind.PresetDeleted, SyncKind.MomentHidden, SyncKind.ConversationHidden ->
                         saveEntity(
                             session = session,
@@ -663,7 +681,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                         clearOutbox(session, event.id)
                         timelines.add(message.getString("conversation_id"))
                     }
-                    SyncKind.Role, SyncKind.Conversation, SyncKind.Group, SyncKind.Sticker,
+                    SyncKind.Role, SyncKind.Conversation, SyncKind.Sticker,
                     SyncKind.Preset, SyncKind.Moment, SyncKind.Memory,
                     SyncKind.ActivityLimits, SyncKind.Defaults -> {
                         saveEntity(

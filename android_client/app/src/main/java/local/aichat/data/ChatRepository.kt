@@ -28,6 +28,10 @@ class ChatRepository(private val accounts: AccountRepository) {
         return result
     }
 
+    /** 个人群的各项操作共用正式资料回执。 */
+    suspend fun groupCommand(path: String, method: String, body: JSONObject): JSONObject =
+        accounts.writeConfirmed(path = path, method = method, kind = SyncKind.Group, body = body)
+
     /** 创建回执先落入本地投影，打开新资料页时可以直接读取。 */
     suspend fun create(path: String, kind: String, body: JSONObject): JSONObject {
         val session = accounts.current()
