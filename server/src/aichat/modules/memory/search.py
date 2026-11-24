@@ -6,7 +6,7 @@ from datetime import UTC
 from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import bindparam, column, func, literal_column, or_, select, table
+from sqlalchemy import and_, bindparam, column, func, literal_column, or_, select, table
 from sqlalchemy.orm import Session
 
 from aichat.adapters.credentials import CredentialFailure
@@ -107,6 +107,52 @@ class Candidates:
     parts: list[list[Match]]
     lexical: set[int]
     ranked_locally: list[list[Match]]
+
+
+def chunk_conditions(*, allowed: Access, request: SearchRequest, excluded: set[str]) -> list:
+    """同一组原消息条件服务可用性检查、排序和正文恢复。"""
+    conditions = request.predicates()
+    if allowed.cutoff is not None:
+        conditions.append(Message.seq <= allowed.cutoff)
+    if excluded:
+        conditions.append(Message.id.not_in(excluded))
+    if request.before is not None:
+        conditions.append(Message.seq < request.before)
+    return conditions
+
+
+def chunk_sources(*conditions):
+    """以原消息限定片段的来源。"""
+    return select(ChunkSource).join(Message, Message.id == ChunkSource.message_id).where(*conditions)
+
+
+def eligible_chunks(*, allowed: Access, conditions: list):
+    """整段可见性与片段中可用于查询的来源分别限定。"""
+    source = chunk_sources(ChunkSource.chunk_id == SearchChunk.id, *conditions)
+    base = select(SearchChunk.id).where(
+        SearchChunk.conversation_id == allowed.conversation_id,
+        source.correlate(SearchChunk).exists(),
+    )
+    if allowed.cutoff is not None:
+        base = base.where(SearchChunk.last_seq <= allowed.cutoff)
+    return base
+
+
+def chunk_parts(*, session: Session, ids: list[int], conditions: list) -> dict[int, list[Match]]:
+    """从候选中恢复实际参与检索的文字及原记录。"""
+    rows = session.execute(statement = chunk_sources(ChunkSource.chunk_id.in_(ids), *conditions)
+        .add_columns(Message, MemoryText.body)
+        .join(MemoryText, MemoryText.message_id == Message.id)
+        .order_by(ChunkSource.chunk_id, ChunkSource.position))
+    parts = {key: [] for key in ids}
+    for source, row, body in rows:
+        parts[source.chunk_id].append(Match(
+            row = row,
+            excerpt = body[source.start : source.end],
+            start = source.start,
+            end = source.end,
+        ))
+    return parts
 
 
 class Memory:
@@ -326,96 +372,67 @@ class Memory:
     ) -> Candidates:
         with self.database.session() as session:
             allowed = access(session = session, scope = scope)
-            conditions = request.predicates()
-            if allowed.cutoff is not None:
-                conditions.append(Message.seq <= allowed.cutoff)
-            if excluded:
-                conditions.append(Message.id.not_in(excluded))
-            if request.before is not None:
-                conditions.append(Message.seq < request.before)
-            valid_source = (
-                select(ChunkSource.chunk_id)
-                .join(Message, Message.id == ChunkSource.message_id)
-                .where(ChunkSource.chunk_id == SearchChunk.id, *conditions)
-                .correlate(SearchChunk)
-                .exists()
-            )
-            base = select(SearchChunk.id).where(
-                SearchChunk.conversation_id == allowed.conversation_id,
-                valid_source,
-            )
-            if allowed.cutoff is not None:
-                base = base.where(SearchChunk.last_seq <= allowed.cutoff)
+            conditions = chunk_conditions(allowed = allowed, request = request, excluded = excluded)
+            base = eligible_chunks(allowed = allowed, conditions = conditions)
             n = self.options.candidates
             lexical = []
+            by_chunk = {}
             if query_terms:
                 expression = ' OR '.join(f'"{term}"' for term in sorted(query_terms))
-                lexical = list(
-                    session.scalars(
-                        statement = base.join(FTS, FTS.c.rowid == SearchChunk.id)
-                        .where(FTS.c.tokens.match(expression))
-                        .order_by(func.bm25(literal_column('memory_fts')), SearchChunk.id.desc())
-                        .limit(n)
-                    )
-                )
+                matches = session.scalars(statement = base.join(FTS, FTS.c.rowid == SearchChunk.id)
+                    .where(FTS.c.tokens.match(expression))
+                    .order_by(func.bm25(literal_column('memory_fts')), SearchChunk.id.desc())
+                    .execution_options(yield_per = n))
+                for batch in matches.partitions(n):
+                    for key, parts in chunk_parts(session = session, ids = batch, conditions = conditions).items():
+                        if query_terms.intersection(terms('\n'.join(item.excerpt for item in parts))):
+                            lexical.append(key)
+                            by_chunk[key] = parts
+                            if len(lexical) == n:
+                                break
+                    if len(lexical) == n:
+                        break
+                matches.close()
             semantic = []
+            complete = []
             if vector is not None:
                 distance = func.vec_distance_cosine(
                     SearchChunk.vector, bindparam('vector', value = vector)
                 )
-                semantic = list(
-                    session.scalars(
-                        statement = base.where(
-                            SearchChunk.vector.is_not(None),
-                            SearchChunk.vector_space == self.semantic.vector_space,
-                            distance <= 1 - self.options.semantic_min_similarity,
-                        )
-                        .order_by(distance, SearchChunk.id.desc())
-                        .limit(n)
-                    )
-                )
-            ids = set(lexical) | set(semantic)
-            if not ids:
-                return Candidates(parts = [], lexical = set(), ranked_locally = [])
-            by_chunk = {key: [] for key in ids}
-            rows = session.execute(
-                statement = select(ChunkSource, Message, MemoryText.body)
-                .join(Message, Message.id == ChunkSource.message_id)
-                .join(MemoryText, MemoryText.message_id == Message.id)
-                .where(ChunkSource.chunk_id.in_(ids), *conditions)
-                .order_by(ChunkSource.chunk_id, ChunkSource.position)
-            )
-            for source, row, body in rows:
-                by_chunk[source.chunk_id].append(
-                    Match(
-                        row = row,
-                        excerpt = body[source.start : source.end],
-                        start = source.start,
-                        end = source.end,
-                    )
-                )
-            complete = set(semantic)
-            if semantic and conditions:
-                sizes = session.execute(statement = select(ChunkSource.chunk_id, func.count())
-                    .where(ChunkSource.chunk_id.in_(semantic)).group_by(ChunkSource.chunk_id))
-                # 仅全段符合筛选条件时，段向量本身足以支持命中。
-                complete = {key for key, count in sizes if len(by_chunk[key]) == count}
+                nearest = base.where(
+                    SearchChunk.vector.is_not(None),
+                    SearchChunk.vector_space == self.semantic.vector_space,
+                    distance <= 1 - self.options.semantic_min_similarity,
+                ).order_by(distance, SearchChunk.id.desc())
+                outside = (
+                    chunk_sources(ChunkSource.chunk_id == SearchChunk.id, ~and_(*conditions))
+                    .correlate(SearchChunk)
+                    .exists()
+                ) if conditions else None
+                whole = nearest.where(~outside) if outside is not None else nearest
+                complete = list(session.scalars(statement = whole.limit(n)))
+                semantic = complete.copy()
+                if outside is not None and len(complete) < n:
+                    semantic.extend(session.scalars(statement = nearest.where(outside).limit(n - len(complete))))
+                by_chunk.update(chunk_parts(
+                    session = session, ids = [key for key in semantic if key not in by_chunk], conditions = conditions,
+                ))
         # 词项权重只由真正命中筛选条件的正文计算。
         chunk_terms = {
             key: set(terms('\n'.join(item.excerpt for item in parts))) & query_terms
             for key, parts in by_chunk.items()
         }
         fused = {}
-        for ranking in ([key for key in lexical if chunk_terms[key]], semantic):
+        for ranking in (lexical, semantic):
             for rank, key in enumerate(ranking, start = 1):
                 fused[key] = fused.get(key, 0) + 1 / (40 + rank)
-        ordered = sorted(fused, key = lambda key: (-fused[key], -by_chunk[key][-1].row.seq, key))[
-            : self.options.rerank_candidates
-        ]
+        ordered = sorted(fused, key = lambda key: (-fused[key], -by_chunk[key][-1].row.seq, key))
+        rerank = ordered[: self.options.rerank_candidates]
+        local = [key for key in ordered if chunk_terms[key] or key in complete][: self.options.rerank_candidates]
         return Candidates(
-            parts = [by_chunk[key] for key in ordered],
-            lexical = {index for index, key in enumerate(ordered) if chunk_terms[key]},
-            ranked_locally = [by_chunk[key] for key in ordered if chunk_terms[key] or key in complete],
+            parts = [by_chunk[key] for key in rerank],
+            lexical = {index for index, key in enumerate(rerank) if chunk_terms[key]},
+            ranked_locally = [by_chunk[key] for key in local],
         )
 
     def _hits(
@@ -505,7 +522,7 @@ class Memory:
             return await self.moments.search(scope = scope, request = request, excluded = excluded, task_id = task_id)
         status = await asyncio.to_thread(self._shared_semantic, scope = scope)
         keyword_only = self.semantic is None or status in ('keyword_only', 'pending')
-        if not await asyncio.to_thread(self.available, scope = scope, excluded = excluded):
+        if not await asyncio.to_thread(self.available, scope = scope, excluded = excluded, request = request):
             return {'hits': [], 'semantic_status': status, 'keyword_fallback': keyword_only}
         query_terms = set(await asyncio.to_thread(terms, query))
         vector = None
@@ -556,19 +573,16 @@ class Memory:
             'keyword_fallback': vector is None,
         }
 
-    def available(self, *, scope: MemoryScope, excluded: set[str] | None = None) -> bool:
+    def available(
+        self, *, scope: MemoryScope, excluded: set[str] | None = None, request: SearchRequest | None = None,
+    ) -> bool:
         """只有可检索的片段才需要发起外部查询。"""
         if scope.conversation_id == SOURCE:
             return self.moments.available(scope = scope, excluded = excluded)
         with self.database.session() as session:
             allowed = access(session = session, scope = scope)
-            query = (
-                select(ChunkSource.message_id)
-                .join(SearchChunk, SearchChunk.id == ChunkSource.chunk_id)
-                .where(SearchChunk.conversation_id == allowed.conversation_id)
+            conditions = chunk_conditions(
+                allowed = allowed, request = request or SearchRequest(), excluded = excluded or set(),
             )
-            if allowed.cutoff is not None:
-                query = query.where(SearchChunk.last_seq <= allowed.cutoff)
-            if excluded:
-                query = query.where(ChunkSource.message_id.not_in(excluded))
+            query = eligible_chunks(allowed = allowed, conditions = conditions)
             return session.scalar(statement = query.limit(1)) is not None
