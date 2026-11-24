@@ -115,6 +115,16 @@ class MediaProcessor:
         result = {'usage': None, 'cost': None}
         try:
             yield result
+        except asyncio.CancelledError:
+            if operation == 'tts':
+                try:
+                    with self.database.session(write = True) as session:
+                        session.execute(statement = update(MediaCall)
+                            .where(MediaCall.id == call_id, MediaCall.status == 'calling')
+                            .values(status = 'uncertain'))
+                except Exception:
+                    logger.exception('取消合成后未能更新调用账本 %s', call_id)
+            raise
         except PROVIDER_ERRORS as error:
             with self.database.session(write = True) as session:
                 call = session.get(entity = MediaCall, ident = call_id)
