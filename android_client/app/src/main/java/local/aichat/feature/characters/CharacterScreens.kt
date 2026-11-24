@@ -233,15 +233,19 @@ internal fun CharacterEditor(
     var avatarPath by rememberSaveable(mode, seed) { mutableStateOf<String?>(null) }
     var avatar by remember(mode, seed) { mutableStateOf(originalAvatar) }
     var loadedAvatarPath by remember(mode, seed) { mutableStateOf<String?>(null) }
+    var failedAvatarPath by remember(mode, seed) { mutableStateOf<String?>(null) }
     var imageError by remember { mutableStateOf(false) }
     val context = LocalContext.current
     LaunchedEffect(avatarPath) {
         val path = avatarPath ?: return@LaunchedEffect
         try {
-            avatar = withContext(Dispatchers.IO) { File(path).readText() }
-            loadedAvatarPath = path
+            val loadedAvatar = withContext(Dispatchers.IO) { File(path).readText() }
+            if (avatarPath == path) {
+                avatar = loadedAvatar
+                loadedAvatarPath = path
+            }
         } catch (_: java.io.IOException) {
-            imageError = true
+            if (avatarPath == path) failedAvatarPath = path
         }
     }
     val scope = rememberCoroutineScope()
@@ -271,6 +275,7 @@ internal fun CharacterEditor(
                         }
                         avatarPath?.let { File(it).delete() }
                         avatarPath = path
+                        failedAvatarPath = null
                         imageError = false
                     } catch (error: java.io.IOException) {
                         imageError = true
@@ -370,7 +375,27 @@ internal fun CharacterEditor(
             Text("头像", Modifier.weight(1f))
             Avatar(size = 56, imageData = avatar)
         }
-        if (imageError) Text("图片读取失败", color = MaterialTheme.colorScheme.error)
+        val failedPath = failedAvatarPath?.takeIf { it == avatarPath }
+        if (imageError || failedPath != null) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("图片读取失败", Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
+                if (failedPath != null) {
+                    TextButton(
+                        enabled = !state.busy,
+                        onClick = {
+                            if (avatarPath == failedPath) {
+                                File(failedPath).delete()
+                                avatarPath = null
+                                loadedAvatarPath = null
+                                failedAvatarPath = null
+                                imageError = false
+                                avatar = originalAvatar
+                            }
+                        },
+                    ) { Text("放弃更换") }
+                }
+            }
+        }
         Field(nickname, change = { nickname = it.take(64) }, label = "昵称", enabled = !state.busy)
         if (mode == CharacterEditKind.NewRole)
             Field(remark, change = { remark = it.take(64) }, label = "备注", enabled = !state.busy)
@@ -611,6 +636,8 @@ internal fun DefaultModelsPage(state: AppState, back: () -> Unit, save: (String,
     }
     var reply by rememberSaveable { mutableStateOf(state.chat.defaults.optString("reply_model")) }
     val available = models(state)
+    val canSave = available.any { it.getString("id") == prepare } &&
+        available.any { it.getString("id") == reply }
     Header("新好友默认模型", back)
     Column(
         Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).padding(20.dp),
@@ -618,7 +645,7 @@ internal fun DefaultModelsPage(state: AppState, back: () -> Unit, save: (String,
     ) {
         ModelPicker("准备模型", prepare, available, !state.busy) { prepare = it }
         ModelPicker("回复模型", reply, available, !state.busy) { reply = it }
-        PrimaryButton("保存", state.busy, prepare.isNotBlank() && reply.isNotBlank()) {
+        PrimaryButton(text = "保存", busy = state.busy, enabled = canSave) {
             save(prepare, reply)
         }
     }
