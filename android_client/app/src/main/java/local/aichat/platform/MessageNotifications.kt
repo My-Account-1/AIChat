@@ -15,14 +15,16 @@ import android.os.Bundle
 import android.provider.Settings
 import androidx.annotation.RequiresPermission
 import local.aichat.R
-import local.aichat.data.ChatSummary
 import local.aichat.data.MessageAlert
+import local.aichat.data.MessageAlertTarget
 
 private const val ChannelId = "chat_messages"
 private const val OpenMessage = "local.aichat.OPEN_MESSAGE"
 private const val Identity = "account_identity"
 private const val Conversation = "conversation_id"
 private const val Sequence = "message_sequence"
+private const val Message = "message_id"
+private const val Snapshot = "snapshot_epoch"
 
 /** 通知入口绑定原账号和会话，切换账号时由导航核对。 */
 internal data class MessageDestination(val identity: String, val conversationId: String) {
@@ -64,13 +66,13 @@ internal class MessageNotifications(private val context: Context, private val ac
 
     @RequiresPermission(Manifest.permission.POST_NOTIFICATIONS)
     private fun notify(identity: String, alert: MessageAlert) {
-        val tag = "$identity/${alert.conversationId}"
+        val tag = "$identity/${alert.target.conversationId}"
         val intent = Intent(context, activity)
             .setAction(OpenMessage)
             .setData(Uri.Builder().scheme("aichat").authority("notification").appendPath(tag).build())
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             .putExtra(Identity, identity)
-            .putExtra(Conversation, alert.conversationId)
+            .putExtra(Conversation, alert.target.conversationId)
         val open = PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)
         val public = Notification.Builder(context, ChannelId)
             .setSmallIcon(R.drawable.ic_message_notification)
@@ -88,8 +90,10 @@ internal class MessageNotifications(private val context: Context, private val ac
             .setPublicVersion(public)
             .addExtras(Bundle().apply {
                 putString(Identity, identity)
-                putString(Conversation, alert.conversationId)
-                putLong(Sequence, alert.sequence)
+                putString(Conversation, alert.target.conversationId)
+                putString(Message, alert.target.messageId)
+                putLong(Sequence, alert.target.sequence)
+                putLong(Snapshot, alert.target.snapshotEpoch)
             })
             .build()
         manager.notify(tag, 1, notification)
@@ -103,14 +107,17 @@ internal class MessageNotifications(private val context: Context, private val ac
         }
     }
 
-    fun reconcile(identity: String, conversations: List<ChatSummary>, muted: Set<String>) {
-        val current = conversations.associateBy(ChatSummary::id)
+    fun reconcile(identity: String, accepts: (MessageAlertTarget) -> Boolean) {
         for (item in manager.activeNotifications) {
             if (item.notification.channelId != ChannelId) continue
             val extras = item.notification.extras
-            val summary = current[extras.getString(Conversation)]
-            if (extras.getString(Identity) != identity || summary?.state != "active" ||
-                summary.readSeq >= extras.getLong(Sequence) || summary.id in muted
+            val conversation = extras.getString(Conversation)
+            val message = extras.getString(Message)
+            if (extras.getString(Identity) != identity || conversation == null || message == null ||
+                !accepts(MessageAlertTarget(
+                    messageId = message, sequence = extras.getLong(Sequence),
+                    conversationId = conversation, snapshotEpoch = extras.getLong(Snapshot),
+                ))
             ) manager.cancel(item.tag, item.id)
         }
     }

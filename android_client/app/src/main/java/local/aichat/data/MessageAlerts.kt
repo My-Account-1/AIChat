@@ -8,11 +8,17 @@ data class AlertSettings(
     val muted: Set<String> = emptySet(),
 )
 
-/** 提醒使用稳定会话身份定位页面，文本已按预览偏好生成。 */
-data class MessageAlert(
+/** 消息身份及其来源快照用于校验通知的有效性。 */
+data class MessageAlertTarget(
     val messageId: String,
     val sequence: Long,
     val conversationId: String,
+    val snapshotEpoch: Long,
+)
+
+/** 提醒文本已按预览偏好生成。 */
+data class MessageAlert(
+    val target: MessageAlertTarget,
     val title: String,
     val text: String,
 )
@@ -29,21 +35,40 @@ internal class MessageAlerts(private val preferences: SharedPreferences) {
             .putStringSet(identity + ":muted", value.muted)
             .apply()
     }
+}
 
-    /** 每个有新消息的会话提供一个候选，导航根据当前打开的会话选择提醒。 */
-    fun candidates(
-        previous: ChatData, chat: ChatData, accountId: String, settings: AlertSettings,
-    ): List<MessageAlert> =
-        chat.visibleConversations.mapNotNull { summary ->
-            if (summary.state != "active" || summary.id in settings.muted) return@mapNotNull null
+/** 生成、投递及清理通知时均采用当前的会话范围和未读位置。 */
+internal class MessageAlertFeed(private val chat: ChatData, private val settings: AlertSettings) {
+    private val conversations = chat.visibleConversations.filter {
+        it.state == "active" && chat.historyAccess[it.id]?.canSend == true && it.id !in settings.muted
+    }.associateBy(ChatSummary::id)
+
+    fun accepts(target: MessageAlertTarget): Boolean {
+        val summary = conversations[target.conversationId] ?: return false
+        if (!unread(summary, target.sequence)) return false
+        return chat.snapshotEpoch == target.snapshotEpoch ||
+            chat.messagesByConversation[summary.id].orEmpty().any {
+                it.id == target.messageId && it.seq == target.sequence
+            }
+    }
+
+    /** 跨快照按稳定消息 ID 去重，旧快照序号可能已被复用。 */
+    fun pending(previous: ChatData, waiting: List<MessageAlert>, accountId: String): List<MessageAlert> {
+        val sameSnapshot = chat.snapshotEpoch == previous.snapshotEpoch
+        val previousEnds = previous.conversations.associate { it.id to it.lastSeq }
+        val candidates = conversations.values.mapNotNull { summary ->
             val current = chat.messagesByConversation[summary.id].orEmpty()
             val before = previous.messagesByConversation[summary.id].orEmpty()
-            if (current === before) return@mapNotNull null
+            val previousEnd = previousEnds[summary.id] ?: 0L
+            if (sameSnapshot && current === before && previousEnd == summary.lastSeq) return@mapNotNull null
             // 本地发送回执可先于其他会话补收，只比较对方消息的位置。
-            val after = before.asReversed().firstOrNull { it.senderId != accountId }?.seq ?: 0L
-            val message = current.asReversed().asSequence()
-                .takeWhile { it.seq > maxOf(after, summary.readSeq) }
-                .firstOrNull { it.senderId != accountId } ?: return@mapNotNull null
+            val after = if (sameSnapshot) {
+                before.lastOrNull { it.senderId != accountId && it.seq <= previousEnd }?.seq ?: 0L
+            } else 0L
+            val seen = if (sameSnapshot) emptySet() else before.mapTo(hashSetOf(), ChatMessage::id)
+            val message = current.lastOrNull {
+                it.senderId != accountId && it.seq > after && it.id !in seen && unread(summary, it.seq)
+            } ?: return@mapNotNull null
             val title = when (summary.type) {
                 "human" -> chat.contacts.firstOrNull { it.conversationId == summary.id && !it.stopped }?.displayName
                 "group" -> chat.groups.firstOrNull { it.id == summary.id }?.title
@@ -60,11 +85,20 @@ internal class MessageAlerts(private val preferences: SharedPreferences) {
                 }
             }
             MessageAlert(
-                messageId = message.id,
-                sequence = message.seq,
-                conversationId = summary.id,
+                target = MessageAlertTarget(
+                    messageId = message.id, sequence = message.seq,
+                    conversationId = summary.id, snapshotEpoch = chat.snapshotEpoch,
+                ),
                 title = if (settings.preview) title else "AIChat",
                 text = text,
             )
-        }.sortedByDescending(MessageAlert::sequence)
+        }
+        return (waiting.filter { accepts(it.target) } + candidates)
+            .groupBy { it.target.conversationId }
+            .values.map { batch -> batch.maxBy { it.target.sequence } }
+            .sortedByDescending { it.target.sequence }
+    }
+
+    private fun unread(summary: ChatSummary, sequence: Long) =
+        sequence > summary.readSeq && sequence <= summary.lastSeq
 }

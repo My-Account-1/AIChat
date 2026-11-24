@@ -184,18 +184,7 @@ internal fun AppNavigation(
     }
 
     LaunchedEffect(state.pendingAlerts, state.followingConversation, navIdentity) {
-        if (state.pendingAlerts.isEmpty()) return@LaunchedEffect
-        if (navIdentity != state.identityKey) return@LaunchedEffect
-        val summaries = state.chat.visibleConversations.associateBy { it.id }
-        for (notice in state.pendingAlerts) {
-            val summary = summaries[notice.conversationId] ?: continue
-            if (notice.conversationId != state.followingConversation && notice.conversationId !in state.alerts.muted &&
-                summary.state == "active" && notice.sequence > summary.readSeq
-            ) {
-                model.notifications.post(state.identityKey, notice)
-            }
-        }
-        model.clearAlerts(state.pendingAlerts.mapTo(hashSetOf(), local.aichat.data.MessageAlert::messageId))
+        model.deliverAlerts(navIdentity)
     }
     LaunchedEffect(state.initialized, navIdentity, notificationDestination) {
         val target = notificationDestination ?: return@LaunchedEffect

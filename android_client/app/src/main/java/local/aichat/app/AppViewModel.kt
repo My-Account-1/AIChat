@@ -158,9 +158,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 val sameAccount = session != null && it.identityKey == identity
                 val settings = if (sameAccount) it.alerts else alerts.settings(identity)
                 val pending = if (connection.state.value.foreground && sameAccount && it.initialized) {
-                    val candidates = alerts.candidates(it.chat, data.first, checkNotNull(session).accountId, settings)
-                    (it.pendingAlerts + candidates).groupBy(MessageAlert::conversationId)
-                        .values.map { batch -> batch.maxBy(MessageAlert::sequence) }
+                    MessageAlertFeed(data.first, settings).pending(it.chat, it.pendingAlerts, checkNotNull(session).accountId)
                 } else {
                     emptyList()
                 }
@@ -179,9 +177,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (!previous.initialized || previous.identityKey != identity ||
                 previous.chat.conversations !== data.first.conversations ||
-                previous.chat.contacts !== data.first.contacts
+                previous.chat.historyAccess != data.first.historyAccess ||
+                previous.chat.snapshotEpoch != data.first.snapshotEpoch
             ) {
-                notifications.reconcile(identity, data.first.visibleConversations, mutable.value.alerts.muted)
+                notifications.reconcile(identity, MessageAlertFeed(data.first, mutable.value.alerts)::accepts)
             }
         }
 
@@ -211,13 +210,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         mutable.update {
             it.copy(
                 alerts = settings,
-                pendingAlerts = it.pendingAlerts.filterNot { alert -> muted && alert.conversationId == conversationId },
+                pendingAlerts = it.pendingAlerts.filterNot { alert -> muted && alert.target.conversationId == conversationId },
             )
         }
     }
 
-    fun clearAlerts(messageIds: Set<String>) {
-        mutable.update { it.copy(pendingAlerts = it.pendingAlerts.filterNot { alert -> alert.messageId in messageIds }) }
+    /** 发布前读取当前页面及账号状态，避免使用上次组合留下的通知候选。 */
+    fun deliverAlerts(identity: String) {
+        val current = mutable.value
+        if (identity != current.identityKey || current.pendingAlerts.isEmpty() || !connection.state.value.foreground) return
+        val feed = MessageAlertFeed(current.chat, current.alerts)
+        for (notice in current.pendingAlerts) {
+            if (notice.target.conversationId != current.followingConversation && feed.accepts(notice.target)) {
+                notifications.post(identity, notice)
+            }
+        }
+        mutable.update { it.copy(pendingAlerts = emptyList()) }
     }
 
     fun followConversation(id: String, following: Boolean) {
