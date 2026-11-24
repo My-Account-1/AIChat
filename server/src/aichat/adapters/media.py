@@ -2,6 +2,7 @@
 
 import struct
 from pathlib import Path
+from sys import float_info
 
 import httpx
 
@@ -50,6 +51,9 @@ class MediaGateway:
         value = response.json()
         if not isinstance(value, dict) or not isinstance(value.get('text'), str):
             raise MediaFailure('语音识别响应缺少文本')
+        duration = value.get('duration_ms')
+        if not (type(duration) in (int, float) and 0 < duration <= float_info.max):
+            value.pop('duration_ms', None)
         return value
 
     async def synthesize(
