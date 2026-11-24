@@ -391,7 +391,7 @@ class ActivitySchedule:
         if busy:
             wake.decision = wake.decision | {'after': seq, 'candidates': busy}
             return None
-        self._reset_group(wake = wake, now = now)
+        self._finish_probe(wake = wake, now = now, spoke = False)
         return None
 
     def _reset_group(self, *, wake: Appointment, now: float) -> None:
@@ -577,17 +577,23 @@ class ActivitySchedule:
         if deferred is not None and math.isfinite(deferred):
             deferred_times = deferred_times | {wake.decision['candidates'][0]: deferred}
         if spoke or not remaining or not attempts_left:
-            self._reset_group(wake = wake, now = now)
-            if not spoke:
-                future = [time for time in deferred_times.values() if time > now]
-                if future:
-                    wake.due_at = min(wake.due_at, min(future))
+            self._finish_probe(wake = wake, now = now, spoke = spoke, deferred_times = deferred_times)
         else:
             wake.decision = wake.decision | {
                 'candidates': remaining,
                 'attempts_left': attempts_left,
                 'candidate_ready_at': deferred_times,
             }
+
+    def _finish_probe(
+        self, *, wake: Appointment, now: float, spoke: bool, deferred_times: dict[str, float] | None = None,
+    ) -> None:
+        """候选用尽时按下一次默认计时和仍在等待的候选恢复时间安排检查。"""
+        if deferred_times is None:
+            deferred_times = wake.decision.get('candidate_ready_at', {})
+        self._reset_group(wake = wake, now = now)
+        if not spoke:
+            wake.due_at = min([wake.due_at, *(value for value in deferred_times.values() if value > now)])
 
     def finish(
         self, *, session: Session, task: ReplyTask, decision: dict | None, spoke: bool, pending: bool,

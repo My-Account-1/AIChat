@@ -285,14 +285,13 @@ class ReplyStore:
                 .order_by(Message.seq.desc())
                 .limit(self.options.recent_token_budget)
             ))
-            waiting = (
-                self.groups.unrouted_direct(session = session, room = room, role = role, rows = recent)
-                if room else set()
-            )
+            waiting = set(session.scalars(statement = incoming.order_by(None).where(
+                Message.id.in_(row.id for row in recent),
+            ).with_only_columns(Message.id)))
+            if room:
+                waiting.update(self.groups.unrouted_direct(session = session, room = room, role = role, rows = recent))
             for row in recent:
-                if row.id in selected_ids or row.id in waiting or (
-                    not room and row.sender_kind == 'user' and row.handled_by is None and row.seq > cutoff
-                ):
+                if row.id in selected_ids or row.id in waiting:
                     continue
                 size = estimate_tokens(text = row.text)
                 if used + size > self.options.recent_token_budget:
