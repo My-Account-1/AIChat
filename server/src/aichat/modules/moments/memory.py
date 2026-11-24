@@ -1,10 +1,12 @@
 """按朋友圈受众和冻结范围独立索引动态及评论。"""
 
 import asyncio
+from collections.abc import Callable
 from datetime import UTC
 from typing import TYPE_CHECKING
 
 from sqlalchemy import bindparam, column, delete, func, literal_column, or_, select, table, text
+from sqlalchemy.orm import Session
 
 from aichat.adapters.credentials import CredentialFailure
 from aichat.adapters.dashscope import DashScope, RetrievalUnavailable
@@ -172,17 +174,20 @@ class MomentMemory:
             top = sorted(found.values(), key = lambda row: (fused[row.id], row.seq), reverse = True)
             return self._payloads(session = session, rows = top[:self.options.rerank_candidates]), lexical_ids
 
-    async def search(self, *, scope: MemoryScope, request: 'SearchRequest', excluded, task_id: str | None) -> dict:
-        query = normalize(request.query)
-        if not query:
-            return await asyncio.to_thread(self.page, scope = scope, request = request, excluded = excluded)
+    async def search(
+        self, *, scope: MemoryScope, request: 'SearchRequest', query: str, excluded: set[str] | None,
+        task_id: str | None, validate: Callable[[Session], None] | None,
+    ) -> dict:
         if not await asyncio.to_thread(self.available, scope = scope, excluded = excluded):
             return {'hits': [], 'keyword_fallback': self.semantic is None}
         vector = None
         query_error = None
         if self.semantic is not None:
             try:
-                (vector,) = await self.semantic.embed(texts = [query], kind = 'query', account_id = scope.account_id, task_id = task_id)
+                (vector,) = await self.semantic.embed(
+                    texts = [query], kind = 'query', account_id = scope.account_id, task_id = task_id,
+                    validate = validate,
+                )
             except (CredentialFailure, RetrievalUnavailable) as error:
                 query_error = str(error)
         rows, lexical = await asyncio.to_thread(
@@ -192,6 +197,7 @@ class MomentMemory:
             try:
                 scores = await self.semantic.rerank(
                     query = query, texts = [row['text'] for row in rows], account_id = scope.account_id, task_id = task_id,
+                    validate = validate,
                 )
                 rows = [rows[i] for i in sorted(scores, key = lambda i: (-scores[i], i))
                         if scores[i] >= self.options.rerank_min_score or rows[i]['id'] in lexical]

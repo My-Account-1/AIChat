@@ -21,10 +21,6 @@ class RetrievalUnavailable(Exception):
     """外部语义服务当前不可用，调用方可继续使用本地检索。"""
 
 
-class IndexBatchChanged(Exception):
-    """提交前重新选择已改变的索引片段。"""
-
-
 class DashScope:
     """只收发用于检索的正文、查询和候选位置。"""
 
@@ -45,7 +41,7 @@ class DashScope:
 
     async def _request(
         self, *, route: str, body: dict, account_id: str | None, task_id: str | None,
-        operation: str, unit_price: Decimal, current: Callable[[Session], bool] | None = None,
+        operation: str, unit_price: Decimal, validate: Callable[[Session], None] | None = None,
     ) -> dict:
         key = (
             self.credentials.shared_index() if account_id is None
@@ -53,17 +49,19 @@ class DashScope:
         )
         call_id = str(uuid4())
         with self.database.session(write = True) as session:
-            if current is not None and not current(session):
-                raise IndexBatchChanged()
-            admit_call(session = session, record = RetrievalCall(
-                id = call_id, account_id = account_id, task_id = task_id,
-                operation = operation, model_id = body['model'],
-                price = {
-                    'currency': 'CNY', 'version': self.config.price_version,
-                    'per_million_tokens': str(unit_price), 'credential': key.attribution(),
-                },
-                status = 'calling', created_at = datetime.now(tz = UTC).isoformat(),
-            ))
+            admit_call(
+                session = session,
+                validate = validate,
+                record = RetrievalCall(
+                    id = call_id, account_id = account_id, task_id = task_id,
+                    operation = operation, model_id = body['model'],
+                    price = {
+                        'currency': 'CNY', 'version': self.config.price_version,
+                        'per_million_tokens': str(unit_price), 'credential': key.attribution(),
+                    },
+                    status = 'calling', created_at = datetime.now(tz = UTC).isoformat(),
+                ),
+            )
         try:
             response = await self.client.post(
                 url = f'{self.config.base_url.rstrip("/")}/{route}',
@@ -96,7 +94,7 @@ class DashScope:
 
     async def embed(
         self, *, texts: list[str], kind: str, account_id: str | None, task_id: str | None,
-        current: Callable[[Session], bool] | None = None,
+        validate: Callable[[Session], None] | None = None,
     ) -> list[bytes]:
         """分别使用 document 与 query 编码，按输入位置归还向量。"""
         output = await self._request(
@@ -104,7 +102,7 @@ class DashScope:
             account_id = account_id, task_id = task_id,
             operation = 'shared_index' if account_id is None else 'embedding_' + kind,
             unit_price = self.config.embedding_per_million,
-            current = current,
+            validate = validate,
             body = {
                 'model': self.config.embedding_model,
                 'input': {'texts': texts},
@@ -131,12 +129,14 @@ class DashScope:
 
     async def rerank(
         self, *, query: str, texts: list[str], account_id: str, task_id: str | None,
+        validate: Callable[[Session], None] | None = None,
     ) -> dict[int, float]:
         """返回候选位置与相关性，调用方负责恢复实际来源。"""
         output = await self._request(
             route = 'rerank/text-rerank/text-rerank',
             account_id = account_id, task_id = task_id,
             operation = 'rerank', unit_price = self.config.rerank_per_million,
+            validate = validate,
             body = {
                 'model': self.config.rerank_model,
                 'input': {'query': query, 'documents': texts},

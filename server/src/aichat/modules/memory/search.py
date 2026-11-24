@@ -1,6 +1,7 @@
 """私聊与群聊检索、身份过滤和附近记录展开。"""
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC
 from typing import Literal
@@ -17,7 +18,7 @@ from aichat.modules.accounts import AccountError
 from aichat.modules.chat.messages import message_payloads
 from aichat.modules.media.assets import memory_body
 from aichat.modules.groups.relations import model_roster
-from aichat.modules.memory.scope import Access, MemoryScope, access, invalidate_memory, sources
+from aichat.modules.memory.scope import Access, MemoryScope, access, invalidate_memory, query_validator, sources
 from aichat.storage.groups import GroupName
 from aichat.modules.memory.text import keyword_excerpt, normalize, terms
 from aichat.storage.database import Database
@@ -518,8 +519,28 @@ class Memory:
             return await asyncio.to_thread(
                 self.page, scope = scope, request = request, excluded = excluded
             )
+        validate = None
+        if task_id is None:
+            with self.database.session() as session:
+                validate = query_validator(session = session, scope = scope)
+        result = await self._semantic_search(
+            scope = scope, request = request, query = query, excluded = excluded,
+            task_id = task_id, validate = validate,
+        )
+        if validate is not None:
+            with self.database.session() as session:
+                validate(session)
+        return result
+
+    async def _semantic_search(
+        self, *, scope: MemoryScope, request: SearchRequest, query: str, excluded: set[str] | None,
+        task_id: str | None, validate: Callable[[Session], None] | None,
+    ) -> dict:
         if scope.conversation_id == SOURCE:
-            return await self.moments.search(scope = scope, request = request, excluded = excluded, task_id = task_id)
+            return await self.moments.search(
+                scope = scope, request = request, query = query, excluded = excluded,
+                task_id = task_id, validate = validate,
+            )
         status = await asyncio.to_thread(self._shared_semantic, scope = scope)
         keyword_only = self.semantic is None or status in ('keyword_only', 'pending')
         if not await asyncio.to_thread(self.available, scope = scope, excluded = excluded, request = request):
@@ -531,6 +552,7 @@ class Memory:
             try:
                 (vector,) = await self.semantic.embed(
                     texts = [query], kind = 'query', account_id = scope.account_id, task_id = task_id,
+                    validate = validate,
                 )
             except (CredentialFailure, RetrievalUnavailable) as error:
                 query_error = str(error)
@@ -550,6 +572,7 @@ class Memory:
                     texts = ['\n'.join(item.excerpt for item in parts) for parts in candidates.parts],
                     account_id = scope.account_id,
                     task_id = task_id,
+                    validate = validate,
                 )
                 ranked = [
                     candidates.parts[index]

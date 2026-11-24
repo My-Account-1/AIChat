@@ -1,4 +1,4 @@
-"""在每次供应商提交前检查当前回合的授权。"""
+"""在登记供应商调用时核对当前业务授权。"""
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -42,8 +42,10 @@ def check_reply_scope(*, session: Session) -> None:
         scope.check(session)
 
 
-def admit_call(*, session: Session, record) -> None:
+def admit_call(*, session: Session, record, validate: Callable[[Session], None] | None = None) -> None:
     """提交调用记录的事务授予派发许可，结果写回时重新核对授权。"""
+    if validate is not None:
+        validate(session)
     if record.task_id is not None:
         scope = _reply_scope.get()
         if scope.task_id != record.task_id:

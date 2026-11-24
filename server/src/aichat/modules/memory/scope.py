@@ -1,5 +1,6 @@
 """统一计算私聊及群聊的可读边界。"""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from sqlalchemy import select
@@ -52,6 +53,17 @@ def owned_role(*, session: Session, scope: MemoryScope) -> Role:
     if role is None:
         raise AccountError(message = '找不到该角色的记忆', status = 404)
     return role
+
+
+def query_validator(*, session: Session, scope: MemoryScope) -> Callable[[Session], None]:
+    """手动查询以发起时的角色记忆修订登记调用和确认结果。"""
+    revision = owned_role(session = session, scope = scope).memory_revision
+
+    def validate(current: Session) -> None:
+        if owned_role(session = current, scope = scope).memory_revision != revision:
+            raise AccountError(message = '记忆范围已变化，请重新搜索', status = 409)
+
+    return validate
 
 
 def cross_allowed(*, session: Session, role_id: str, source_id: str, shared: bool) -> bool:
