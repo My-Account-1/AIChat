@@ -128,20 +128,19 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
 
     private suspend fun send(scope: ProjectionScope, conversation: String, message: ChatMessage) {
         val session = scope.session
-        val previous = backoff[conversation]
         var links = message.links
         try {
             val staged = links.asset?.takeIf { it.status == "staged" }
             if (staged != null) {
-                val input = media.stagedInput(session, staged)
-                val uploaded = media.upload(staged.kind, input, staged.id, session)
+                val uploaded = media.uploadStaged(scope, staged) { asset ->
+                    local.confirmUpload(session, message.id, links.copy(asset = asset))
+                }
                 try {
                     media.cacheUploaded(session, staged, uploaded)
                 } catch (_: IOException) {
                     // 缓存空间不足时仍可确认发送，打开附件时从服务器读取。
                 }
                 links = links.copy(asset = uploaded)
-                accounts.commitProjection(scope) { local.confirmUpload(session, message.id, links) }
             }
             val body = links.applyTo(
                 JSONObject().put("id", message.id).put("text", message.text)
@@ -157,22 +156,31 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
             backoff.remove(conversation)
         } catch (_: ProjectionChanged) {
             backoff.remove(conversation)
-        } catch (error: IllegalArgumentException) {
-            accounts.commit(session) { local.outboxStatus(session, message.id, "failed") }
-            backoff.remove(conversation)
+        } catch (_: IllegalArgumentException) {
+            settleFailure(scope, message, RequestDisposition.Rejected)
         } catch (error: IOException) {
-            when (error.requestDisposition()) {
-                RequestDisposition.Reconnect -> throw error
-                RequestDisposition.Rejected -> {
-                    accounts.commit(session) { local.outboxStatus(session, message.id, "failed") }
+            val disposition = error.requestDisposition()
+            if (disposition == RequestDisposition.Reconnect) throw error
+            settleFailure(scope, message, disposition)
+        }
+    }
+
+    /** 只有当前投递所见的数据仍然有效，失败才会改变发件项或重试时间。 */
+    private suspend fun settleFailure(scope: ProjectionScope, message: ChatMessage, disposition: RequestDisposition) {
+        val conversation = message.conversationId
+        try {
+            accounts.commitProjection(scope) {
+                if (disposition == RequestDisposition.Rejected) {
+                    local.outboxStatus(scope.session, message.id, "failed")
                     backoff.remove(conversation)
-                    return
+                } else {
+                    val failures = ((backoff[conversation]?.failures ?: 0) + 1).coerceAtMost(5)
+                    val wait = (1000L shl failures).coerceAtMost(30_000L)
+                    backoff[conversation] = Backoff(failures, SystemClock.elapsedRealtime() + wait)
                 }
-                RequestDisposition.Retry -> Unit
             }
-            val failures = ((previous?.failures ?: 0) + 1).coerceAtMost(5)
-            val delay = (1000L shl failures).coerceAtMost(30_000L)
-            backoff[conversation] = Backoff(failures, SystemClock.elapsedRealtime() + delay)
+        } catch (_: ProjectionChanged) {
+            backoff.remove(conversation)
         }
     }
 }

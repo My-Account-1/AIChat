@@ -165,6 +165,22 @@ class MediaRepository(
         return asset
     }
 
+    /** 待发附件的上传确认随消息投递使用同一数据基线。 */
+    internal suspend fun uploadStaged(
+        scope: ProjectionScope,
+        staged: MediaAsset,
+        confirmed: (MediaAsset) -> Unit,
+    ): MediaAsset {
+        val session = scope.session
+        val input = stagedInput(session, staged)
+        validate(staged.kind, input, session)
+        return accounts.projectionResponse(
+            scope = scope,
+            request = { server -> MediaAsset.from(remote.upload(session, server, staged.id, staged.kind, input)) },
+            apply = confirmed,
+        )
+    }
+
     suspend fun stickers(): List<MediaAsset> =
         MediaAsset.list(accounts.command("/v1/stickers", "GET").getJSONArray("stickers"))
 

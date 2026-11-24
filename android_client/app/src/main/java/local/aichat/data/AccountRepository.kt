@@ -230,19 +230,32 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         method: String,
         body: JSONObject? = null,
         apply: (JSONObject) -> Unit,
-    ): JSONObject {
+    ): JSONObject = projectionResponse(
+        scope = scope,
+        request = { server ->
+            remote.request(
+                address = scope.session.address,
+                path = path,
+                method = method,
+                body = body,
+                session = scope.session,
+                server = server,
+            )
+        },
+        apply = apply,
+    )
+
+    /** JSON 与文件请求共用数据基线，过期响应的成功与失败均由当前投影裁决。 */
+    internal suspend fun <T> projectionResponse(
+        scope: ProjectionScope,
+        request: suspend (ServerIdentity) -> T,
+        apply: (T) -> Unit,
+    ): T {
         val session = scope.session
         val result = try {
             authenticated(session) { server ->
                 requireProjection(scope)
-                remote.request(
-                    address = session.address,
-                    path = path,
-                    method = method,
-                    body = body,
-                    session = session,
-                    server = server,
-                )
+                request(server)
             }
         } catch (error: IOException) {
             commitProjection(scope) { throw error }
