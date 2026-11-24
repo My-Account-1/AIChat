@@ -10,6 +10,7 @@ import local.aichat.data.ApiException
 import local.aichat.data.ChatMessage
 import local.aichat.data.HistoryAccess
 import local.aichat.data.HistoryChanged
+import local.aichat.data.HistoryReadScope
 import local.aichat.data.MessageWindow
 import local.aichat.data.RequestDisposition
 import local.aichat.data.requestDisposition
@@ -43,8 +44,12 @@ internal fun PagedConversation(
     latest: () -> Unit, memberProfile: (String, String, Boolean) -> Unit = { _, _, _ -> },
 ) {
     val historyScope = state.chat.historyAccess[target.id] ?: return
-    key(state.identityKey, state.chat.snapshotEpoch, target.id, historyScope, anchor) {
-        ConversationWindow(state, target, model, anchor, back, info, search, locate, latest, memberProfile, historyScope)
+    val account = state.historyAccount ?: return
+    val readScope = HistoryReadScope(account, state.chat.snapshotEpoch, mapOf(target.id to historyScope))
+    key(readScope, target.id, anchor) {
+        ConversationWindow(
+            state, target, model, anchor, back, info, search, locate, latest, memberProfile, historyScope, readScope,
+        )
     }
 }
 
@@ -53,6 +58,7 @@ private fun ConversationWindow(
     state: AppState, target: ConversationTarget, model: AppViewModel, anchor: String?,
     back: () -> Unit, info: () -> Unit, search: () -> Unit, locate: (String) -> Unit,
     latest: () -> Unit, memberProfile: (String, String, Boolean) -> Unit, historyScope: HistoryAccess,
+    readScope: HistoryReadScope,
 ) {
     var savedId by rememberSaveable { mutableStateOf<String?>(null) }
     var savedOffset by rememberSaveable { mutableIntStateOf(0) }
@@ -86,14 +92,14 @@ private fun ConversationWindow(
         when (direction) {
             Load.Initial ->
                 if (usingCache && current != null) current
-                else model.cachedChatHead(target.id, historyScope, restoreId)?.takeIf { page ->
+                else model.cachedChatHead(readScope, target.id, restoreId)?.takeIf { page ->
                     restoreId == null || page.messages.any { it.id == restoreId }
                 }
             Load.Older -> current?.messages?.firstOrNull()?.seq?.let {
-                model.cachedChatNeighbor(target.id, historyScope, it, newer = false)
+                model.cachedChatNeighbor(readScope, target.id, it, newer = false)
             }
             Load.Newer -> current?.messages?.lastOrNull()?.seq?.let {
-                model.cachedChatNeighbor(target.id, historyScope, it, newer = true)
+                model.cachedChatNeighbor(readScope, target.id, it, newer = true)
             }
         }
 
@@ -120,14 +126,14 @@ private fun ConversationWindow(
         try {
             val result = try {
                 model.chatHistory(
-                    id = target.id, scope = historyScope,
+                    id = target.id, scope = readScope,
                     before = if (load == Load.Older) current?.messages?.firstOrNull()?.seq else null,
                     after = if (load == Load.Newer) current?.messages?.lastOrNull()?.seq ?: 0 else null,
                     anchor = if (load == Load.Initial) initial else null,
                 )
             } catch (failure: ApiException) {
                 if (load != Load.Initial || initial == null || failure.status != 404) throw failure
-                model.chatHistory(id = target.id, scope = historyScope)
+                model.chatHistory(id = target.id, scope = readScope)
             }
             window = when {
                 current == null || load == Load.Initial -> result
@@ -156,7 +162,7 @@ private fun ConversationWindow(
     }
 
     LaunchedEffect(Unit) {
-        val cached = model.cachedChatHead(target.id, historyScope, restoreId)
+        val cached = model.cachedChatHead(readScope, target.id, restoreId)
         window = cached
         if (connection.httpReady) {
             read(Load.Initial)
@@ -176,7 +182,7 @@ private fun ConversationWindow(
         if (!state.connected || usingCache) {
             cachedOlder = cached(Load.Older, current)
             cachedNewer = cached(Load.Newer, current)
-            cachedLatest = model.cachedChatHead(target.id, historyScope, anchor = null)
+            cachedLatest = model.cachedChatHead(readScope, target.id, anchor = null)
         }
     }
     val live = state.chat.messagesByConversation[target.id].orEmpty().filter { historyScope.allows(it.seq) }

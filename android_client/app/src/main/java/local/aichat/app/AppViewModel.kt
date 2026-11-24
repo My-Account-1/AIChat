@@ -27,6 +27,7 @@ data class AppState(
     val initialized: Boolean = false,
     val signedIn: Boolean = false,
     val identityKey: String = "",
+    val historyAccount: HistoryAccount? = null,
     val profile: Profile? = null,
     val address: String = "",
     val busy: Boolean = false,
@@ -50,7 +51,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val accounts = AccountRepository(local = LocalStore(application), remote = remote)
     private val chats = ChatRepository(accounts = accounts)
     private val sharedGroups = SharedGroupRepository(accounts = accounts)
-    private val history = ChatHistory(accounts)
+    private val history = chats.history
     private val memory = MemoryRepository(accounts = accounts)
     private val media = MediaRepository(
         accounts = accounts,
@@ -166,6 +167,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     initialized = true,
                     signedIn = session != null,
                     identityKey = identity,
+                    historyAccount = session?.let { selected ->
+                        it.historyAccount?.takeIf { previous -> previous.session === selected } ?: HistoryAccount(selected)
+                    },
                     profile = profile,
                     address = address,
                     chat = data.first.copy(drafts = drafts, outbox = queued),
@@ -817,22 +821,33 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun dissolveShared(id: String, confirmation: String) =
         action(block = { sharedGroups.dissolve(id, confirmation) })
 
-    suspend fun cachedChatHead(id: String, scope: HistoryAccess, anchor: String?): MessageWindow? =
-        withContext(Dispatchers.IO) { history.cachedHead(id, scope, anchor) }
+    internal suspend fun cachedChatHead(scope: HistoryReadScope, id: String, anchor: String?): MessageWindow? =
+        cachedHistory { history.cachedHead(scope, id, anchor) }
 
-    internal suspend fun cachedChatNeighbor(id: String, scope: HistoryAccess, edge: Long, newer: Boolean) =
-        withContext(Dispatchers.IO) { history.cachedWindow(id, scope, edge, newer) }
+    internal suspend fun cachedChatNeighbor(scope: HistoryReadScope, id: String, edge: Long, newer: Boolean) =
+        cachedHistory { history.cachedWindow(scope, id, edge, newer) }
 
-    suspend fun cachedSearchMessages(
-        id: String?, scopes: Map<String, HistoryAccess>, query: String, before: Long?,
-    ) = withContext(Dispatchers.IO) { history.cachedSearch(id, scopes, query, before) }
+    private suspend fun cachedHistory(load: () -> MessageWindow?): MessageWindow? =
+        withContext(Dispatchers.IO) {
+            try {
+                load()
+            } catch (_: HistoryChanged) {
+                null
+            } catch (_: SessionChanged) {
+                null
+            }
+        }
 
-    suspend fun chatHistory(
-        id: String, scope: HistoryAccess, before: Long? = null, after: Long? = null, anchor: String? = null,
-    ): MessageWindow = withContext(Dispatchers.IO) { history.history(id, scope, before, after, anchor) }
+    internal suspend fun cachedSearchMessages(
+        scope: HistoryReadScope, id: String?, query: String, before: Long?,
+    ) = withContext(Dispatchers.IO) { history.cachedSearch(scope, id, query, before) }
 
-    suspend fun searchMessages(id: String?, query: String, before: Long?): MessageSearch =
-        withContext(Dispatchers.IO) { history.search(id, query, before) }
+    internal suspend fun chatHistory(
+        scope: HistoryReadScope, id: String, before: Long? = null, after: Long? = null, anchor: String? = null,
+    ): MessageWindow = withContext(Dispatchers.IO) { history.history(scope, id, before, after, anchor) }
+
+    internal suspend fun searchMessages(scope: HistoryReadScope, id: String?, query: String, before: Long?): MessageSearch =
+        withContext(Dispatchers.IO) { history.search(scope, id, query, before) }
 
     suspend fun sharedAvatar(groupId: String, avatarId: String): String =
         withContext(Dispatchers.IO) { sharedGroups.avatar(groupId, avatarId) }

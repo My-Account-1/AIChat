@@ -3,6 +3,7 @@ package local.aichat.data
 import android.net.Uri
 import java.io.IOException
 import java.util.TreeMap
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
@@ -38,6 +39,16 @@ data class MessageWindow(
 
 data class MessageSearch(val messages: List<ChatMessage>, val nextBefore: Long?)
 
+/** 页面持有账号登录实例，切换账号后的读取使用新实例。 */
+class HistoryAccount internal constructor(internal val session: Session)
+
+/** 一次读取采用页面所见的快照和会话资格。 */
+internal data class HistoryReadScope(
+    val account: HistoryAccount,
+    val snapshot: Long,
+    val ranges: Map<String, HistoryAccess>,
+)
+
 /** 会话范围在请求期间变化，页面应等待新的投影。 */
 internal class HistoryChanged : IOException("会话历史已更新，请重新加载")
 
@@ -47,12 +58,47 @@ private fun JSONObject.historyMessages(): List<ChatMessage> {
 }
 
 /** 按会话授权读取带游标的历史窗口和搜索结果。 */
-internal class ChatHistory(private val accounts: AccountRepository) {
+internal class ChatHistory(
+    private val accounts: AccountRepository,
+    private val projection: ChatProjection,
+) {
+    private val local = accounts.local
+
+    /** 可读范围和本机记录来自同一个事务视图。 */
+    private fun <T> read(scope: HistoryReadScope, id: String?, load: (Session) -> T): T {
+        val session = scope.account.session
+        accounts.requireCurrent(session)
+        val result = local.readProjection {
+            requireHistory(scope, id)
+            load(session)
+        }
+        accounts.requireCurrent(session)
+        return result
+    }
+
+    private fun requireHistory(scope: HistoryReadScope, id: String?) {
+        val session = scope.account.session
+        if (local.snapshotVersion(session) != scope.snapshot) throw HistoryChanged()
+        val ranges = projection.read(session).historyAccess
+        val current = if (id == null) ranges else ranges.filterKeys { it == id }
+        if (current != scope.ranges || (id != null && id !in current)) throw HistoryChanged()
+    }
+
     suspend fun cachedSearch(
-        id: String?, scopes: Map<String, HistoryAccess>, query: String, before: Long?,
+        scope: HistoryReadScope, id: String?, query: String, before: Long?,
     ): MessageSearch {
-        val session = accounts.session ?: return MessageSearch(emptyList(), null)
         val context = currentCoroutineContext()
+        return read(scope, id) { session -> cachedSearch(session, id, scope.ranges, query, before, context) }
+    }
+
+    private fun cachedSearch(
+        session: Session,
+        id: String?,
+        scopes: Map<String, HistoryAccess>,
+        query: String,
+        before: Long?,
+        context: CoroutineContext,
+    ): MessageSearch {
         val term = query.searchFold()
         val upper = before ?: Long.MAX_VALUE
         val limit = 40
@@ -88,24 +134,23 @@ internal class ChatHistory(private val accounts: AccountRepository) {
         val last get() = window.messages.last().seq
     }
 
-    fun cachedHead(id: String, access: HistoryAccess, anchor: String?): MessageWindow? =
-        cachedWindows(id, access).let { windows ->
+    fun cachedHead(scope: HistoryReadScope, id: String, anchor: String?): MessageWindow? =
+        read(scope, id) { session -> cachedWindows(session, id, scope.ranges.getValue(id)) }.let { windows ->
             if (anchor == null) windows.maxWithOrNull(compareBy<MessageWindow> { it.messages.last().seq }.thenBy { it.confirmed })
             else windows.filter { window -> window.messages.any { it.id == anchor } }
                 .maxWithOrNull(compareBy<MessageWindow> { it.confirmed }.thenBy { it.messages.size })
                 ?: windows.maxByOrNull { it.messages.last().seq }
         }
 
-    fun cachedWindow(id: String, access: HistoryAccess, edge: Long, newer: Boolean): MessageWindow? =
-        cachedWindows(id, access).asSequence().filter { window ->
+    fun cachedWindow(scope: HistoryReadScope, id: String, edge: Long, newer: Boolean): MessageWindow? =
+        read(scope, id) { session -> cachedWindows(session, id, scope.ranges.getValue(id)) }.asSequence().filter { window ->
             if (newer) window.messages.last().seq > edge else window.messages.first().seq < edge
         }.sortedWith(compareBy<MessageWindow> { window ->
             if (newer) window.messages.first { it.seq > edge }.seq
             else -window.messages.last { it.seq < edge }.seq
         }.thenByDescending { it.confirmed }).firstOrNull()
 
-    private fun cachedWindows(id: String, access: HistoryAccess): List<MessageWindow> {
-        val session = accounts.session ?: return emptyList()
+    private fun cachedWindows(session: Session, id: String, access: HistoryAccess): List<MessageWindow> {
         val pages = cachedPages(accounts.local.entity(session, "chat_window", id)).mapNotNull { value ->
             val page = MessageWindow.from(value)
             val rows = page.messages.filter { access.allows(it.seq) }
@@ -158,46 +203,48 @@ internal class ChatHistory(private val accounts: AccountRepository) {
         return (0 until pages.length()).map(pages::getJSONObject)
     }
 
-    suspend fun history(id: String, access: HistoryAccess, before: Long?, after: Long?, anchor: String?): MessageWindow {
+    suspend fun history(
+        scope: HistoryReadScope, id: String, before: Long?, after: Long?, anchor: String?,
+    ): MessageWindow {
         val position = when {
             before != null -> "&before=$before"
             after != null -> "&after=$after"
             anchor != null -> "&anchor_id=${Uri.encode(anchor)}"
             else -> ""
         }
-        val session = accounts.current()
-        val snapshot = accounts.local.snapshotVersion(session)
+        val session = read(scope, id) { it }
         val value = accounts.command(
             session = session, path = "/v1/conversations/$id/messages?limit=40$position", method = "GET",
         )
         val result = MessageWindow.from(value)
+        val range = scope.ranges.getValue(id)
+        if (!range.allows(result.latestSeq) || result.messages.any { !range.allows(it.seq) }) throw HistoryChanged()
         accounts.commit(session) {
-            if (accounts.local.snapshotVersion(session) != snapshot || accounts.local.historyScope(session, id) != access) {
-                throw HistoryChanged()
+            local.readProjection {
+                requireHistory(scope, id)
+                val head = position.isEmpty()
+                val key = position.ifEmpty { "head" }
+                val existing = cachedPages(local.entity(session, "chat_window", id))
+                    .filterNot { it.getString("key") == key }
+                val saved = listOf(value.put("key", key).put("head", head)) + existing
+                val pages = saved.filter { it.getBoolean("head") } + saved.filterNot { it.getBoolean("head") }.take(7)
+                local.saveEntity(session, "chat_window", id, JSONObject().put("pages", JSONArray(pages)))
             }
-            val head = position.isEmpty()
-            val key = position.ifEmpty { "head" }
-            val existing = cachedPages(accounts.local.entity(session, "chat_window", id))
-                .filterNot { it.getString("key") == key }
-            val saved = listOf(value.put("key", key).put("head", head)) + existing
-            val pages = saved.filter { it.getBoolean("head") } + saved.filterNot { it.getBoolean("head") }.take(7)
-            accounts.local.saveEntity(
-                session, "chat_window", id,
-                JSONObject().put("pages", JSONArray(pages)),
-            )
         }
         return result
     }
 
-    suspend fun search(id: String?, query: String, before: Long?): MessageSearch {
+    suspend fun search(scope: HistoryReadScope, id: String?, query: String, before: Long?): MessageSearch {
         val position = before?.let { "&before=$it" }.orEmpty()
         val path = if (id == null) "/v1/conversations/search" else "/v1/conversations/$id/messages/search"
         val value = accounts.command(
-            path = "$path?query=${Uri.encode(query)}$position", method = "GET",
+            session = read(scope, id) { it }, path = "$path?query=${Uri.encode(query)}$position", method = "GET",
         )
-        return MessageSearch(
-            messages = value.historyMessages(),
-            nextBefore = if (value.isNull("next_before")) null else value.getLong("next_before"),
-        )
+        return read(scope, id) {
+            MessageSearch(
+                messages = value.historyMessages().filter { scope.ranges[it.conversationId]?.allows(it.seq) == true },
+                nextBefore = if (value.isNull("next_before")) null else value.getLong("next_before"),
+            )
+        }
     }
 }

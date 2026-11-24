@@ -588,37 +588,6 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         saveEntity(session, "conversation", id, current)
     }
 
-    /** 历史响应写入时读取当前持久化的会话范围。 */
-    internal fun historyScope(session: Session, id: String): HistoryAccess? {
-        entity(session, "shared_group", id)?.let { group ->
-            return HistoryAccess.sharedGroup(
-                state = group.getString("state"),
-                membership = group.getString("membership_id"),
-                cutoff = if (group.isNull("cutoff")) null else group.getLong("cutoff"),
-            )
-        }
-        entity(session, "group", id)?.let { group ->
-            return HistoryAccess.personalGroup(group.getString("state"))
-        }
-        val summary = entity(session, "conversation", id) ?: return null
-        if (summary.getString("type") == "private") {
-            return entity(session, "role", summary.getString("role_id"))?.getString("state")
-                ?.let(HistoryAccess::role)
-        }
-        if (summary.getString("type") != "human") return null
-        return readableDatabase.rawQuery(
-            """SELECT payload FROM entities WHERE server_id = ? AND account_id = ? AND kind = 'contact'
-               AND payload IS NOT NULL""",
-            arrayOf(session.serverId, session.accountId),
-        ).use { rows ->
-            while (rows.moveToNext()) {
-                val value = JSONObject(rows.getString(0))
-                if (value.optionalString("conversation_id") == id) return HumanContact.from(value).historyAccess
-            }
-            null
-        }
-    }
-
     private fun trimTimeline(session: Session, conversationId: String) {
         writableDatabase.execSQL(
             """DELETE FROM entities WHERE server_id = ? AND account_id = ?

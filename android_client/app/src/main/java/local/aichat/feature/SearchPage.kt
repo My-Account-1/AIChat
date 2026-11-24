@@ -41,7 +41,7 @@ import local.aichat.data.ChatData
 import local.aichat.data.ChatMessage
 import local.aichat.data.Friend
 import local.aichat.data.GroupInfo
-import local.aichat.data.HistoryAccess
+import local.aichat.data.HistoryReadScope
 import local.aichat.data.HumanContact
 import local.aichat.data.MessageSearch
 import local.aichat.data.matchesText
@@ -101,8 +101,7 @@ private fun excerpt(source: String, term: String): Triple<String, String, String
 /** 会话权限或快照变化时，原查询的分页失效。 */
 internal data class ChatSearchQuery(
     val text: String,
-    val scopes: Map<String, HistoryAccess>,
-    val snapshot: Long,
+    val scope: HistoryReadScope,
 )
 
 /** 缓存和服务端维护各自的分页进度，返回搜索页继续使用同一次查询。 */
@@ -147,8 +146,10 @@ internal class SearchResultPages {
         failed = false
         try {
             val page = fetch(before)
+            val oldHead = rows.firstOrNull()
+            val newTail = page.messages.lastOrNull()
             val hasOverlap = before == null && paged && page.nextBefore != null &&
-                page.messages.last().seq <= rows.first().seq
+                oldHead != null && newTail != null && newTail.seq <= oldHead.seq
             rows = when {
                 hasOverlap -> (page.messages + rows).distinctBy(ChatMessage::id)
                 before != null -> (rows + page.messages).distinctBy(ChatMessage::id)
@@ -180,6 +181,7 @@ internal fun SearchPage(
     openHuman: (String) -> Unit,
     openChat: (id: String, anchor: String?) -> Unit,
 ) {
+    val account = state.historyAccount ?: return
     var query by rememberSaveable { mutableStateOf("") }
     val colors = MaterialTheme.colorScheme
     val focus = remember { FocusRequester() }
@@ -198,7 +200,8 @@ internal fun SearchPage(
     val remoteSearch = !contactsOnly && term.isNotEmpty()
     val membership = if (conversationId == null) index.historyScopes
         else index.historyScopes.filterKeys { it == conversationId }
-    val searchKey = ChatSearchQuery(term, membership, state.chat.snapshotEpoch)
+    val readScope = HistoryReadScope(account, state.chat.snapshotEpoch, membership)
+    val searchKey = ChatSearchQuery(term, readScope)
     val result = remember(searchKey, searchState) { searchState.resultsFor(searchKey) }
     val remote = result.remote
     val cached = result.cached
@@ -207,7 +210,7 @@ internal fun SearchPage(
     val list = key(searchKey) { rememberLazyListState() }
     val epoch = state.connection.httpEpoch
     suspend fun fetch(position: Long?) {
-        val loaded = remote.load(position) { model.searchMessages(conversationId, term, it) }
+        val loaded = remote.load(position) { model.searchMessages(readScope, conversationId, term, it) }
         if (position == null && loaded) result.remoteEpoch = epoch
     }
     LaunchedEffect(searchKey, remoteSearch, state.connected, epoch) {
@@ -233,7 +236,7 @@ internal fun SearchPage(
         else index.humanChats.values.filter { (it.active || !contactsOnly) && it.matchesName(term) }.sortedBy(HumanContact::displayName)
     }
     suspend fun fetchCached(position: Long?) {
-        cached.load(position) { model.cachedSearchMessages(conversationId, membership, term, it) }
+        cached.load(position) { model.cachedSearchMessages(readScope, conversationId, term, it) }
     }
     LaunchedEffect(searchKey, remoteSearch) {
         if (remoteSearch && !cached.loaded) {
@@ -361,7 +364,7 @@ internal fun SearchPage(
             )
         }
         if (term.isNotEmpty() && friends.isEmpty() && people.isEmpty() && groups.isEmpty() &&
-            sharedGroups.isEmpty() && visibleMatches.isEmpty() && cachedReady &&
+            sharedGroups.isEmpty() && visibleMatches.isEmpty() && cachedReady && remote.nextBefore == null &&
             !cached.loading && !remote.loading && !remote.failed &&
             (contactsOnly || state.connected)
         ) {

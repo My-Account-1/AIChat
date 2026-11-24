@@ -6,10 +6,11 @@ import org.json.JSONObject
 /** 聊天指令与离线待发送事实在账号连接之上协作。 */
 class ChatRepository(private val accounts: AccountRepository) {
     private val projection = ChatProjection(accounts.local)
+    internal val history = ChatHistory(accounts, projection)
     private val local
         get() = accounts.local
 
-    fun cached(session: Session? = accounts.session): ChatData = projection.read(session)
+    fun cached(session: Session? = accounts.session): ChatData = local.readProjection { projection.read(session) }
 
     internal suspend fun syncDefaults(session: Session) {
         val scope = accounts.projectionScope(session)
