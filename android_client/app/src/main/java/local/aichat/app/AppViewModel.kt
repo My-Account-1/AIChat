@@ -248,27 +248,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         mutable.update { it.copy(error = message) }
     }
 
-    fun uploadMedia(
-        kind: String,
-        source: () -> MediaInput,
-        settled: (Boolean) -> Unit = {},
-        uploaded: (MediaAsset) -> Unit,
-    ) {
-        var result: MediaAsset? = null
-        var sent = false
-        action(
-            block = { result = media.upload(kind, source()) },
-            completed = {
-                uploaded(result!!)
-                sent = true
-            },
-            settled = { settled(sent) },
-        )
-    }
+    internal fun importSticker(account: AccountScope, source: () -> MediaInput) =
+        action(block = {
+            accounts.requireCurrent(account.session)
+            media.upload(kind = "sticker", input = source(), uploader = account.session)
+        })
 
-    suspend fun stickerCatalog(): List<MediaAsset> = withContext(Dispatchers.IO) { media.stickers() }
+    internal suspend fun stickerCatalog(account: AccountScope): List<MediaAsset> =
+        withContext(Dispatchers.IO) { media.stickers(session = account.session) }
 
-    suspend fun assetFile(asset: MediaAsset): File = withContext(Dispatchers.IO) { media.file(asset) }
+    internal suspend fun assetFile(account: AccountScope, asset: MediaAsset): File =
+        withContext(Dispatchers.IO) { media.file(session = account.session, asset = asset) }
 
     private fun submitMessage(session: Session, conversationId: String, submit: suspend () -> Unit) {
         val key = identity(session) to conversationId
@@ -849,8 +839,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     internal suspend fun searchMessages(scope: HistoryReadScope, id: String?, query: String, before: Long?): MessageSearch =
         withContext(Dispatchers.IO) { history.search(scope, id, query, before) }
 
-    suspend fun sharedAvatar(groupId: String, avatarId: String): String =
-        withContext(Dispatchers.IO) { sharedGroups.avatar(groupId, avatarId) }
+    internal suspend fun sharedAvatar(account: AccountScope, groupId: String, avatarId: String): String =
+        withContext(Dispatchers.IO) { sharedGroups.avatar(session = account.session, groupId = groupId, avatarId = avatarId) }
 
     internal suspend fun memoryPage(
         scope: MemoryReadScope,

@@ -33,7 +33,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import local.aichat.app.AppViewModel
+import local.aichat.app.LocalPageMedia
 import local.aichat.app.imageAssets
+import local.aichat.data.AccountScope
 import local.aichat.data.ApiException
 import local.aichat.data.MediaAsset
 import local.aichat.ui.AssetImage
@@ -118,6 +120,7 @@ internal fun ChatAttachment(
     playback: VoicePlayback,
     preview: (MediaAsset) -> Unit,
 ) {
+    val account = LocalPageMedia.current.account ?: return
     when (asset.kind) {
         "image",
         "sticker" -> {
@@ -129,12 +132,12 @@ internal fun ChatAttachment(
                 fitPhoto = asset.kind == "image",
             )
         }
-        "file" -> FileMessage(asset, model)
+        "file" -> FileMessage(asset, model, account)
         "voice" -> {
             val playing = playback.active == messageId
             Row(
                 Modifier.widthIn(min = (72 + (asset.durationMs / 1000).coerceIn(0L, 26L) * 4).toInt().dp).heightIn(min = 40.dp).clickable {
-                    playback.toggle(messageId, load = { model.assetFile(asset) }) {
+                    playback.toggle(messageId, load = { model.assetFile(account = account, asset = asset) }) {
                         model.showError("无法播放语音")
                     }
                 },
@@ -163,7 +166,7 @@ internal fun ChatAttachment(
 }
 
 @Composable
-private fun FileMessage(asset: MediaAsset, model: AppViewModel) {
+private fun FileMessage(asset: MediaAsset, model: AppViewModel, account: AccountScope) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var opening by remember(asset.id) { mutableStateOf(false) }
@@ -181,7 +184,7 @@ private fun FileMessage(asset: MediaAsset, model: AppViewModel) {
             opening = true
             scope.launch {
                 try {
-                    val file = model.assetFile(asset)
+                    val file = model.assetFile(account = account, asset = asset)
                     val uri = FileProvider.getUriForFile(
                         context,
                         "${context.packageName}.attachments",

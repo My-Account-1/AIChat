@@ -7,7 +7,6 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.io.Serializable
 import java.util.UUID
 import local.aichat.feature.HomePage
@@ -129,13 +128,13 @@ private data class Entry(val page: Page, val key: String = UUID.randomUUID().toS
 
 @Composable
 internal fun AppNavigation(
+    state: AppState,
     model: AppViewModel,
     notificationDestination: MessageDestination?,
     clearDestination: () -> Unit,
     requestNotifications: () -> Unit,
     notificationSettings: () -> Unit,
 ) {
-    val state by model.state.collectAsStateWithLifecycle()
     var navIdentity by rememberSaveable { mutableStateOf(state.identityKey) }
     var stack by rememberSaveable { mutableStateOf<List<Entry>>(arrayListOf(Entry(Page.Home))) }
     var tab by rememberSaveable { mutableIntStateOf(0) }

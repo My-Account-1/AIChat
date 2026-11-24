@@ -24,12 +24,13 @@ import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import java.io.File
 import java.io.IOException
+import local.aichat.data.AccountScope
 import local.aichat.data.ApiException
 import local.aichat.data.MediaAsset
 
 /** 页面限定账号范围并提供可取消的图片加载。 */
 internal data class ImageAssets(
-    val identity: String,
+    val account: AccountScope?,
     val connected: Boolean,
     val load: suspend (MediaAsset) -> File,
 )
@@ -43,19 +44,19 @@ internal fun AssetImage(
     fitPhoto: Boolean = false,
     crop: Boolean = false,
 ) {
-    val identity = images.identity
-    var source by remember(identity, asset.id, bound) { mutableStateOf<File?>(null) }
-    var ratio by remember(identity, asset.id) { mutableFloatStateOf(1f) }
+    val account = images.account
+    var source by remember(account, asset.id, bound) { mutableStateOf<File?>(null) }
+    var ratio by remember(account, asset.id) { mutableFloatStateOf(1f) }
     val context = LocalContext.current
-    var failed by remember(asset.id, bound) { mutableStateOf(false) }
-    var retryable by remember(asset.id, bound) { mutableStateOf(false) }
-    var attempt by remember(asset.id, bound) { mutableIntStateOf(0) }
+    var failed by remember(account, asset.id, bound) { mutableStateOf(false) }
+    var retryable by remember(account, asset.id, bound) { mutableStateOf(false) }
+    var attempt by remember(account, asset.id, bound) { mutableIntStateOf(0) }
     val connected = images.connected
     LaunchedEffect(connected) {
         if (connected && retryable) attempt++
     }
-    LaunchedEffect(identity, asset.id, asset.status, bound, attempt) {
-        if (identity.isEmpty()) return@LaunchedEffect
+    LaunchedEffect(account, asset.id, asset.status, bound, attempt) {
+        if (account == null) return@LaunchedEffect
         failed = false
         retryable = false
         try {

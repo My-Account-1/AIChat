@@ -164,10 +164,13 @@ internal class SharedGroupRepository(private val accounts: AccountRepository) {
         path = url(id) + "/dissolve", body = JSONObject().put("confirmation_id", token),
     )
 
-    suspend fun avatar(groupId: String, avatarId: String): String = avatarLocks[avatarId.hashCode() and 15].withLock {
-        val session = checkNotNull(accounts.session)
+    suspend fun avatar(session: Session, groupId: String, avatarId: String): String = avatarLocks[avatarId.hashCode() and 15].withLock {
+        accounts.requireCurrent(session)
         val cached = accounts.local.entity(session, "shared_avatar", avatarId)
-        if (cached != null) return@withLock cached.getString("avatar")
+        if (cached != null) {
+            accounts.requireCurrent(session)
+            return@withLock cached.getString("avatar")
+        }
         val value = accounts.command(session, url(groupId) + "/avatars/$avatarId", "GET")
         accounts.commit(session) { accounts.local.saveEntity(session, "shared_avatar", avatarId, value) }
         value.getString("avatar")

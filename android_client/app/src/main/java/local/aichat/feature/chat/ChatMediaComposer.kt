@@ -29,6 +29,7 @@ import androidx.core.content.FileProvider
 import java.io.File
 import java.io.IOException
 import local.aichat.app.AppViewModel
+import local.aichat.app.LocalPageMedia
 import local.aichat.app.imageAssets
 import local.aichat.data.MediaAsset
 import local.aichat.ui.AssetImage
@@ -53,6 +54,7 @@ internal fun ChatMediaPanels(
     upload: (String, () -> MediaInput, (Boolean) -> Unit) -> Unit,
     sendSticker: (MediaAsset) -> Unit,
 ) {
+    val account = LocalPageMedia.current.account ?: return
     val context = LocalContext.current
     val resolver = context.contentResolver
     val images =
@@ -66,7 +68,7 @@ internal fun ChatMediaPanels(
     val import =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null)
-                model.uploadMedia("sticker", { mediaInput(resolver, uri, "表情.png") }) {}
+                model.importSticker(account = account) { mediaInput(resolver, uri, "表情.png") }
         }
     var capturePath by rememberSaveable { mutableStateOf<String?>(null) }
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
@@ -154,16 +156,17 @@ private fun StickerPicker(
     add: () -> Unit,
     send: (MediaAsset) -> Unit,
 ) {
+    val account = LocalPageMedia.current.account ?: return
     var tab by remember { mutableIntStateOf(0) }
-    var catalog by remember { mutableStateOf(emptyList<MediaAsset>()) }
+    var catalog by remember(account) { mutableStateOf(emptyList<MediaAsset>()) }
     var loading by remember { mutableStateOf(true) }
     var failed by remember { mutableStateOf(false) }
     var refresh by remember { mutableIntStateOf(0) }
-    LaunchedEffect(refresh) {
+    LaunchedEffect(account, refresh) {
         loading = true
         failed = false
         try {
-            catalog = model.stickerCatalog()
+            catalog = model.stickerCatalog(account = account)
         } catch (_: IOException) {
             failed = true
         } finally {

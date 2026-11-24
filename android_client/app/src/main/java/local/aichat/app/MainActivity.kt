@@ -14,7 +14,10 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.view.WindowCompat
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import coil3.gif.AnimatedImageDecoder
@@ -44,13 +47,18 @@ class MainActivity : ComponentActivity() {
         )
         if (savedInstanceState == null) destination.value = MessageDestination.from(intent)
         setContent {
-            AppNavigation(
-                model = model,
-                notificationDestination = destination.value,
-                clearDestination = { destination.value = null },
-                requestNotifications = { requestNotifications(automatic = true) },
-                notificationSettings = { requestNotifications(automatic = false) },
-            )
+            val state by model.state.collectAsStateWithLifecycle()
+            val media = PageMedia(account = state.accountScope, connected = state.connected)
+            CompositionLocalProvider(LocalPageMedia provides media) {
+                AppNavigation(
+                    state = state,
+                    model = model,
+                    notificationDestination = destination.value,
+                    clearDestination = { destination.value = null },
+                    requestNotifications = { requestNotifications(automatic = true) },
+                    notificationSettings = { requestNotifications(automatic = false) },
+                )
+            }
         }
     }
 

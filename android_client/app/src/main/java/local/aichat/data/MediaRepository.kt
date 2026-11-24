@@ -155,7 +155,7 @@ class MediaRepository(
 
     suspend fun upload(
         kind: String, input: MediaInput, id: String = UUID.randomUUID().toString(),
-        uploader: Session = accounts.current(),
+        uploader: Session,
     ): MediaAsset {
         validate(kind, input, uploader)
         val asset = accounts.authenticated(uploader) { server ->
@@ -181,8 +181,9 @@ class MediaRepository(
         )
     }
 
-    suspend fun stickers(): List<MediaAsset> =
-        MediaAsset.list(accounts.command("/v1/stickers", "GET").getJSONArray("stickers"))
+    internal suspend fun stickers(session: Session): List<MediaAsset> = MediaAsset.list(
+        accounts.command(session = session, path = "/v1/stickers", method = "GET").getJSONArray("stickers"),
+    )
 
     private fun folder(parent: File, session: Session): File {
         val partition =
@@ -199,12 +200,16 @@ class MediaRepository(
         return File(folder(parent, session), "${UUID.fromString(asset.id)}.$suffix")
     }
 
-    suspend fun file(asset: MediaAsset): File {
-        val session = accounts.session ?: throw ApiException(401, "请重新登录")
+    internal suspend fun file(session: Session, asset: MediaAsset): File {
+        accounts.requireCurrent(session)
         val destination = path(directory, session, asset)
-        if (destination.isFile && destination.length() == asset.size) return destination
+        if (destination.isFile && destination.length() == asset.size) {
+            accounts.requireCurrent(session)
+            return destination
+        }
         if (asset.status == "staged") {
             stagedInput(session, asset)
+            accounts.requireCurrent(session)
             return path(pendingDirectory, session, asset)
         }
         accounts.authenticated(session) { server ->
