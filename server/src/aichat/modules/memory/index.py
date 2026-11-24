@@ -5,7 +5,7 @@ import json
 import time
 from datetime import datetime
 
-from sqlalchemy import case, delete, func, or_, select, text
+from sqlalchemy import case, delete, func, or_, select, text, update
 from sqlalchemy.orm import Session, aliased
 
 from aichat.adapters.dashscope import DashScope
@@ -27,6 +27,34 @@ from aichat.storage.memory import ChunkSource, IndexProgress, IndexVersion, Memo
 from aichat.storage.tables import Conversation, ConversationKind, Message, Role
 
 
+_SIGNATURE_VERSION = 'conversation-v1'
+
+
+def _signature_parts(signature: str) -> tuple[list[int], list[str | int] | None] | None:
+    """解出当前索引和开发候选 v5 共有的切分与编码配置。"""
+    try:
+        value = json.loads(s = signature)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(value, list):
+        return None
+    if len(value) == 3 and value[0] == _SIGNATURE_VERSION:
+        _, lexical, embedding = value
+    elif len(value) == 5 and value[0] == 'conversation-v5':
+        lexical, embedding = value[1:4], value[4]
+    else:
+        return None
+    if not isinstance(lexical, list) or len(lexical) != 3 or any(type(part) is not int for part in lexical):
+        return None
+    if embedding is not None and (
+        not isinstance(embedding, list) or len(embedding) != 3
+        or not isinstance(embedding[0], str) or not isinstance(embedding[1], str)
+        or type(embedding[2]) is not int or embedding[2] < 1
+    ):
+        return None
+    return lexical, embedding
+
+
 class MemoryIndex:
     """按会话消费正式消息，全文和向量各自就绪。"""
 
@@ -37,28 +65,27 @@ class MemoryIndex:
         self.encoding = IndexEncoding(retry_seconds = options.retry_seconds)
 
     def initialize(self, *, rebuild: bool = False) -> None:
-        """切分或向量空间变化时，重新从原消息建立派生数据。"""
+        """切分变化时重建索引，编码配置变化时保留词法索引。"""
         semantic = self.options.semantic
-        signature = json.dumps(
-            obj = [
-                'conversation-v5',
-                self.options.chunk_tokens,
-                self.options.overlap_messages,
-                self.options.gap_seconds,
-                (
-                    [semantic.base_url, semantic.embedding_model, semantic.dimension]
-                    if semantic
-                    else None
-                ),
-            ],
+        lexical = [self.options.chunk_tokens, self.options.overlap_messages, self.options.gap_seconds]
+        embedding = (
+            [semantic.base_url, semantic.embedding_model, semantic.dimension] if semantic else None
         )
+        signature = json.dumps(obj = [_SIGNATURE_VERSION, lexical, embedding])
         with self.database.session(write = True) as session:
             current = session.get(entity = IndexVersion, ident = 1)
             if not rebuild and current and current.signature == signature:
                 return
-            session.execute(statement = text('DELETE FROM memory_fts'))
-            for table in (SearchChunk, MemoryText, IndexProgress, IndexDirty):
-                session.execute(statement = delete(table))
+            previous = _signature_parts(current.signature) if current and not rebuild else None
+            if previous is None or previous[0] != lexical:
+                session.execute(statement = text('DELETE FROM memory_fts'))
+                for table in (SearchChunk, MemoryText, IndexProgress, IndexDirty):
+                    session.execute(statement = delete(table))
+            elif previous[1] != embedding:
+                # 地址和模型的拼接标识可能相同，以签名中的完整配置决定向量失效。
+                session.execute(statement = update(SearchChunk)
+                    .where(or_(SearchChunk.vector.is_not(None), SearchChunk.vector_space.is_not(None)))
+                    .values(vector = None, vector_space = None))
             session.merge(instance = IndexVersion(id = 1, signature = signature))
 
     def _reset_dirty(self) -> None:
