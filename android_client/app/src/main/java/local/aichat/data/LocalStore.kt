@@ -288,7 +288,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                     val kind = it.getString(0)
                     val value = it.getString(2)?.let(::JSONObject)
                     result.add(EntityChange(kind, it.getString(1), value?.takeUnless {
-                        kind == SyncKind.Preset.entity && it.optBoolean("deleted")
+                        it.optBoolean("deleted")
                     }))
                 }
             }
@@ -638,7 +638,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                         value = JSONObject(event.payload.toString()),
                         replace = rewind,
                     )
-                    kind == SyncKind.MomentHidden || kind == SyncKind.ConversationHidden ->
+                    kind == SyncKind.ConversationHidden ->
                         saveEntity(
                             session = session,
                             kind = kind.entity,

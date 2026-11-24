@@ -57,6 +57,7 @@ internal fun PublishMomentPage(
     back: () -> Unit,
     saved: () -> Unit,
 ) {
+    val account = state.accountScope ?: return
     val previous = state.momentDraft
     var id by rememberSaveable { mutableStateOf(previous?.id ?: UUID.randomUUID().toString()) }
     var text by rememberSaveable { mutableStateOf(previous?.text.orEmpty()) }
@@ -102,7 +103,7 @@ internal fun PublishMomentPage(
             MomentDraft(id = id, text = text, photos = photos, audience = choice)
         else null
         finishing = true
-        model.saveMomentDraft(draft) { success ->
+        model.saveMomentDraft(account, draft) { success ->
             finishing = false
             if (success) back() else exit = false
         }
@@ -130,7 +131,7 @@ internal fun PublishMomentPage(
             contentPadding = PaddingValues(horizontal = 15.dp, vertical = 6.dp),
             onClick = {
                 model.publishMoment(
-                    id = id, text = text.trim(), audience = selected,
+                    account = account, id = id, text = text.trim(), audience = selected,
                     images = photos.map { value ->
                         value.id to { mediaInput(resolver, value.location.toUri(), "图片.png") }
                     },

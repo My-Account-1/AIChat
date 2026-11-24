@@ -52,6 +52,7 @@ internal fun MomentsPage(
     publish: () -> Unit,
     openAuthor: (String) -> Unit,
 ) {
+    val account = state.accountScope ?: return
     val commentDrafts = rememberSaveableStateHolder()
     var actionPost by remember { mutableStateOf<String?>(null) }
     var commentPost by rememberSaveable { mutableStateOf<String?>(null) }
@@ -137,7 +138,7 @@ internal fun MomentsPage(
                     },
                     like = {
                         actionPost = null
-                        model.momentLike(item.id, !item.liked)
+                        model.momentLike(account, item.id, !item.liked)
                     },
                     comment = { id ->
                         actionPost = null
@@ -152,6 +153,7 @@ internal fun MomentsPage(
             val targetKey = post.id + ":" + replyTo.orEmpty()
             commentDrafts.SaveableStateProvider(targetKey) {
                 MomentCommentBar(
+                    account = account,
                     limit = state.chat.momentTextLimit,
                     postId = post.id,
                     target = parent?.let { personName(it.author) },
@@ -159,7 +161,7 @@ internal fun MomentsPage(
                     model = model,
                     busy = state.busy,
                     send = { id, text, mentions ->
-                        model.momentComment(post.id, id, text, parent?.id, mentions) {
+                        model.momentComment(account, post.id, id, text, parent?.id, mentions) {
                             commentDrafts.removeState(targetKey)
                             closeComment()
                         }

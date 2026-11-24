@@ -342,13 +342,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         completed: (() -> Unit)? = null,
         connectionChange: Boolean = false,
         settled: () -> Unit = {},
+        expected: Session? = accounts.session,
     ) {
-        if (mutable.value.busy) {
+        if (mutable.value.busy || (!connectionChange && accounts.session !== expected)) {
             settled()
             return
         }
         mutable.update { it.copy(busy = true, error = null) }
-        val expected = accounts.session
         viewModelScope.launch {
             if (connectionChange) {
                 connection.suspendConnection()
@@ -654,8 +654,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         accounts.pullAfterWrite(session)
     })
 
-    fun saveMomentDraft(draft: MomentDraft?, settled: (Boolean) -> Unit) {
-        val session = accounts.session ?: return
+    internal fun saveMomentDraft(account: AccountScope, draft: MomentDraft?, settled: (Boolean) -> Unit) {
+        val session = account.session
         localWrites.trySend {
             try {
                 val omitted = withContext(Dispatchers.IO) { moments.saveDraft(session, draft) }
@@ -664,30 +664,37 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 settled(true)
                 if (omitted > 0) showError("$omitted 张图片无法读取，已保留其余草稿")
             } catch (error: IOException) {
+                if (accounts.session !== session) return@trySend
                 showError(error.message ?: "草稿保存失败")
                 settled(false)
             }
         }
     }
 
-    fun publishMoment(
+    internal fun publishMoment(
+        account: AccountScope,
         id: String,
         text: String,
         audience: Set<String>?,
         images: List<Pair<String, () -> MediaInput>>,
         saved: () -> Unit,
     ) {
-        val session = accounts.session ?: return
+        val session = account.session
         action(
             block = { moments.publish(session = session, id = id, text = text, audience = audience, images = images) },
-            completed = { if (accounts.session === session) saved() },
+            completed = saved,
+            expected = session,
         )
     }
 
-    fun momentLike(id: String, liked: Boolean) =
-        action(block = { moments.like(postId = id, liked = liked) })
+    internal fun momentLike(account: AccountScope, id: String, liked: Boolean) =
+        action(
+            block = { moments.like(session = account.session, postId = id, liked = liked) },
+            expected = account.session,
+        )
 
-    fun momentComment(
+    internal fun momentComment(
+        account: AccountScope,
         postId: String,
         id: String,
         text: String,
@@ -695,12 +702,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         mentions: Set<String>,
         saved: () -> Unit,
     ) = action(
-        block = { moments.comment(postId = postId, id = id, text = text, replyTo = replyTo, mentions = mentions) },
+        block = {
+            moments.comment(
+                session = account.session, postId = postId, id = id, text = text, replyTo = replyTo, mentions = mentions,
+            )
+        },
         completed = saved,
+        expected = account.session,
     )
 
-    suspend fun momentMentionable(postId: String): Set<String> =
-        withContext(Dispatchers.IO) { moments.mentionable(postId) }
+    internal suspend fun momentMentionable(account: AccountScope, postId: String): Set<String> =
+        withContext(Dispatchers.IO) { moments.mentionable(session = account.session, postId = postId) }
 
     fun createGroup(requestId: String, title: String, roles: Set<String>, saved: (String) -> Unit) {
         var groupId = ""

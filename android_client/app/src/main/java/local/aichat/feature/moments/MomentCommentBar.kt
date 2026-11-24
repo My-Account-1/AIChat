@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import java.io.IOException
 import java.util.UUID
 import local.aichat.app.AppViewModel
+import local.aichat.data.AccountScope
 import local.aichat.data.ApiException
 import local.aichat.data.ChatDraft
 import local.aichat.data.Friend
@@ -49,6 +50,7 @@ private val DraftSaver = listSaver<DraftEditor, String>(
 
 @Composable
 internal fun MomentCommentBar(
+    account: AccountScope,
     postId: String,
     target: String?,
     friends: List<Friend>,
@@ -102,13 +104,13 @@ internal fun MomentCommentBar(
         }
     }
 
-    LaunchedEffect(pick, postId) {
+    LaunchedEffect(account, pick, postId) {
         if (!pick) {
             focus.requestFocus()
             keyboard?.show()
         } else {
             try {
-                eligible = model.momentMentionable(postId)
+                eligible = model.momentMentionable(account, postId)
             } catch (error: IOException) {
                 model.showError((error as? ApiException)?.message ?: "暂时无法读取可提及的好友")
                 pick = false

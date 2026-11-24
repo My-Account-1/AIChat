@@ -16,11 +16,11 @@ from aichat.storage.tables import Conversation, Message, SyncEvent, SyncFloor, S
 
 def projection_value(*, kind: SyncKind, payload: dict, seq: int) -> dict:
     """需要立即落地的资料回执与同步正文使用同一个版本。"""
-    if kind == SyncKind.PRESET_DELETED:
+    if kind in (SyncKind.PRESET_DELETED, SyncKind.MOMENT_HIDDEN):
         return payload | {'projection_seq': seq, 'deleted': True}
     if kind in (
         SyncKind.PROFILE, SyncKind.GROUP, SyncKind.ROLE, SyncKind.PRESET,
-        SyncKind.ACTIVITY_LIMITS, SyncKind.DEFAULTS,
+        SyncKind.ACTIVITY_LIMITS, SyncKind.DEFAULTS, SyncKind.MOMENT,
     ):
         return payload | {'projection_seq': seq}
     return payload

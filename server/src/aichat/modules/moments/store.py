@@ -6,10 +6,11 @@ from datetime import UTC, datetime
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from aichat.contract import SyncKind
 from aichat.modules.accounts import AccountError
 from aichat.modules.media.assets import asset_payload, resolve_asset
 from aichat.modules.moments.access import can_read, freeze_on_loss, reach, records
-from aichat.modules.sync import emit
+from aichat.modules.sync import current_projection, emit
 from aichat.storage.database import Database
 from aichat.storage.media import Asset
 from aichat.storage.moments import MomentEvent, MomentLike, MomentRecord
@@ -110,8 +111,13 @@ class Moments:
             return None
         session.flush()
         value = self._payload(session = session, post = post, hidden = hidden)
-        emit(session = session, account_id = post.account_id, kind = 'moment.upsert', entity_id = post.id, payload = value)
-        return value
+        return emit(session = session, account_id = post.account_id, kind = 'moment.upsert', entity_id = post.id, payload = value)
+
+    def _confirmed(self, *, session: Session, post: MomentRecord) -> dict:
+        """资料回执及重复请求使用同一份已提交的动态版本。"""
+        return current_projection(
+            session = session, account_id = post.account_id, kind = SyncKind.MOMENT, entity_id = post.id,
+        )
 
     @contextmanager
     def role_change(self, *, session: Session, role: Role):
@@ -198,20 +204,16 @@ class Moments:
                 if can_read(post = post, viewer_id = role_id, graph = graph)
             )
 
-    def like(self, *, session: Session, post: MomentRecord, actor_id: str, liked: bool) -> dict | None:
+    def like(self, *, session: Session, post: MomentRecord, actor_id: str, liked: bool) -> None:
         """写入显式点赞状态，重复请求保持最终结果一致。"""
         existing = session.get(entity = MomentLike, ident = (post.id, actor_id))
         if liked == (existing is not None):
-            return self._payload(
-                session = session,
-                post = post,
-                hidden = self._hidden(session = session, account_id = post.account_id),
-            ) if actor_id == post.account_id else None
+            return
         if liked:
             session.add(instance = MomentLike(post_id = post.id, author_id = actor_id))
         else:
             session.delete(instance = existing)
-        return self._sync(session = session, post = post)
+        self._sync(session = session, post = post)
 
     def comment(
         self, *, session: Session, post: MomentRecord, actor_id: str, text: str,
@@ -254,15 +256,16 @@ class Moments:
     def user_publish(self, *, account_id: str, **values) -> dict:
         with self.database.session(write = True) as session:
             post = self.publish(session = session, account_id = account_id, actor_id = account_id, **values)
-            return self._payload(session = session, post = post, hidden = self._hidden(session = session, account_id = account_id))
+            return self._confirmed(session = session, post = post)
 
     def user_like(self, *, account_id: str, post_id: str, liked: bool) -> dict:
         with self.database.session(write = True) as session:
             post = self.visible_post(session = session, account_id = account_id, actor_id = account_id, post_id = post_id)
-            return self.like(session = session, post = post, actor_id = account_id, liked = liked)
+            self.like(session = session, post = post, actor_id = account_id, liked = liked)
+            return self._confirmed(session = session, post = post)
 
     def user_comment(self, *, account_id: str, post_id: str, **values) -> dict:
         with self.database.session(write = True) as session:
             post = self.visible_post(session = session, account_id = account_id, actor_id = account_id, post_id = post_id)
             row = self.comment(session = session, post = post, actor_id = account_id, **values)
-            return record_payload(row = row)
+            return record_payload(row = row) | {'post': self._confirmed(session = session, post = post)}

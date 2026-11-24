@@ -71,9 +71,17 @@ internal class MomentsRepository(
         }
     }
 
-    private suspend fun write(path: String, method: String, body: JSONObject, session: Session = accounts.current()) {
-        accounts.command(session = session, path = path, method = method, body = body)
-        accounts.pullAfterWrite(session)
+    private suspend fun write(
+        scope: ProjectionScope,
+        path: String,
+        method: String,
+        body: JSONObject,
+        projection: (JSONObject) -> JSONObject = { it },
+    ) {
+        accounts.projectionCommand(scope = scope, path = path, method = method, body = body) {
+            accounts.local.saveConfirmedProjection(scope.session, SyncKind.Moment, projection(it))
+        }
+        accounts.pullAfterWrite(scope.session)
     }
 
     suspend fun publish(
@@ -83,14 +91,15 @@ internal class MomentsRepository(
         audience: Set<String>?,
         images: List<Pair<String, () -> MediaInput>>,
     ) {
+        val scope = accounts.projectionScope(session)
         val attachments = images.map { (key, open) ->
             val assetId = UUID.nameUUIDFromBytes("$id:$key".toByteArray()).toString()
             media.upload(kind = "image", input = open(), id = assetId, uploader = session).id
         }
         write(
+            scope = scope,
             path = "/v1/moments",
             method = "POST",
-            session = session,
             body = JSONObject()
                 .put("id", id)
                 .put("text", text)
@@ -100,12 +109,16 @@ internal class MomentsRepository(
         saveDraft(session, null)
     }
 
-    suspend fun like(postId: String, liked: Boolean) {
-        write("/v1/moments/$postId/like", "PUT", JSONObject().put("liked", liked))
+    suspend fun like(session: Session, postId: String, liked: Boolean) {
+        write(
+            scope = accounts.projectionScope(session),
+            path = "/v1/moments/$postId/like", method = "PUT", body = JSONObject().put("liked", liked),
+        )
     }
 
-    suspend fun comment(postId: String, id: String, text: String, replyTo: String?, mentions: Set<String>) {
+    suspend fun comment(session: Session, postId: String, id: String, text: String, replyTo: String?, mentions: Set<String>) {
         write(
+            scope = accounts.projectionScope(session),
             path = "/v1/moments/$postId/comments",
             method = "POST",
             body = JSONObject()
@@ -113,11 +126,13 @@ internal class MomentsRepository(
                 .put("text", text)
                 .put("reply_to_comment_id", replyTo ?: JSONObject.NULL)
                 .put("mentioned_ids", JSONArray(mentions.toList())),
+            projection = { it.getJSONObject("post") },
         )
     }
 
-    suspend fun mentionable(postId: String): Set<String> {
-        val ids = accounts.command("/v1/moments/$postId/mentionable", "GET").getJSONArray("role_ids")
+    suspend fun mentionable(session: Session, postId: String): Set<String> {
+        val ids = accounts.command(session = session, path = "/v1/moments/$postId/mentionable", method = "GET")
+            .getJSONArray("role_ids")
         return (0 until ids.length()).map(ids::getString).toSet()
     }
 }
