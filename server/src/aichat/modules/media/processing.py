@@ -20,7 +20,7 @@ from sqlalchemy import select, update
 from aichat.adapters.chat_completions import CompletionGateway, ModelFailure
 from aichat.adapters.credentials import BoundKey, CredentialFailure, Credentials
 from aichat.adapters.media import MediaFailure, MediaGateway
-from aichat.adapters.request_scope import admit_call, check_reply_scope
+from aichat.adapters.request_scope import ReplyScopeChanged, admit_call, check_reply_scope
 from aichat.config import PLAIN_FORMATS, ModelService, Settings
 from aichat.modules.accounts import AccountError
 from aichat.modules.chat.access import message_delivery
@@ -203,6 +203,17 @@ class MediaProcessor:
                 session = session, asset_id = asset_id, index = status == 'ready' and bool(text)
             )
 
+    def _finish_abandoned_transcript(self, *, asset_id: str, source: str) -> None:
+        """持有本次转写的锁时，只提交已登记处理的终止状态。"""
+        with self.database.session(write = True) as session:
+            note = session.get(entity = MediaNote, ident = (asset_id, source))
+            if note is None or note.status != 'processing':
+                return
+            note.status = 'failed'
+            asset = session.get(entity = Asset, ident = asset_id)
+            if asset.transcript_source in (None, source):
+                self._changed(session = session, asset_id = asset_id, index = False)
+
     async def transcript(
         self, *, task_id: str, account_id: str, asset: dict, service_id: str, requested: bool
     ) -> str:
@@ -224,35 +235,42 @@ class MediaProcessor:
             key = self.credentials.bind(account_id = account_id, group = service.api_key_env)
             self.note(asset_id = asset['id'], source = source, status = 'processing')
             try:
-                async with self.usage(
-                    account_id = account_id,
-                    task_id = task_id,
-                    asset_id = asset['id'],
-                    operation = 'stt',
-                    supplier = service.id,
-                    key = key,
-                    price = {
-                        'version': service.price_version,
-                        'currency': service.currency,
-                        'per_hour': str(service.per_hour),
-                    },
-                ) as call:
-                    value = await self.gateway.transcribe(
-                        service = service, path = self.assets.path(asset_id = asset['id']), key = key,
-                    )
-                    duration = value.get('duration_ms', asset['duration_ms'])
-                    call['usage'] = {'duration_ms': duration, 'request_id': value.get('request_id')}
-                    call['cost'] = (
-                        Decimal(max(1, math.ceil(duration / 1000))) / 3600 * service.per_hour
-                    )
-                transcript = value['text'].strip()
-                self.note(asset_id = asset['id'], source = source, status = 'ready', text = transcript)
-                return '[语音转写] ' + transcript if transcript else '[语音：未识别到文字]'
-            except PROVIDER_ERRORS as error:
-                self.note(asset_id = asset['id'], source = source, status = 'failed')
-                if isinstance(error, CredentialFailure):
-                    raise
-                return '[语音：识别失败]'
+                try:
+                    async with self.usage(
+                        account_id = account_id,
+                        task_id = task_id,
+                        asset_id = asset['id'],
+                        operation = 'stt',
+                        supplier = service.id,
+                        key = key,
+                        price = {
+                            'version': service.price_version,
+                            'currency': service.currency,
+                            'per_hour': str(service.per_hour),
+                        },
+                    ) as call:
+                        value = await self.gateway.transcribe(
+                            service = service, path = self.assets.path(asset_id = asset['id']), key = key,
+                        )
+                        duration = value.get('duration_ms', asset['duration_ms'])
+                        call['usage'] = {'duration_ms': duration, 'request_id': value.get('request_id')}
+                        call['cost'] = (
+                            Decimal(max(1, math.ceil(duration / 1000))) / 3600 * service.per_hour
+                        )
+                    transcript = value['text'].strip()
+                    self.note(asset_id = asset['id'], source = source, status = 'ready', text = transcript)
+                    return '[语音转写] ' + transcript if transcript else '[语音：未识别到文字]'
+                except PROVIDER_ERRORS as error:
+                    self.note(asset_id = asset['id'], source = source, status = 'failed')
+                    if isinstance(error, CredentialFailure):
+                        raise
+                    return '[语音：识别失败]'
+            except ReplyScopeChanged:
+                try:
+                    self._finish_abandoned_transcript(asset_id = asset['id'], source = source)
+                except Exception:
+                    logger.exception('转写回合失效后未能更新附件状态 %s', asset['id'])
+                raise
 
     async def release(self, *, model: ModelService, file_id: str, key: BoundKey) -> None:
         try:
