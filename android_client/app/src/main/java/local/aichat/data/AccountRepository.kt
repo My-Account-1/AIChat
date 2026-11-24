@@ -17,10 +17,13 @@ private const val ProtocolVersion = 1
 private const val SignedSessionCapability = "device-signature-v1"
 
 internal class SessionChanged(message: String) : IOException(message)
+internal class ProjectionChanged : IOException("服务器数据已恢复，请重试")
 internal class ConnectionConfiguration(message: String) : IOException(message)
 internal class DeviceCredentialLost : IOException("本机登录凭据已失效，请重新登录")
 
 internal data class RequestFailure(val session: Session, val epoch: Long, val error: IOException)
+/** 在同一个登录会话内区分恢复前后的数据。 */
+internal data class ProjectionScope(val session: Session, val baseline: Long)
 
 /** 维护本地会话、已确认的服务端作用域与同步游标。 */
 class AccountRepository(val local: LocalStore, private val remote: RemoteApi = RemoteApi()) {
@@ -34,6 +37,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
     @Volatile
     private var verified: Verified? = null
     private val eventsLock = Mutex()
+    private var baseline = 0L
     private val replaced = MutableSharedFlow<SessionChanged>(extraBufferCapacity = 1)
     internal val identityChanges = replaced.asSharedFlow()
     private val failures = MutableSharedFlow<RequestFailure>(extraBufferCapacity = 64)
@@ -205,16 +209,55 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
     }
 
     private fun applyPage(expected: Session, page: SyncPage, replace: Boolean = false) =
-        commit(expected) { local.applyPage(expected, page, replace) }
+        commit(expected) {
+            if (local.applyPage(expected, page, replace)) baseline++
+        }
 
-    /** 等待已发出的同步读取先入库，再合入服务端已经确认的已读位置。 */
-    internal suspend fun confirmRead(expected: Session, receipt: JSONObject, generation: String?) =
-        commitProjection(expected) { local.confirmRead(expected, receipt, generation) }
+    @Synchronized
+    internal fun projectionScope(expected: Session): ProjectionScope {
+        requireCurrent(expected)
+        return ProjectionScope(expected, baseline)
+    }
+
+    private fun requireProjection(scope: ProjectionScope) {
+        if (projectionScope(scope.session) != scope) throw ProjectionChanged()
+    }
+
+    /** 网络请求与其本地回执共享数据基线，同步可在等待响应时继续。 */
+    internal suspend fun projectionCommand(
+        scope: ProjectionScope,
+        path: String,
+        method: String,
+        body: JSONObject? = null,
+        apply: (JSONObject) -> Unit,
+    ): JSONObject {
+        val session = scope.session
+        val result = try {
+            authenticated(session) { server ->
+                requireProjection(scope)
+                remote.request(
+                    address = session.address,
+                    path = path,
+                    method = method,
+                    body = body,
+                    session = session,
+                    server = server,
+                )
+            }
+        } catch (error: IOException) {
+            commitProjection(scope) { throw error }
+        }
+        commitProjection(scope) { apply(result) }
+        return result
+    }
 
     /** 同步先应用已读取的快照，后续回执再合入当前投影。 */
-    internal suspend fun <T> commitProjection(expected: Session, write: () -> T): T =
+    internal suspend fun <T> commitProjection(scope: ProjectionScope, write: () -> T): T =
         eventsLock.withLock {
-            commit(expected, write)
+            commit(scope.session) {
+                requireProjection(scope)
+                write()
+            }
         }
 
     /** 连接变更与旧请求的本地提交共用同一个会话检查。 */

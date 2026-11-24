@@ -8,9 +8,12 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import local.aichat.data.AccountRepository
+import local.aichat.data.ApiException
+import local.aichat.data.ChatMessage
 import local.aichat.data.HistoryAccess
+import local.aichat.data.ProjectionChanged
+import local.aichat.data.ProjectionScope
 import local.aichat.data.RequestDisposition
-import local.aichat.data.Session
 import local.aichat.data.requestDisposition
 import org.json.JSONObject
 
@@ -22,16 +25,18 @@ internal class ReadReceipts(
     private val access: (String) -> HistoryAccess?,
     private val refresh: suspend () -> Unit,
 ) {
-    private data class Target(val session: Session, val id: String, val history: HistoryAccess)
-    private class Pending(var position: Long)
+    private data class Target(val projection: ProjectionScope, val id: String, val history: HistoryAccess)
+    private data class Position(val id: String, val seq: Long)
+    private class Pending(var position: Position)
     private val pending = mutableMapOf<Target, Pending>()
 
-    fun submit(id: String, position: Long) {
+    fun submit(id: String, message: ChatMessage) {
         val session = accounts.session ?: return
         val history = access(id) ?: return
-        val target = Target(session, id, history)
+        val target = Target(accounts.projectionScope(session), id, history)
+        val position = Position(message.id, message.seq)
         pending[target]?.let {
-            it.position = maxOf(it.position, position)
+            if (position.seq >= it.position.seq) it.position = position
             return
         }
         val request = Pending(position)
@@ -46,27 +51,33 @@ internal class ReadReceipts(
     }
 
     private suspend fun deliver(target: Target, request: Pending) {
+        val session = target.projection.session
         var failures = 0
-        while (accounts.session === target.session && access(target.id) == target.history) {
-            connection.state.first { it.httpReady || accounts.session !== target.session }
-            if (accounts.session !== target.session || access(target.id) != target.history) return
+        while (accounts.session === session && access(target.id) == target.history) {
+            connection.state.first { it.httpReady || accounts.session !== session }
+            if (accounts.session !== session || access(target.id) != target.history) return
             val position = request.position
             try {
                 withContext(Dispatchers.IO) {
-                    val receipt = accounts.command(
-                        session = target.session,
+                    accounts.projectionCommand(
+                        scope = target.projection,
                         path = "/v1/conversations/" + target.id + "/read",
                         method = "PUT",
-                        body = JSONObject().put("seq", position)
+                        body = JSONObject().put("message_id", position.id)
                             .put("membership_id", target.history.generation ?: JSONObject.NULL),
-                    )
-                    accounts.confirmRead(target.session, receipt, target.history.generation)
-                    accounts.pullAfterWrite(target.session)
+                    ) { accounts.local.confirmRead(session, it, target.history.generation) }
+                    accounts.pullAfterWrite(session)
                 }
                 refresh()
                 if (position == request.position) return
                 failures = 0
             } catch (error: IOException) {
+                if (error is ProjectionChanged) return
+                if (error is ApiException && error.code == "read_position_changed") {
+                    withContext(Dispatchers.IO) { accounts.pullAfterWrite(session) }
+                    refresh()
+                    return
+                }
                 if (error.requestDisposition() != RequestDisposition.Retry) return
                 failures = (failures + 1).coerceAtMost(5)
                 delay(connectionRetryDelay(failures))

@@ -12,9 +12,10 @@ class ChatRepository(private val accounts: AccountRepository) {
     fun cached(session: Session? = accounts.session): ChatData = projection.read(session)
 
     internal suspend fun syncDefaults(session: Session) {
+        val scope = accounts.projectionScope(session)
         val value = accounts.command(session = session, path = "/v1/defaults", method = "GET")
         val limits = accounts.command(session = session, path = "/v1/activity-limits", method = "GET")
-        accounts.commitProjection(session) {
+        accounts.commitProjection(scope) {
             local.saveEntity(session, "defaults", session.accountId, value)
             local.saveEntity(session, "activity_limits", session.accountId, limits)
         }
@@ -30,8 +31,9 @@ class ChatRepository(private val accounts: AccountRepository) {
     /** 创建回执先落入本地投影，打开新资料页时可以直接读取。 */
     suspend fun create(path: String, kind: String, body: JSONObject): JSONObject {
         val session = accounts.current()
-        val result = accounts.command(session = session, path = path, method = "POST", body = body)
-        accounts.commitProjection(session) { local.saveEntity(session, kind, result.getString("id"), result) }
+        val result = accounts.projectionCommand(
+            scope = accounts.projectionScope(session), path = path, method = "POST", body = body,
+        ) { local.saveEntity(session, kind, it.getString("id"), it) }
         accounts.pullAfterWrite(session)
         return result
     }
@@ -39,9 +41,12 @@ class ChatRepository(private val accounts: AccountRepository) {
     suspend fun findPerson(username: String): ContactLookup {
         val encoded = Uri.encode(username)
         val session = accounts.current()
-        val result = accounts.command(session, "/v1/contacts/lookup?username=$encoded", "GET")
+        val result = accounts.projectionCommand(
+            scope = accounts.projectionScope(session), path = "/v1/contacts/lookup?username=$encoded", method = "GET",
+        ) {
+            it.optJSONObject("contact")?.let { contact -> local.saveRevisionedEntity(session, "contact", contact) }
+        }
         val contact = result.optJSONObject("contact")
-        if (contact != null) accounts.commitProjection(session) { local.saveRevisionedEntity(session, "contact", contact) }
         return ContactLookup(
             peer = Person.from(result.getJSONObject("peer")),
             contact = contact?.let(HumanContact::from),
@@ -69,8 +74,9 @@ class ChatRepository(private val accounts: AccountRepository) {
 
     private suspend fun contactCommand(path: String, method: String, body: JSONObject) {
         val session = accounts.current()
-        val result = accounts.command(session, path, method, body)
-        accounts.commitProjection(session) { local.saveRevisionedEntity(session, "contact", result) }
+        accounts.projectionCommand(
+            scope = accounts.projectionScope(session), path = path, method = method, body = body,
+        ) { local.saveRevisionedEntity(session, "contact", it) }
         accounts.pullAfterWrite(session)
     }
 

@@ -258,8 +258,9 @@ internal fun ConversationPage(
             paging.loadOlder()
     }
     val summary = state.chat.conversations.firstOrNull { it.id == conversationId }
-    val latest = messages.lastOrNull()?.seq ?: 0L
-    val following = paging.canReadToTail && !pendingAnchor && bottomVisible
+    val latestMessage = messages.lastOrNull()
+    val latest = latestMessage?.seq ?: 0L
+    val following = paging.atLatestWindow && !pendingAnchor && bottomVisible
     SideEffect { model.followConversation(conversationId, following) }
     DisposableEffect(conversationId) {
         onDispose { model.followConversation(conversationId, false) }
@@ -287,7 +288,7 @@ internal fun ConversationPage(
             )
         val accepted = model.send(
             conversationId, value.text, links,
-            consumeDraft = consumeDraft, membershipId = membershipId,
+            membershipId = membershipId,
             originalDraft = value.takeIf { consumeDraft },
             enqueued = { saved ->
                 if (saved) {
@@ -366,9 +367,10 @@ internal fun ConversationPage(
         }
         latestId = next
     }
-    LaunchedEffect(latest, bottomVisible, pendingAnchor, summary?.readSeq, state.connected, paging.canReadToTail) {
-        if (state.connected && paging.canReadToTail && bottomVisible && !pendingAnchor && latest > (summary?.readSeq ?: 0))
-            model.markRead(conversationId, latest)
+    LaunchedEffect(latestMessage?.id, bottomVisible, pendingAnchor, summary?.readSeq, state.connected, paging.canReadToTail) {
+        if (state.connected && paging.canReadToTail && bottomVisible && !pendingAnchor &&
+            latestMessage != null && latest > (summary?.readSeq ?: 0)
+        ) model.markRead(conversationId, latestMessage)
     }
     Header(
         title = target.title,
@@ -551,7 +553,7 @@ internal fun ConversationPage(
                     Text("回到最新")
                 }
             } else {
-                TextButton(onClick = { model.markRead(conversationId, latest) }) {
+                TextButton(onClick = { latestMessage?.let { model.markRead(conversationId, it) } }) {
                     val unread = summary?.unread ?: 0
                     Text(
                         if (unread > 0) "标记 ${unread} 条为已读" else "标为已读",

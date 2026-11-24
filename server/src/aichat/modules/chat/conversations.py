@@ -451,7 +451,7 @@ class ChatStore:
             )
 
     def mark_read(
-        self, *, account_id: str, conversation_id: str, seq: int, membership_id: str | None = None,
+        self, *, account_id: str, conversation_id: str, message_id: str, membership_id: str | None = None,
     ) -> dict:
         with self.database.session(write = True) as session:
             access = require_chat(
@@ -459,8 +459,11 @@ class ChatStore:
             )
             access.check_generation(membership_id = membership_id)
             conversation = access.conversation
-            latest = session.scalar(statement = access.records().with_only_columns(func.max(Message.seq))) or 0
-            target = min(seq, latest)
+            target = session.scalar(statement = access.records().with_only_columns(Message.seq).where(
+                Message.id == message_id,
+            ))
+            if target is None:
+                raise AccountError(message = '已读位置已变化', status = 409, code = 'read_position_changed')
             if access.shared is not None:
                 publish = target > access.shared.read_seq
                 if publish:

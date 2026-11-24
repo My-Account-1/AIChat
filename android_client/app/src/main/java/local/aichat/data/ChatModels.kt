@@ -119,6 +119,16 @@ data class HistoryAccess(val state: String, val generation: String? = null, val 
     val canSend get() = state == "active" && cutoff == null
 
     fun allows(sequence: Long): Boolean = cutoff == null || sequence <= cutoff
+
+    companion object {
+        internal fun role(state: String): HistoryAccess? = HistoryAccess(state).takeUnless { state == "revoked" }
+
+        internal fun personalGroup(state: String): HistoryAccess? =
+            HistoryAccess(state).takeUnless { state == "dissolved" }
+
+        internal fun sharedGroup(state: String, membership: String, cutoff: Long?) =
+            HistoryAccess(state = state, generation = membership, cutoff = cutoff)
+    }
 }
 
 data class CharacterPreset(val id: String, val config: JSONObject)
@@ -154,18 +164,18 @@ data class ChatData(
 
     val historyAccess: Map<String, HistoryAccess> by lazy {
         buildMap {
-            for (friend in friends.filter { it.state != "revoked" }) {
-                put(friend.conversationId, HistoryAccess(state = friend.state))
+            for (friend in friends) {
+                HistoryAccess.role(friend.state)?.let { put(friend.conversationId, it) }
             }
-            for (group in groups.filter { it.state != "dissolved" }) {
-                put(group.id, HistoryAccess(state = group.state))
+            for (group in groups) {
+                HistoryAccess.personalGroup(group.state)?.let { put(group.id, it) }
             }
             for (contact in contacts) {
                 val conversation = contact.conversationId ?: continue
                 contact.historyAccess?.let { put(conversation, it) }
             }
             for (group in sharedGroups) {
-                put(group.id, HistoryAccess(state = group.state, generation = group.membershipId, cutoff = group.cutoff))
+                put(group.id, HistoryAccess.sharedGroup(group.state, group.membershipId, group.cutoff))
             }
         }
     }

@@ -1,9 +1,10 @@
 """聊天发布、历史、已读位置与回复重试的通信入口。"""
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Query
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, StringConstraints
 from starlette.concurrency import run_in_threadpool
 
 from aichat.api.dependencies import ApiServices, CurrentAccount
@@ -13,7 +14,7 @@ from aichat.modules.schemas import SendMessage
 class ReadPosition(BaseModel):
     """已读位置在账号设备间单调前进。"""
 
-    seq: int = Field(ge = 0)
+    message_id: UUID
     membership_id: str | None = None
 
 
@@ -83,7 +84,7 @@ async def mark_read(
 ):
     value = await run_in_threadpool(
         service.chat.mark_read,
-        account_id = account_id, conversation_id = conversation_id, seq = body.seq,
+        account_id = account_id, conversation_id = conversation_id, message_id = str(body.message_id),
         membership_id = body.membership_id,
     )
     return value

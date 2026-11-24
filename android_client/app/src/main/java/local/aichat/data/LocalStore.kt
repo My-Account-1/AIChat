@@ -387,9 +387,10 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         id: String,
         text: String,
         links: MessageLinks = MessageLinks(),
-        consumeDraft: Boolean = links.nudge == null,
         membershipId: String? = null,
         originalDraft: ChatDraft? = null,
+        status: String = "pending",
+        createdAt: String = java.time.Instant.now().toString(),
     ) {
         val db = writableDatabase
         db.beginTransaction()
@@ -404,21 +405,31 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                     put("conversation_id", conversationId)
                     put("text", text)
                     put("links", links.cached().put("draft", originalDraft?.links() ?: JSONObject.NULL).toString())
-                    put("created_at", java.time.Instant.now().toString())
-                    put("status", "pending")
+                    put("created_at", createdAt)
+                    put("status", status)
                     put("membership_id", membershipId)
                 },
             )
-            if (consumeDraft) {
-                if (draftVersion(session, conversationId) == originalDraft?.updatedAt) {
-                    writeDraft(session, conversationId, ChatDraft())
-                }
+            if (originalDraft != null && draftVersion(session, conversationId) == originalDraft.updatedAt) {
+                writeDraft(session, conversationId, ChatDraft())
             }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
     }
+
+    internal fun enqueue(session: Session, message: ChatMessage) = enqueue(
+        session = session,
+        conversationId = message.conversationId,
+        id = message.id,
+        text = message.text,
+        links = message.links,
+        membershipId = message.membershipId,
+        originalDraft = message.originalDraft,
+        status = message.status,
+        createdAt = message.createdAt,
+    )
 
     internal fun nextPending(session: Session, conversation: String): ChatMessage? =
         readOutbox(session, conversation).firstOrNull()
@@ -496,18 +507,22 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         ).use { row -> if (row.moveToFirst()) JSONObject(row.getString(0)).getLong("updated_at") else null }
 
     /** 草稿和待发条目在同一次提交中交换位置。 */
-    fun restoreDraft(session: Session, message: ChatMessage, expectedVersion: Long?): ChatDraft? {
+    fun restoreDraft(
+        session: Session,
+        message: ChatMessage,
+        expectedVersion: Long?,
+        retained: Boolean = false,
+    ): ChatDraft? {
         val draft = checkNotNull(message.originalDraft).touched(after = expectedVersion ?: 0)
         val db = writableDatabase
         db.beginTransaction()
         try {
             if (draftVersion(session, message.conversationId) != expectedVersion) return null
-            val removed = db.delete(
+            if (!retained && db.delete(
                 "outbox",
                 "server_id = ? AND account_id = ? AND id = ? AND status = 'failed'",
                 arrayOf(session.serverId, session.accountId, message.id),
-            )
-            if (removed == 0) return null
+            ) == 0) return null
             writeDraft(session, message.conversationId, draft)
             db.setTransactionSuccessful()
             return draft
@@ -549,19 +564,19 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
     /** 历史响应写入时读取当前持久化的会话范围。 */
     internal fun historyScope(session: Session, id: String): HistoryAccess? {
         entity(session, "shared_group", id)?.let { group ->
-            return HistoryAccess(
+            return HistoryAccess.sharedGroup(
                 state = group.getString("state"),
-                generation = group.getString("membership_id"),
+                membership = group.getString("membership_id"),
                 cutoff = if (group.isNull("cutoff")) null else group.getLong("cutoff"),
             )
         }
         entity(session, "group", id)?.let { group ->
-            return group.getString("state").takeUnless { it == "dissolved" }?.let(::HistoryAccess)
+            return HistoryAccess.personalGroup(group.getString("state"))
         }
         val summary = entity(session, "conversation", id) ?: return null
         if (summary.getString("type") == "private") {
             return entity(session, "role", summary.getString("role_id"))?.getString("state")
-                ?.takeUnless { it == "revoked" }?.let(::HistoryAccess)
+                ?.let(HistoryAccess::role)
         }
         if (summary.getString("type") != "human") return null
         return readableDatabase.rawQuery(
@@ -596,14 +611,15 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         )
     }
 
-    internal fun applyPage(session: Session, page: SyncPage, replace: Boolean = false) {
+    /** 返回本次快照是否建立了回退后的新数据基线。 */
+    internal fun applyPage(session: Session, page: SyncPage, replace: Boolean = false): Boolean {
         val db = writableDatabase
         db.beginTransaction()
         try {
             ensureAccount(session)
             val account = arrayOf(session.serverId, session.accountId)
+            val rewind = replace && page.cursor < cursor(session)
             if (replace) {
-                val rewind = page.cursor < cursor(session)
                 val retained = if (rewind) "'defaults', 'activity_limits'" else
                     "'defaults', 'activity_limits', 'message', 'chat_window'"
                 db.delete("entities", "server_id = ? AND account_id = ? AND kind NOT IN ($retained)", account)
@@ -686,6 +702,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                 arrayOf(session.serverId, session.accountId),
             )
             db.setTransactionSuccessful()
+            return rewind
         } finally {
             db.endTransaction()
         }

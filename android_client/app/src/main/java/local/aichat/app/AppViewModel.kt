@@ -69,7 +69,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val projection = Mutex()
     private val localWrites = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     private val pendingDrafts = mutableMapOf<Pair<String, String>, ChatDraft>()
-    private val submittedDrafts = mutableMapOf<Pair<String, String>, MutableSet<Long>>()
+    private val draftSubmissions = ChatDraftSubmissions(accounts.local)
     private val draftSelections = mutableMapOf<Pair<String, String>, Pair<String, TextRange>>()
     private val submissions = mutableMapOf<Pair<String, String>, Job>()
     private val mutable = MutableStateFlow(AppState())
@@ -151,9 +151,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val unsaved = pendingDrafts.entries.fold(data.first.drafts) { current, (key, draft) ->
                 if (key.first == identity) current.withDraft(key.second, draft) else current
             }
-            val drafts = submittedDrafts.entries.fold(unsaved) { current, (key, versions) ->
-                if (key.first == identity && current[key.second]?.updatedAt in versions) current - key.second else current
-            }
+            val drafts = session?.let { draftSubmissions.visible(it, unsaved) }.orEmpty()
+            val queued = data.first.outbox + session?.let(draftSubmissions::recovered).orEmpty()
             val previous = mutable.value
             mutable.update {
                 val sameAccount = session != null && it.identityKey == identity
@@ -171,7 +170,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     identityKey = identity,
                     profile = profile,
                     address = address,
-                    chat = data.first.copy(drafts = drafts),
+                    chat = data.first.copy(drafts = drafts, outbox = queued),
                     momentDraft = data.second,
                     alerts = settings,
                     pendingAlerts = pending,
@@ -523,6 +522,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         else draftSelections[key] = value.text to selection
         if (chatDraft(conversationId).copy(updatedAt = 0) != value.copy(updatedAt = 0)) {
             draft(conversationId, value)
+        } else {
+            pendingDrafts[key]?.let { queueDraftWrite(session, conversationId, it) }
         }
     }
 
@@ -534,7 +535,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val key = identity to conversationId
         val updated = value.touched(after = maxOf(
             chatDraft(conversationId).updatedAt,
-            submittedDrafts[key]?.maxOrNull() ?: 0,
+            draftSubmissions.latestRevision(session, conversationId),
         ))
         pendingDrafts[key] = updated
         mutable.update { current ->
@@ -542,14 +543,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 current.copy(chat = current.chat.copy(drafts = current.chat.drafts.withDraft(conversationId, updated)))
             } else current
         }
+        queueDraftWrite(session, conversationId, updated)
+    }
+
+    private fun queueDraftWrite(session: Session, conversationId: String, updated: ChatDraft) {
+        val key = identity(session) to conversationId
         localWrites.trySend {
             if (pendingDrafts[key] !== updated) return@trySend
             projection.withLock {
-                try {
-                    withContext(Dispatchers.IO) { accounts.local.saveDraft(session, conversationId, updated) }
-                } finally {
-                    if (pendingDrafts[key] === updated) pendingDrafts.remove(key)
-                }
+                withContext(Dispatchers.IO) { accounts.local.saveDraft(session, conversationId, updated) }
+                if (pendingDrafts[key] === updated) pendingDrafts.remove(key)
             }
         }
     }
@@ -558,47 +561,45 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         conversationId: String,
         text: String,
         links: MessageLinks = MessageLinks(),
-        consumeDraft: Boolean = links.nudge == null,
         membershipId: String? = null,
         originalDraft: ChatDraft? = null,
         enqueued: (Boolean) -> Unit = {},
     ): Boolean {
         val session = accounts.session ?: return false
-        val key = identity(session) to conversationId
-        val submitted = originalDraft?.takeIf { consumeDraft }
-        if (submitted != null) {
-            if (chatDraft(conversationId) != submitted) return false
-            if (!submittedDrafts.getOrPut(key) { mutableSetOf() }.add(submitted.updatedAt)) return false
+        if (originalDraft != null) {
+            if (chatDraft(conversationId) != originalDraft) return false
+            if (!draftSubmissions.reserve(session, conversationId, originalDraft)) return false
             mutable.update { it.copy(chat = it.chat.copy(drafts = it.chat.drafts - conversationId)) }
         }
-        val id = UUID.randomUUID().toString()
+        val message = draftSubmissions.message(
+            session = session,
+            conversation = conversationId,
+            id = UUID.randomUUID().toString(),
+            text = text,
+            links = links,
+            membership = membershipId,
+            original = originalDraft,
+        )
         submitMessage(session, conversationId) {
-            val committed = CompletableDeferred<Boolean>()
+            val committed = CompletableDeferred<Unit>()
             localWrites.send {
-                val saved = try {
-                withContext(Dispatchers.IO) {
-                    accounts.local.enqueue(
-                        session = session, conversationId = conversationId, id = id, text = text,
-                        links = links, consumeDraft = consumeDraft, membershipId = membershipId,
-                        originalDraft = originalDraft,
-                    )
+                try {
+                    val saved = try {
+                        draftSubmissions.enqueue(session, message)
+                    } catch (_: SQLiteException) {
+                        false
+                    }
+                    if (saved) outbox.requestDelivery()
+                    if (saved || originalDraft != null) refresh()
+                    if (accounts.session === session) {
+                        if (!saved) showError("发送失败，请重试")
+                        enqueued(saved)
+                    }
+                } finally {
+                    committed.complete(Unit)
                 }
-                    true
-                } catch (_: SQLiteException) {
-                    showError("消息未存入发件箱，请重试")
-                    false
-                }
-                committed.complete(saved)
             }
-            val saved = committed.await()
-            if (submitted != null) {
-                val versions = submittedDrafts.getValue(key)
-                versions.remove(submitted.updatedAt)
-                if (versions.isEmpty()) submittedDrafts.remove(key)
-            }
-            if (saved || consumeDraft) refresh()
-            if (accounts.session == session) enqueued(saved)
-            if (saved) outbox.requestDelivery()
+            committed.await()
         }
         return true
     }
@@ -606,9 +607,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun retryMessage(id: String, membershipId: String? = null) {
         val session = accounts.session ?: return
         localWrites.trySend {
-            withContext(Dispatchers.IO) { accounts.local.retryOutbox(session, id, membershipId) }
+            val retained = draftSubmissions.retained(session, id)
+            val queued = if (retained != null) {
+                draftSubmissions.enqueue(session, retained.copy(status = "pending", membershipId = membershipId))
+            } else {
+                withContext(Dispatchers.IO) { accounts.local.retryOutbox(session, id, membershipId) }
+                true
+            }
             refresh()
-            outbox.requestDelivery()
+            if (queued) outbox.requestDelivery()
+            else if (accounts.session === session) showError("发送失败，请重试")
         }
     }
 
@@ -627,9 +635,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
             var draft: ChatDraft? = null
             try {
-                draft = withContext(Dispatchers.IO) {
-                    accounts.local.restoreDraft(session, message, expected.updatedAt.takeUnless { expected.isEmpty })
-                }
+                draft = draftSubmissions.restore(session, message, expected)
                 refresh()
             } finally {
                 restored(draft?.takeIf { accounts.session === session && chatDraft(message.conversationId) == it })
@@ -637,7 +643,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun markRead(conversationId: String, seq: Long) = readReceipts.submit(conversationId, seq)
+    fun markRead(conversationId: String, message: ChatMessage) = readReceipts.submit(conversationId, message)
 
     fun retryReply(conversationId: String, roleId: String, failureId: String) = action(block = {
         val session = accounts.current()

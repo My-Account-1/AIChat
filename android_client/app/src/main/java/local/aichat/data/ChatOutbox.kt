@@ -69,7 +69,7 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
             try {
                 local.enqueue(
                     session = session, conversationId = conversation, id = id, text = "",
-                    links = MessageLinks(asset = asset), consumeDraft = false, membershipId = membership,
+                    links = MessageLinks(asset = asset), membershipId = membership,
                 )
                 enqueued = true
             } finally {
@@ -145,9 +145,15 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
                 JSONObject().put("id", message.id).put("text", message.text)
                     .put("membership_id", message.membershipId ?: JSONObject.NULL),
             )
-            val value = accounts.command(session, "/v1/conversations/$conversation/messages", "POST", body)
-            accounts.commitProjection(session) { local.confirmSent(session, value) }
+            accounts.projectionCommand(
+                scope = accounts.projectionScope(session),
+                path = "/v1/conversations/$conversation/messages",
+                method = "POST",
+                body = body,
+            ) { local.confirmSent(session, it) }
             links.asset?.takeIf { it.id == message.id }?.let { media.releaseStaged(session, it) }
+            backoff.remove(conversation)
+        } catch (_: ProjectionChanged) {
             backoff.remove(conversation)
         } catch (error: IllegalArgumentException) {
             accounts.commit(session) { local.outboxStatus(session, message.id, "failed") }
