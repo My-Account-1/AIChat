@@ -160,8 +160,8 @@ async def update_preset(
     return value
 
 
-@router.delete('/presets/{preset_id}', status_code = 204)
+@router.delete('/presets/{preset_id}')
 async def delete_preset(preset_id: str, account_id: CurrentAccount, service: ApiServices):
-    await run_in_threadpool(
+    return await run_in_threadpool(
         service.characters.delete_preset, account_id = account_id, preset_id = preset_id
     )

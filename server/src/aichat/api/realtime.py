@@ -44,6 +44,12 @@ class RecoveredMessage(BaseModel):
     asset: dict[str, JsonValue] | None
 
 
+class BaseSettingsView(BaseModel):
+    """快照使用零版本设置填补尚未配置的账号选项。"""
+    defaults: dict[str, JsonValue]
+    activity_limits: dict[str, JsonValue]
+
+
 class SyncPageView(BaseModel):
     """账号同步页与快照使用同一游标契约。"""
 
@@ -51,6 +57,7 @@ class SyncPageView(BaseModel):
     cursor: int
     has_more: bool
     recent_unread: list[RecoveredMessage] = []
+    base_settings: BaseSettingsView | None = None
 
 
 class LiveNotice(BaseModel):
@@ -66,7 +73,13 @@ router = APIRouter(prefix = '/v1')
 
 @router.get('/snapshot', response_model = SyncPageView)
 def snapshot(account_id: CurrentAccount, service: ApiServices, recover_unread: bool = False):
-    return service.sync.snapshot(account_id = account_id, recover_unread = recover_unread)
+    page = service.sync.snapshot(account_id = account_id, recover_unread = recover_unread)
+    return page | {
+        'base_settings': {
+            'defaults': service.characters.base_defaults(account_id = account_id),
+            'activity_limits': service.billing.base_limits(account_id = account_id),
+        },
+    }
 
 
 @router.get('/sync', response_model = SyncPageView)

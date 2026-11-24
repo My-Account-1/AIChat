@@ -16,9 +16,12 @@ from aichat.modules.groups.relations import remove_revoked, shared_groups
 from aichat.modules.schemas import RoleConfig, RolePatch, RoleRemark, RoleWrite
 from aichat.modules.chat.conversations import ChatStore, now_text
 from aichat.config import Catalog, Settings
+from aichat.contract import SyncKind
 from aichat.storage.database import Database
-from aichat.modules.sync import emit
-from aichat.storage.tables import Account, AccountDefaults, Conversation, ConversationKind, ReplyTask, Role, RoleName, RolePreset
+from aichat.modules.sync import current_projection, emit, projection_value
+from aichat.storage.tables import (
+    Account, AccountDefaults, Conversation, ConversationKind, ReplyTask, Role, RoleName, RolePreset, SyncProjection,
+)
 
 
 def require_role(*, session: Session, account_id: str, role_id: str) -> Role:
@@ -101,10 +104,23 @@ class Characters:
 
     def defaults(self, *, account_id: str) -> dict:
         with self.database.session() as session:
-            value = session.get(entity = AccountDefaults, ident = account_id)
-            models = self.catalog(account_id = account_id).models
-            first = models[0].id if models else ''
-            return value.config if value else {'prepare_model': first, 'reply_model': first}
+            return current_projection(
+                session = session,
+                account_id = account_id,
+                kind = SyncKind.DEFAULTS,
+                entity_id = account_id,
+                fallback = self.base_defaults(account_id = account_id),
+            )
+
+    def base_defaults(self, *, account_id: str) -> dict:
+        """未配置模型组合时，使用本账号可用目录中的首个模型。"""
+        models = self.catalog(account_id = account_id).models
+        first = models[0].id if models else ''
+        return projection_value(
+            kind = SyncKind.DEFAULTS,
+            payload = {'id': account_id, 'prepare_model': first, 'reply_model': first},
+            seq = 0,
+        )
 
     def save_defaults(self, *, account_id: str, prepare_model: str, reply_model: str) -> dict:
         self.validate_config(
@@ -119,14 +135,13 @@ class Characters:
         config = {'prepare_model': prepare_model, 'reply_model': reply_model}
         with self.database.session(write = True) as session:
             session.merge(instance = AccountDefaults(account_id = account_id, config = config))
-            emit(
+            return emit(
                 session = session,
                 account_id = account_id,
                 kind = 'defaults.upsert',
                 entity_id = account_id,
                 payload = config | {'id': account_id},
             )
-        return config
 
     def list_roles(self, *, account_id: str) -> list[dict]:
         with self.database.session() as session:
@@ -154,7 +169,7 @@ class Characters:
             if existing is not None:
                 if existing.account_id != account_id:
                     raise AccountError(message = '角色标识已使用', status = 409)
-                return role_payload(session = session, role = existing)
+                return self._confirmed_role(session = session, role = existing)
             if session.get(entity = Account, ident = role_id) is not None:
                 raise AccountError(message = '角色标识已使用', status = 409)
             self.validate_config(account_id = account_id, config = value.config)
@@ -180,16 +195,7 @@ class Characters:
                     id = conversation_id, account_id = account_id, kind = ConversationKind.PRIVATE, role_id = role_id,
                 )
             )
-            result = role_payload(session = session, role = role)
-            emit(
-                session = session,
-                account_id = account_id,
-                kind = 'role.upsert',
-                entity_id = role_id,
-                payload = result,
-            )
-            self.chat.emit_conversation(session = session, conversation_id = conversation_id)
-            return result
+            return self._publish_change(session = session, role = role)
 
     def update(self, *, account_id: str, role_id: str, value: RolePatch) -> dict:
         """替换本次编辑的字段，其余字段沿用事务内的当前值。"""
@@ -206,7 +212,7 @@ class Characters:
                     raise AccountError(message = '角色配置已更新，请重新打开后再编辑', status = 409)
                 changes[key] = edit.value
             if not changes:
-                return role_payload(session = session, role = role)
+                return self._confirmed_role(session = session, role = role)
             try:
                 config = RoleConfig.model_validate(role.config | changes)
             except ValidationError as error:
@@ -233,21 +239,28 @@ class Characters:
             if role.state == 'revoked':
                 raise AccountError(message = '该账号已注销', status = 410)
             if role.remark == value.remark:
-                return role_payload(session = session, role = role)
+                return self._confirmed_role(session = session, role = role)
             if role.remark != value.before:
                 raise AccountError(message = '备注已更新，请重新打开后再编辑', status = 409)
             role.remark = value.remark
             return self._publish_change(session = session, role = role)
 
-    def _publish_change(self, *, session: Session, role: Role) -> dict:
-        result = role_payload(session = session, role = role)
-        emit(
+    def _confirmed_role(self, *, session: Session, role: Role) -> dict:
+        return current_projection(
+            session = session, account_id = role.account_id, kind = SyncKind.ROLE, entity_id = role.id,
+        )
+
+    def _emit_role(self, *, session: Session, role: Role) -> dict:
+        return emit(
             session = session,
             account_id = role.account_id,
             kind = 'role.upsert',
             entity_id = role.id,
-            payload = result,
+            payload = role_payload(session = session, role = role),
         )
+
+    def _publish_change(self, *, session: Session, role: Role) -> dict:
+        result = self._emit_role(session = session, role = role)
         self.chat.emit_conversation(session = session, conversation_id = role.conversation_id)
         return result
 
@@ -273,15 +286,7 @@ class Characters:
                     remove_revoked(session = session, role = role)
                     if self.shared:
                         self.shared.role_changed(session = session, role = role)
-            result = role_payload(session = session, role = role)
-            emit(
-                session = session,
-                account_id = account_id,
-                kind = 'role.upsert',
-                entity_id = role_id,
-                payload = result,
-            )
-            return result
+            return self._emit_role(session = session, role = role)
 
     def request_revocation(self, *, account_id: str, role_id: str) -> dict:
         token = str(uuid4())
@@ -323,7 +328,12 @@ class Characters:
                 if existing is not None:
                     if existing.account_id != account_id:
                         raise AccountError(message = '预设标识已使用', status = 409)
-                    return {'id': existing.id, 'config': existing.config}
+                    return current_projection(
+                        session = session, account_id = account_id, kind = SyncKind.PRESET, entity_id = existing.id,
+                    )
+                marker = self._preset_marker(session = session, account_id = account_id, preset_id = create_id)
+                if marker is not None:
+                    raise AccountError(message = '该预设已删除', status = 409)
             self.validate_config(account_id = account_id, config = config)
             if preset_id is None:
                 preset = RolePreset(
@@ -343,17 +353,20 @@ class Characters:
                     raise AccountError(message = '预设不存在', status = 404)
                 preset.config = config.model_dump()
                 preset.updated_at = now_text()
-            result = {'id': preset.id, 'config': preset.config}
-            emit(
+            return emit(
                 session = session,
                 account_id = account_id,
                 kind = 'preset.upsert',
                 entity_id = preset.id,
-                payload = result,
+                payload = {'id': preset.id, 'config': preset.config},
             )
-            return result
 
-    def delete_preset(self, *, account_id: str, preset_id: str) -> None:
+    def _preset_marker(self, *, session: Session, account_id: str, preset_id: str) -> SyncProjection | None:
+        marker = session.get(entity = SyncProjection, ident = (account_id, SyncKind.PRESET.family, preset_id))
+        return marker if marker is not None and marker.kind == SyncKind.PRESET_DELETED else None
+
+    def delete_preset(self, *, account_id: str, preset_id: str) -> dict:
+        """重复删除返回已提交的删除版本。"""
         with self.database.session(write = True) as session:
             preset = session.scalar(
                 statement = select(RolePreset).where(
@@ -361,9 +374,12 @@ class Characters:
                 )
             )
             if preset is None:
-                raise AccountError(message = '预设不存在', status = 404)
+                marker = self._preset_marker(session = session, account_id = account_id, preset_id = preset_id)
+                if marker is None:
+                    raise AccountError(message = '预设不存在', status = 404)
+                return projection_value(kind = SyncKind.PRESET_DELETED, payload = marker.payload, seq = marker.seq)
             session.delete(instance = preset)
-            emit(
+            return emit(
                 session = session,
                 account_id = account_id,
                 kind = 'preset.deleted',

@@ -439,14 +439,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     else "/v1/roles" + (roleId?.let { "/$it" } ?: "")
                 val body = if (isPreset) JSONObject(config.toString())
                     else JSONObject().put("config", config).apply { if (roleId == null) put("remark", remark) }
-                result = if (roleId != null || presetId != null) {
-                    chats.command(path = path, method = if (roleId != null) "PATCH" else "PUT", body = body)
+                if (roleId == null && presetId == null) body.put("id", requestId)
+                result = if (isPreset) {
+                    chats.presetCommand(path, if (presetId == null) "POST" else "PUT", body)
                 } else {
-                    chats.create(
-                        path = path,
-                        kind = if (isPreset) "preset" else "role",
-                        body = body.put("id", requestId),
-                    )
+                    chats.roleCommand(path, if (roleId == null) "POST" else "PATCH", body)
                 }
             },
             completed = { saved(result.getString("id")) },
@@ -455,13 +452,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun roleRemark(roleId: String, before: String, value: String, saved: () -> Unit) =
         action(block = {
-            chats.command("/v1/roles/$roleId/remark", "PATCH", JSONObject().put("before", before).put("remark", value))
+            chats.roleCommand("/v1/roles/$roleId/remark", "PATCH", JSONObject().put("before", before).put("remark", value))
         }, completed = saved)
 
     fun contact(roleId: String, active: Boolean) =
         action(
             block = {
-                chats.command(
+                chats.roleCommand(
                     "/v1/roles/$roleId/contact",
                     "PUT",
                     JSONObject().put("state", if (active) "active" else "inactive"),
@@ -482,7 +479,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun revoke(roleId: String, token: String) =
         action(
             block = {
-                chats.command(
+                chats.roleCommand(
                     "/v1/roles/$roleId/revoke",
                     "POST",
                     JSONObject().put("confirmation_id", token),
@@ -490,23 +487,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
         )
 
-    fun deletePreset(id: String) = action(block = { chats.command("/v1/presets/$id", "DELETE") })
+    fun deletePreset(id: String) = action(block = { chats.deletePreset(id) })
 
     fun defaults(prepare: String, reply: String, saved: () -> Unit) =
         action(
             block = {
-                chats.command(
-                    "/v1/defaults",
-                    "PUT",
-                    JSONObject().put("prepare_model", prepare).put("reply_model", reply),
-                )
+                chats.saveDefaults(JSONObject().put("prepare_model", prepare).put("reply_model", reply))
             },
             completed = saved,
         )
 
     fun activityLimits(value: JSONObject, saved: () -> Unit) =
         action(
-            block = { chats.command("/v1/activity-limits", "PUT", value) },
+            block = { chats.saveActivityLimits(value) },
             completed = saved,
         )
 

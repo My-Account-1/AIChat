@@ -7,7 +7,8 @@ from sqlalchemy import select, union_all, update
 from sqlalchemy.orm import Session
 
 from aichat.config import ActivityOptions, SceneLimits
-from aichat.modules.sync import emit
+from aichat.contract import SyncKind
+from aichat.modules.sync import current_projection, emit, projection_value
 from aichat.storage.activity import ActivityLimits, RetrievalCall
 from aichat.storage.database import Database
 from aichat.storage.media import MediaCall
@@ -27,7 +28,21 @@ class ActivityBilling:
 
     def get(self, *, account_id: str) -> dict:
         with self.database.session() as session:
-            return self.limits(session = session, account_id = account_id).model_dump(mode = 'json')
+            return current_projection(
+                session = session,
+                account_id = account_id,
+                kind = SyncKind.ACTIVITY_LIMITS,
+                entity_id = account_id,
+                fallback = self.base_limits(account_id = account_id),
+            )
+
+    def base_limits(self, *, account_id: str) -> dict:
+        """未配置账号额度时，使用部署配置中的场景额度。"""
+        return projection_value(
+            kind = SyncKind.ACTIVITY_LIMITS,
+            payload = self.options.limits.model_dump(mode = 'json') | {'id': account_id},
+            seq = 0,
+        )
 
     def save(self, *, account_id: str, limits: SceneLimits) -> dict:
         value = limits.model_dump(mode = 'json')
@@ -36,14 +51,13 @@ class ActivityBilling:
             session.execute(statement = update(ReplyTask).where(
                 ReplyTask.account_id == account_id, ReplyTask.status == 'queued',
             ).values(claim_after = 0))
-            emit(
+            return emit(
                 session = session,
                 account_id = account_id,
                 kind = 'activity_limits.upsert',
                 entity_id = account_id,
                 payload = value | {'id': account_id},
             )
-        return value
 
     def _charges(self, *, session: Session, account_id: str, scene: str, since: float):
         cutoff = datetime.fromtimestamp(since, tz = UTC).isoformat()

@@ -191,7 +191,11 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         } else {
             entity(session, kind.entity, id)
         }
-        if (!replace && value.getLong("projection_seq") <= (current?.optLong("projection_seq") ?: 0L)) return
+        if (!replace && current != null) {
+            val version = value.getLong("projection_seq")
+            val previous = current.optLong("projection_seq")
+            if (version < previous || (version == previous && (version > 0 || current.toString() == value.toString()))) return
+        }
         if (isProfile) {
             ensureAccount(session)
             writableDatabase.update(
@@ -281,9 +285,11 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             )
             .use {
                 while (it.moveToNext()) {
-                    result.add(
-                        EntityChange(it.getString(0), it.getString(1), it.getString(2)?.let(::JSONObject))
-                    )
+                    val kind = it.getString(0)
+                    val value = it.getString(2)?.let(::JSONObject)
+                    result.add(EntityChange(kind, it.getString(1), value?.takeUnless {
+                        kind == SyncKind.Preset.entity && it.optBoolean("deleted")
+                    }))
                 }
             }
         return result
@@ -641,11 +647,14 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             val account = arrayOf(session.serverId, session.accountId)
             val rewind = replace && page.cursor < cursor(session)
             if (replace) {
-                val retained = if (rewind) "'defaults', 'activity_limits'" else
-                    "'defaults', 'activity_limits', 'message', 'chat_window'"
-                db.delete("entities", "server_id = ? AND account_id = ? AND kind NOT IN ($retained)", account)
+                val retained = if (rewind) "" else " AND kind NOT IN ('message', 'chat_window')"
+                db.delete("entities", "server_id = ? AND account_id = ?$retained", account)
                 db.execSQL("UPDATE accounts SET snapshot = snapshot + 1 WHERE server_id = ? AND account_id = ?", account)
                 if (rewind) restageOutboxMedia(session)
+                page.baseSettings?.let {
+                    saveConfirmedProjection(session, SyncKind.Defaults, JSONObject(it.defaults.toString()))
+                    saveConfirmedProjection(session, SyncKind.ActivityLimits, JSONObject(it.activityLimits.toString()))
+                }
             }
             val appliedThrough = if (replace) 0 else cursor(session)
             val timelineEpoch = snapshotVersion(session)
@@ -653,24 +662,24 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             for (event in page.events) {
                 if (event.seq <= appliedThrough) continue
                 val kind = event.kind
-                when (kind) {
-                    SyncKind.Profile, SyncKind.Group -> saveConfirmedProjection(
+                when {
+                    "projection_seq" in event.payload -> saveConfirmedProjection(
                         session = session,
                         kind = kind,
                         value = JSONObject(event.payload.toString()),
                         replace = rewind,
                     )
-                    SyncKind.PresetDeleted, SyncKind.MomentHidden, SyncKind.ConversationHidden ->
+                    kind == SyncKind.MomentHidden || kind == SyncKind.ConversationHidden ->
                         saveEntity(
                             session = session,
                             kind = kind.entity,
                             id = event.id,
                             value = null,
                         )
-                    SyncKind.Contact, SyncKind.SharedGroup -> applyRevisionedEntity(
+                    kind == SyncKind.Contact || kind == SyncKind.SharedGroup -> applyRevisionedEntity(
                         session, kind.entity, JSONObject(event.payload.toString()),
                     )
-                    SyncKind.Message -> {
+                    kind == SyncKind.Message -> {
                         val message = JSONObject(event.payload.toString())
                         if (message.has("delivery_membership_id")) {
                             message.put("sync_snapshot", timelineEpoch)
@@ -681,9 +690,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                         clearOutbox(session, event.id)
                         timelines.add(message.getString("conversation_id"))
                     }
-                    SyncKind.Role, SyncKind.Conversation, SyncKind.Sticker,
-                    SyncKind.Preset, SyncKind.Moment, SyncKind.Memory,
-                    SyncKind.ActivityLimits, SyncKind.Defaults -> {
+                    else -> {
                         saveEntity(
                             session,
                             kind.entity,

@@ -16,15 +16,24 @@ from aichat.storage.tables import Conversation, Message, SyncEvent, SyncFloor, S
 
 def projection_value(*, kind: SyncKind, payload: dict, seq: int) -> dict:
     """需要立即落地的资料回执与同步正文使用同一个版本。"""
-    if kind in (SyncKind.PROFILE, SyncKind.GROUP):
+    if kind == SyncKind.PRESET_DELETED:
+        return payload | {'projection_seq': seq, 'deleted': True}
+    if kind in (
+        SyncKind.PROFILE, SyncKind.GROUP, SyncKind.ROLE, SyncKind.PRESET,
+        SyncKind.ACTIVITY_LIMITS, SyncKind.DEFAULTS,
+    ):
         return payload | {'projection_seq': seq}
     return payload
 
 
-def current_projection(*, session: Session, account_id: str, kind: SyncKind, entity_id: str) -> dict:
+def current_projection(
+    *, session: Session, account_id: str, kind: SyncKind, entity_id: str, fallback: dict | None = None,
+) -> dict:
     """登录和幂等重试读取已提交的资料及其实际版本。"""
     value = session.get(entity = SyncProjection, ident = (account_id, kind.family, entity_id))
-    return projection_value(kind = kind, payload = value.payload, seq = value.seq)
+    if value is None and fallback is not None:
+        return projection_value(kind = kind, payload = fallback, seq = 0)
+    return projection_value(kind = SyncKind(value.kind), payload = value.payload, seq = value.seq)
 
 
 def emit(*, session: Session, account_id: str, kind: str, entity_id: str, payload: dict) -> dict:

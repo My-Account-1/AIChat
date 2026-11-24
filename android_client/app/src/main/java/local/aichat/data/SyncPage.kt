@@ -17,6 +17,7 @@ internal data class SyncPage(
     val cursor: Long,
     @SerialName("has_more") val hasMore: Boolean,
     @SerialName("recent_unread") val recentUnread: List<RecoveredMessage> = emptyList(),
+    @SerialName("base_settings") val baseSettings: BaseSettings? = null,
 ) {
     companion object {
         fun from(value: JSONObject): SyncPage = try {
@@ -26,6 +27,13 @@ internal data class SyncPage(
         }
     }
 }
+
+/** 快照重建时用部署默认值填补未显式保存的设置。 */
+@Serializable
+internal data class BaseSettings(
+    val defaults: JsonObject,
+    @SerialName("activity_limits") val activityLimits: JsonObject,
+)
 
 @Serializable
 internal data class RecoveredMessage(

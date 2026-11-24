@@ -297,7 +297,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         path: String,
         method: String,
         kind: SyncKind,
-        body: JSONObject,
+        body: JSONObject? = null,
         expected: Session = current(),
     ): JSONObject {
         val result = projectionCommand(
