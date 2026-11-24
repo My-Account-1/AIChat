@@ -9,7 +9,10 @@ import local.aichat.app.AppViewModel
 import local.aichat.data.ApiException
 import local.aichat.data.ChatMessage
 import local.aichat.data.HistoryAccess
+import local.aichat.data.HistoryChanged
 import local.aichat.data.MessageWindow
+import local.aichat.data.RequestDisposition
+import local.aichat.data.requestDisposition
 
 internal data class ChatPaging(
     val messages: List<ChatMessage>,
@@ -59,6 +62,7 @@ private fun ConversationWindow(
     var window by remember { mutableStateOf<MessageWindow?>(null) }
     var loaded by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
+    var usingCache by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var failedEpoch by remember { mutableLongStateOf(-1) }
     val connection by rememberUpdatedState(state.connection)
@@ -72,28 +76,45 @@ private fun ConversationWindow(
     fun showCached(cached: MessageWindow) {
         window = cached
         loaded = true
-        failed = if (cached.confirmed) Load.Newer else Load.Initial
+        usingCache = true
+        failed = Load.Initial
         error = "已显示本机记录"
     }
 
+    /** 按本次翻页方向选择本机窗口，连续性由历史模块判断。 */
+    suspend fun cached(direction: Load, current: MessageWindow?): MessageWindow? =
+        when (direction) {
+            Load.Initial ->
+                if (usingCache && current != null) current
+                else model.cachedChatHead(target.id, historyScope, restoreId)?.takeIf { page ->
+                    restoreId == null || page.messages.any { it.id == restoreId }
+                }
+            Load.Older -> current?.messages?.firstOrNull()?.seq?.let {
+                model.cachedChatNeighbor(target.id, historyScope, it, newer = false)
+            }
+            Load.Newer -> current?.messages?.lastOrNull()?.seq?.let {
+                model.cachedChatNeighbor(target.id, historyScope, it, newer = true)
+            }
+        }
+
     suspend fun read(direction: Load) {
         if (loading) return
+        val current = window
+        loading = true
         if (!connection.httpReady) {
-            val cached = when (direction) {
-                Load.Initial -> model.cachedChatHead(target.id, historyScope, restoreId)
-                Load.Older -> cachedOlder
-                Load.Newer -> cachedNewer
+            try {
+                cached(direction, current)?.let(::showCached)
+            } finally {
+                loading = false
             }
-            if (cached != null) showCached(cached)
             return
         }
-        loading = true
         error = null
-        val current = window
         val verifyWindow = current?.confirmed == false
         val load = if (verifyWindow) Load.Initial else direction
-        val initial = if (verifyWindow && (loaded || restoreId == null)) {
-            savedId?.takeIf { id -> current.messages.any { it.id == id } } ?: current.messages.last().id
+        val reviewingCache = load == Load.Initial && (usingCache || verifyWindow)
+        val initial = if (reviewingCache && current != null && (loaded || restoreId == null)) {
+            savedId?.takeIf { id -> current.messages.any { it.id == id } } ?: current.messages.lastOrNull()?.id
         } else restoreId
         val epoch = connection.httpEpoch
         try {
@@ -113,13 +134,21 @@ private fun ConversationWindow(
                 else -> current.extend(result, towardNewer = load == Load.Newer)
             }
             loaded = true
+            usingCache = false
         } catch (failure: IOException) {
             failed = direction
             failedEpoch = epoch
-            error = when {
-                failure is ApiException -> failure.message
-                current != null -> "已显示本机记录"
-                else -> "聊天记录加载失败"
+            val fallback = if (failure !is HistoryChanged && failure.requestDisposition() == RequestDisposition.Retry) {
+                cached(direction, current)
+            } else null
+            if (fallback != null) {
+                showCached(fallback)
+            } else {
+                error = when {
+                    failure is ApiException || failure is HistoryChanged -> failure.message
+                    current != null -> "已显示本机记录"
+                    else -> "聊天记录加载失败"
+                }
             }
         } finally {
             loading = false
@@ -143,14 +172,10 @@ private fun ConversationWindow(
     }
 
     val current = window
-    LaunchedEffect(state.connected, current?.messages?.firstOrNull()?.seq, current?.messages?.lastOrNull()?.seq) {
-        if (!state.connected) {
-            cachedOlder = current?.messages?.firstOrNull()?.seq?.let {
-                model.cachedChatNeighbor(target.id, historyScope, it, newer = false)
-            }
-            cachedNewer = current?.messages?.lastOrNull()?.seq?.let {
-                model.cachedChatNeighbor(target.id, historyScope, it, newer = true)
-            }
+    LaunchedEffect(state.connected, usingCache, current?.messages?.firstOrNull()?.seq, current?.messages?.lastOrNull()?.seq) {
+        if (!state.connected || usingCache) {
+            cachedOlder = cached(Load.Older, current)
+            cachedNewer = cached(Load.Newer, current)
             cachedLatest = model.cachedChatHead(target.id, historyScope, anchor = null)
         }
     }
@@ -183,7 +208,7 @@ private fun ConversationWindow(
         memberProfile = memberProfile,
         paging = ChatPaging(
             messages = rows,
-            older = if (state.connected) current?.older == true else cachedOlder != null,
+            older = if (state.connected && !usingCache) current?.older == true else cachedOlder != null,
             newer = current != null && newer,
             canLoadNewer = state.connected || cachedNewer != null,
             canOpenLatest = state.connected || cachedLatest?.messages?.lastOrNull()?.seq?.let { it > loadedTail } == true,

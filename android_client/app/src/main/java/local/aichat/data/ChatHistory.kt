@@ -38,6 +38,9 @@ data class MessageWindow(
 
 data class MessageSearch(val messages: List<ChatMessage>, val nextBefore: Long?)
 
+/** 会话范围在请求期间变化，页面应等待新的投影。 */
+internal class HistoryChanged : IOException("会话历史已更新，请重新加载")
+
 private fun JSONObject.historyMessages(): List<ChatMessage> {
     val rows = getJSONArray("messages")
     return (0 until rows.length()).map { ChatMessage.from(rows.getJSONObject(it)) }
@@ -170,7 +173,7 @@ internal class ChatHistory(private val accounts: AccountRepository) {
         val result = MessageWindow.from(value)
         accounts.commit(session) {
             if (accounts.local.snapshotVersion(session) != snapshot || accounts.local.historyScope(session, id) != access) {
-                throw IOException("会话历史已更新，请重新加载")
+                throw HistoryChanged()
             }
             val head = position.isEmpty()
             val key = position.ifEmpty { "head" }
