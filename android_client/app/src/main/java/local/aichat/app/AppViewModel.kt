@@ -91,6 +91,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val readReceipts = ReadReceipts(
         scope = viewModelScope,
         accounts = accounts,
+        history = history,
         connection = connection,
         access = { id -> mutable.value.chat.historyAccess[id] },
         refresh = ::refresh,
@@ -638,7 +639,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun markRead(conversationId: String, message: ChatMessage) = readReceipts.submit(conversationId, message)
+    internal fun markRead(scope: HistoryReadScope, conversationId: String, message: ChatMessage) =
+        readReceipts.submit(scope, conversationId, message)
 
     fun retryReply(conversationId: String, roleId: String, failureId: String) = action(block = {
         val session = accounts.current()

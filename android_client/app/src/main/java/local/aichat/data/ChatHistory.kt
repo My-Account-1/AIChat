@@ -81,6 +81,21 @@ internal class ChatHistory(
         if (current != scope.ranges || (id != null && id !in current)) throw HistoryChanged()
     }
 
+    /** 只有当前历史窗口能为首次已读投递取得数据基线。 */
+    fun readReceiptScope(scope: HistoryReadScope, id: String): ProjectionScope =
+        accounts.commit(scope.account.session) {
+            read(scope, id) { session -> accounts.projectionScope(session) }
+        }
+
+    /** 已读回执在投递基线内合入时，仍须对应当前可读范围。 */
+    fun confirmRead(scope: HistoryReadScope, id: String, receipt: JSONObject): Unit = local.readProjection {
+        val session = scope.account.session
+        val range = scope.ranges.getValue(id)
+        if (projection.read(session).historyAccess[id] == range && range.allows(receipt.getLong("read_seq"))) {
+            local.confirmRead(session, receipt, range.generation)
+        }
+    }
+
     suspend fun cachedSearch(
         scope: HistoryReadScope, id: String?, query: String, before: Long?,
     ): MessageSearch {

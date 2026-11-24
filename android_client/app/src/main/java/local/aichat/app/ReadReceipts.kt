@@ -9,8 +9,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import local.aichat.data.AccountRepository
 import local.aichat.data.ApiException
+import local.aichat.data.ChatHistory
 import local.aichat.data.ChatMessage
 import local.aichat.data.HistoryAccess
+import local.aichat.data.HistoryChanged
+import local.aichat.data.HistoryReadScope
 import local.aichat.data.ProjectionChanged
 import local.aichat.data.ProjectionScope
 import local.aichat.data.RequestDisposition
@@ -21,19 +24,20 @@ import org.json.JSONObject
 internal class ReadReceipts(
     private val scope: CoroutineScope,
     private val accounts: AccountRepository,
+    private val history: ChatHistory,
     private val connection: ConnectionCoordinator,
     private val access: (String) -> HistoryAccess?,
     private val refresh: suspend () -> Unit,
 ) {
-    private data class Target(val projection: ProjectionScope, val id: String, val history: HistoryAccess)
+    private data class Target(val read: HistoryReadScope, val id: String) {
+        val range get() = read.ranges.getValue(id)
+    }
     private data class Position(val id: String, val seq: Long)
     private class Pending(var position: Position)
     private val pending = mutableMapOf<Target, Pending>()
 
-    fun submit(id: String, message: ChatMessage) {
-        val session = accounts.session ?: return
-        val history = access(id) ?: return
-        val target = Target(accounts.projectionScope(session), id, history)
+    fun submit(read: HistoryReadScope, id: String, message: ChatMessage) {
+        val target = Target(read, id)
         val position = Position(message.id, message.seq)
         pending[target]?.let {
             if (position.seq >= it.position.seq) it.position = position
@@ -51,28 +55,30 @@ internal class ReadReceipts(
     }
 
     private suspend fun deliver(target: Target, request: Pending) {
-        val session = target.projection.session
+        val session = target.read.account.session
+        var projection: ProjectionScope? = null
         var failures = 0
-        while (accounts.session === session && access(target.id) == target.history) {
+        while (accounts.session === session && access(target.id) == target.range) {
             connection.state.first { it.httpReady || accounts.session !== session }
-            if (accounts.session !== session || access(target.id) != target.history) return
+            if (accounts.session !== session || access(target.id) != target.range) return
             val position = request.position
             try {
                 withContext(Dispatchers.IO) {
+                    val baseline = projection ?: history.readReceiptScope(target.read, target.id).also { projection = it }
                     accounts.projectionCommand(
-                        scope = target.projection,
+                        scope = baseline,
                         path = "/v1/conversations/" + target.id + "/read",
                         method = "PUT",
                         body = JSONObject().put("message_id", position.id)
-                            .put("membership_id", target.history.generation ?: JSONObject.NULL),
-                    ) { accounts.local.confirmRead(session, it, target.history.generation) }
+                            .put("membership_id", target.range.generation ?: JSONObject.NULL),
+                    ) { history.confirmRead(target.read, target.id, it) }
                     accounts.pullAfterWrite(session)
                 }
                 refresh()
                 if (position == request.position) return
                 failures = 0
             } catch (error: IOException) {
-                if (error is ProjectionChanged) return
+                if (error is HistoryChanged || error is ProjectionChanged) return
                 if (error is ApiException && error.code == "read_position_changed") {
                     withContext(Dispatchers.IO) { accounts.pullAfterWrite(session) }
                     refresh()

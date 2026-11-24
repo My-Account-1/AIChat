@@ -370,7 +370,7 @@ internal fun ConversationPage(
     LaunchedEffect(latestMessage?.id, bottomVisible, pendingAnchor, summary?.readSeq, state.connected, paging.canReadToTail) {
         if (state.connected && paging.canReadToTail && bottomVisible && !pendingAnchor &&
             latestMessage != null && latest > (summary?.readSeq ?: 0)
-        ) model.markRead(conversationId, latestMessage)
+        ) paging.markRead(latestMessage)
     }
     Header(
         title = target.title,
@@ -553,7 +553,7 @@ internal fun ConversationPage(
                     Text("回到最新")
                 }
             } else {
-                TextButton(onClick = { latestMessage?.let { model.markRead(conversationId, it) } }) {
+                TextButton(onClick = { latestMessage?.let(paging.markRead) }) {
                     val unread = summary?.unread ?: 0
                     Text(
                         if (unread > 0) "标记 ${unread} 条为已读" else "标为已读",
