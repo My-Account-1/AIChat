@@ -81,7 +81,6 @@ internal class MomentsRepository(
         accounts.projectionCommand(scope = scope, path = path, method = method, body = body) {
             accounts.local.saveConfirmedProjection(scope.session, SyncKind.Moment, projection(it))
         }
-        accounts.pullAfterWrite(scope.session)
     }
 
     suspend fun publish(
