@@ -105,8 +105,9 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
                             val wait = (backoff[conversation]?.until ?: 0) - SystemClock.elapsedRealtime()
                             if (wait > 0) delay(wait)
                             val attempted = workers.withPermit {
+                                val scope = accounts.projectionScope(session)
                                 val head = local.nextPending(session, conversation) ?: return@withPermit false
-                                send(session, conversation, head)
+                                send(scope, conversation, head)
                                 true
                             }
                             if (!attempted) break
@@ -125,7 +126,8 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
         }
     }
 
-    private suspend fun send(session: Session, conversation: String, message: ChatMessage) {
+    private suspend fun send(scope: ProjectionScope, conversation: String, message: ChatMessage) {
+        val session = scope.session
         val previous = backoff[conversation]
         var links = message.links
         try {
@@ -139,14 +141,14 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
                     // 缓存空间不足时仍可确认发送，打开附件时从服务器读取。
                 }
                 links = links.copy(asset = uploaded)
-                accounts.commit(session) { local.confirmUpload(session, message.id, links) }
+                accounts.commitProjection(scope) { local.confirmUpload(session, message.id, links) }
             }
             val body = links.applyTo(
                 JSONObject().put("id", message.id).put("text", message.text)
                     .put("membership_id", message.membershipId ?: JSONObject.NULL),
             )
             accounts.projectionCommand(
-                scope = accounts.projectionScope(session),
+                scope = scope,
                 path = "/v1/conversations/$conversation/messages",
                 method = "POST",
                 body = body,

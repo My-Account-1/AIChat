@@ -624,6 +624,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                     "'defaults', 'activity_limits', 'message', 'chat_window'"
                 db.delete("entities", "server_id = ? AND account_id = ? AND kind NOT IN ($retained)", account)
                 db.execSQL("UPDATE accounts SET snapshot = snapshot + 1 WHERE server_id = ? AND account_id = ?", account)
+                if (rewind) restageOutboxMedia(session)
             }
             val appliedThrough = if (replace) 0 else cursor(session)
             val timelineEpoch = snapshotVersion(session)
@@ -705,6 +706,23 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             return rewind
         } finally {
             db.endTransaction()
+        }
+    }
+
+    /** 回退前的上传确认随旧数据失效，待发送附件仍可使用本机副本。 */
+    private fun restageOutboxMedia(session: Session) {
+        for (message in outbox(session)) {
+            val asset = message.links.asset ?: continue
+            if (asset.id != message.id || asset.status == "staged") continue
+            val staged = asset.copy(status = "staged")
+            writableDatabase.update(
+                "outbox",
+                ContentValues().apply {
+                    put("links", message.links.copy(asset = staged).cached().toString())
+                },
+                "server_id = ? AND account_id = ? AND id = ?",
+                arrayOf(session.serverId, session.accountId, message.id),
+            )
         }
     }
 
