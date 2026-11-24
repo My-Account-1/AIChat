@@ -1,13 +1,54 @@
 package local.aichat.data
 
+import java.io.IOException
 import java.time.Instant
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** 一次记忆查询沿用页面的账号、数据快照和角色记忆修订。 */
+internal data class MemoryReadScope(
+    val account: AccountScope,
+    val snapshot: Long,
+    val roleId: String,
+    val revision: Long,
+)
+
+internal class MemoryChanged : IOException("记忆范围已变化，请重新加载")
+
 /** 记忆页按需读取原文和命中，消息同步保持原有游标。 */
 internal class MemoryRepository(private val accounts: AccountRepository) {
+    private val local = accounts.local
+
+    private fun requireScope(scope: MemoryReadScope) {
+        val session = scope.account.session
+        accounts.requireCurrent(session)
+        local.readProjection {
+            if (local.snapshotVersion(session) != scope.snapshot) throw ProjectionChanged()
+            val revision = local.entity(session, "memory", scope.roleId)?.getLong("revision") ?: 0
+            if (revision != scope.revision) throw MemoryChanged()
+        }
+        accounts.requireCurrent(session)
+    }
+
+    private suspend fun read(
+        scope: MemoryReadScope,
+        suffix: String,
+        method: String,
+        body: JSONObject? = null,
+    ): JSONObject {
+        requireScope(scope)
+        val reply = accounts.command(
+            session = scope.account.session,
+            path = "/v1/roles/${scope.roleId}/memory$suffix",
+            method = method,
+            body = body,
+        )
+        requireScope(scope)
+        return reply
+    }
+
     suspend fun page(
-        roleId: String,
+        scope: MemoryReadScope,
         query: String,
         keyword: Boolean,
         before: Long?,
@@ -16,8 +57,9 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
         end: Instant?,
     ): MemoryPageData {
         val result =
-            accounts.command(
-                path = "/v1/roles/$roleId/memory/search",
+            read(
+                scope = scope,
+                suffix = "/search",
                 method = "POST",
                 body =
                     JSONObject()
@@ -37,7 +79,10 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
             )
         }
         if (result.optBoolean("keyword_fallback") || result.optionalString("semantic_status") == "keyword_only") {
-            return page(roleId, query, true, before, conversationId, start, end).copy(
+            return page(
+                scope = scope, query = query, keyword = true, before = before,
+                conversationId = conversationId, start = start, end = end,
+            ).copy(
                 keywordFallback = true,
                 queryError = result.optionalString("query_error"),
             )
@@ -55,20 +100,17 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
         )
     }
 
-    suspend fun nearby(roleId: String, messageId: String, conversationId: String?): List<MemoryRecord> =
+    suspend fun nearby(scope: MemoryReadScope, messageId: String, conversationId: String?): List<MemoryRecord> =
         records(
-            accounts
-                .command(
-                    "/v1/roles/$roleId/memory/$messageId/nearby" +
-                        conversationId?.let { "?conversation_id=$it" }.orEmpty(),
-                    "GET",
-                )
-                .getJSONArray("records")
+            read(
+                scope = scope,
+                suffix = "/$messageId/nearby" + conversationId?.let { "?conversation_id=$it" }.orEmpty(),
+                method = "GET",
+            ).getJSONArray("records")
         )
 
-    suspend fun sources(roleId: String): List<MemorySource> {
-        val values =
-            accounts.command("/v1/roles/$roleId/memory/sources", "GET").getJSONArray("sources")
+    suspend fun sources(scope: MemoryReadScope): List<MemorySource> {
+        val values = read(scope = scope, suffix = "/sources", method = "GET").getJSONArray("sources")
         return (0 until values.length()).map { index ->
             val value = values.getJSONObject(index)
             MemorySource(
@@ -81,13 +123,15 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
         }
     }
 
-    suspend fun setAccess(roleId: String, sourceId: String, allowed: Boolean) {
-        val session = accounts.current()
+    suspend fun setAccess(scope: MemoryReadScope, sourceId: String, allowed: Boolean) {
+        val session = scope.account.session
+        requireScope(scope)
         accounts.command(
-            session = session, path = "/v1/roles/$roleId/memory/sources/$sourceId", method = "PUT",
+            session = session, path = "/v1/roles/${scope.roleId}/memory/sources/$sourceId", method = "PUT",
             body = JSONObject().put("cross_allowed", allowed),
         )
         accounts.pullAfterWrite(session)
+        accounts.requireCurrent(session)
     }
 
     private fun records(values: JSONArray): List<MemoryRecord> =

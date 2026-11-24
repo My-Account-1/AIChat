@@ -27,7 +27,7 @@ data class AppState(
     val initialized: Boolean = false,
     val signedIn: Boolean = false,
     val identityKey: String = "",
-    val historyAccount: HistoryAccount? = null,
+    val accountScope: AccountScope? = null,
     val profile: Profile? = null,
     val address: String = "",
     val busy: Boolean = false,
@@ -167,8 +167,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     initialized = true,
                     signedIn = session != null,
                     identityKey = identity,
-                    historyAccount = session?.let { selected ->
-                        it.historyAccount?.takeIf { previous -> previous.session === selected } ?: HistoryAccount(selected)
+                    accountScope = session?.let { selected ->
+                        it.accountScope?.takeIf { previous -> previous.session === selected } ?: AccountScope(selected)
                     },
                     profile = profile,
                     address = address,
@@ -852,8 +852,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun sharedAvatar(groupId: String, avatarId: String): String =
         withContext(Dispatchers.IO) { sharedGroups.avatar(groupId, avatarId) }
 
-    suspend fun memoryPage(
-        roleId: String,
+    internal suspend fun memoryPage(
+        scope: MemoryReadScope,
         query: String,
         keyword: Boolean,
         before: Long? = null,
@@ -863,7 +863,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ): MemoryPageData =
         withContext(Dispatchers.IO) {
             memory.page(
-                roleId = roleId,
+                scope = scope,
                 query = query,
                 keyword = keyword,
                 before = before,
@@ -873,20 +873,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-    suspend fun memoryNearby(
-        roleId: String,
+    internal suspend fun memoryNearby(
+        scope: MemoryReadScope,
         messageId: String,
         conversationId: String?,
     ): List<MemoryRecord> =
         withContext(Dispatchers.IO) {
-            memory.nearby(roleId = roleId, messageId = messageId, conversationId = conversationId)
+            memory.nearby(scope = scope, messageId = messageId, conversationId = conversationId)
         }
 
-    suspend fun memorySources(roleId: String): List<MemorySource> =
-        withContext(Dispatchers.IO) { memory.sources(roleId = roleId) }
+    internal suspend fun memorySources(scope: MemoryReadScope): List<MemorySource> =
+        withContext(Dispatchers.IO) { memory.sources(scope = scope) }
 
-    suspend fun setMemoryAccess(roleId: String, sourceId: String, allowed: Boolean) {
-        withContext(Dispatchers.IO) { memory.setAccess(roleId, sourceId, allowed) }
+    internal suspend fun setMemoryAccess(scope: MemoryReadScope, sourceId: String, allowed: Boolean) {
+        withContext(Dispatchers.IO) { memory.setAccess(scope = scope, sourceId = sourceId, allowed = allowed) }
         refresh()
     }
 

@@ -8,7 +8,6 @@ import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.data.ApiException
 import local.aichat.data.ChatMessage
-import local.aichat.data.HistoryAccess
 import local.aichat.data.HistoryChanged
 import local.aichat.data.HistoryReadScope
 import local.aichat.data.MessageWindow
@@ -44,11 +43,11 @@ internal fun PagedConversation(
     latest: () -> Unit, memberProfile: (String, String, Boolean) -> Unit = { _, _, _ -> },
 ) {
     val historyScope = state.chat.historyAccess[target.id] ?: return
-    val account = state.historyAccount ?: return
+    val account = state.accountScope ?: return
     val readScope = HistoryReadScope(account, state.chat.snapshotEpoch, mapOf(target.id to historyScope))
     key(readScope, target.id, anchor) {
         ConversationWindow(
-            state, target, model, anchor, back, info, search, locate, latest, memberProfile, historyScope, readScope,
+            state, target, model, anchor, back, info, search, locate, latest, memberProfile, readScope,
         )
     }
 }
@@ -57,9 +56,10 @@ internal fun PagedConversation(
 private fun ConversationWindow(
     state: AppState, target: ConversationTarget, model: AppViewModel, anchor: String?,
     back: () -> Unit, info: () -> Unit, search: () -> Unit, locate: (String) -> Unit,
-    latest: () -> Unit, memberProfile: (String, String, Boolean) -> Unit, historyScope: HistoryAccess,
+    latest: () -> Unit, memberProfile: (String, String, Boolean) -> Unit,
     readScope: HistoryReadScope,
 ) {
+    val historyScope = readScope.ranges.getValue(target.id)
     var savedId by rememberSaveable { mutableStateOf<String?>(null) }
     var savedOffset by rememberSaveable { mutableIntStateOf(0) }
     var positionCaptured by rememberSaveable { mutableStateOf(false) }

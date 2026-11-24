@@ -20,6 +20,7 @@ import local.aichat.feature.chat.ConversationTarget
 import local.aichat.feature.chat.PagedConversation
 import local.aichat.feature.contacts.*
 import local.aichat.data.ContactChange
+import local.aichat.data.MemoryReadScope
 import local.aichat.feature.groups.*
 import local.aichat.feature.memory.MemoryScreen
 import local.aichat.feature.memory.MemorySearchState
@@ -597,12 +598,17 @@ internal fun AppNavigation(
                                 val friend = state.chat.friends.first { it.id == page.roleId }
                                 MemoryScreen(
                                     friend = friend,
+                                    readScope = MemoryReadScope(
+                                        account = checkNotNull(state.accountScope),
+                                        snapshot = state.chat.snapshotEpoch,
+                                        roleId = friend.id,
+                                        revision = state.chat.memoryRevisions[friend.id] ?: 0,
+                                    ),
                                     anchorId = page.anchor,
                                     conversationId = page.source,
                                     model = model,
                                     connected = state.connected,
                                     searchState = memorySearches.getOrPut(entry.key, ::MemorySearchState),
-                                    revision = state.chat.memoryRevisions[friend.id] ?: 0,
                                     canOpenChat = page.source == null ||
                                         state.chat.sharedGroups.any { it.id == page.source } ||
                                         state.chat.groups.any { it.id == page.source && it.state != "dissolved" },

@@ -21,6 +21,9 @@ internal class ProjectionChanged : IOException("服务器数据已恢复，请�
 internal class ConnectionConfiguration(message: String) : IOException(message)
 internal class DeviceCredentialLost : IOException("本机登录凭据已失效，请重新登录")
 
+/** 页面使用账号实例保留发起操作时的登录身份。 */
+class AccountScope internal constructor(internal val session: Session)
+
 internal data class RequestFailure(val session: Session, val epoch: Long, val error: IOException)
 /** 在同一个登录会话内区分恢复前后的数据。 */
 internal data class ProjectionScope(val session: Session, val baseline: Long)

@@ -25,6 +25,7 @@ import kotlinx.coroutines.launch
 import local.aichat.app.AppViewModel
 import local.aichat.data.ApiException
 import local.aichat.data.Friend
+import local.aichat.data.MemoryReadScope
 import local.aichat.data.MemoryRecord
 import local.aichat.data.MemorySource
 import local.aichat.ui.Header
@@ -34,13 +35,12 @@ import local.aichat.ui.SwitchRow
 import local.aichat.ui.messageTime
 
 internal data class MemoryQuery(
-    val role: String,
+    val scope: MemoryReadScope,
     val source: String?,
     val term: String,
     val keyword: Boolean,
     val start: Long?,
     val end: Long?,
-    val revision: Long,
     val refresh: Int,
 )
 
@@ -73,12 +73,12 @@ internal class MemorySearchState {
 @Composable
 internal fun MemoryScreen(
     friend: Friend,
+    readScope: MemoryReadScope,
     anchorId: String?,
     conversationId: String?,
     model: AppViewModel,
     searchState: MemorySearchState,
     connected: Boolean,
-    revision: Long,
     canOpenChat: Boolean,
     back: () -> Unit,
     select: (String?) -> Unit,
@@ -93,9 +93,9 @@ internal fun MemoryScreen(
     var picker by rememberSaveable { mutableStateOf("") }
     var refresh by rememberSaveable { mutableIntStateOf(0) }
     var sourceRefresh by remember { mutableIntStateOf(0) }
-    val request = MemoryQuery(friend.id, conversationId, query, keyword, start, end, revision, refresh)
+    val request = MemoryQuery(readScope, conversationId, query, keyword, start, end, refresh)
     var result by remember(request, searchState) { searchState.resultsFor(request) }
-    var sources by remember(friend.id, revision) { mutableStateOf(emptyList<MemorySource>()) }
+    var sources by remember(readScope) { mutableStateOf(emptyList<MemorySource>()) }
     var sourceLoading by remember(friend.id) { mutableStateOf(true) }
     var sourceFailed by remember(friend.id) { mutableStateOf(false) }
     val scope = key(request, connected) {
@@ -113,7 +113,7 @@ internal fun MemoryScreen(
         try {
             val page =
                 model.memoryPage(
-                    roleId = request.role,
+                    scope = request.scope,
                     query = request.term,
                     keyword = request.keyword || (before != null && result.keywordFallback),
                     before = before,
@@ -144,7 +144,7 @@ internal fun MemoryScreen(
         refresh++
     }
 
-    LaunchedEffect(friend.id, connected, sourceRefresh, revision) {
+    LaunchedEffect(readScope, connected, sourceRefresh) {
         if (!connected) {
             sourceLoading = false
             sourceFailed = true
@@ -153,7 +153,7 @@ internal fun MemoryScreen(
         sourceLoading = true
         sourceFailed = false
         try {
-            sources = model.memorySources(friend.id)
+            sources = model.memorySources(scope = readScope)
         } catch (_: IOException) {
             sourceFailed = true
         } finally {
@@ -171,10 +171,9 @@ internal fun MemoryScreen(
         BackHandler { select(null) }
         NearbyPage(
             model = model,
-            roleId = friend.id,
+            readScope = readScope,
             anchorId = anchorId,
             conversationId = conversationId,
-            revision = revision,
             connected = connected,
             back = { select(null) },
             openChat = openChat.takeIf { canOpenChat },
@@ -228,7 +227,7 @@ internal fun MemoryScreen(
                 if (current != null) SwitchRow(
                     label = if (current.kind == "shared_chat") "允许在私聊和个人群中使用" else "允许在其他会话使用",
                     checked = current.crossAllowed,
-                    enabled = connected && savingSource == null,
+                    enabled = connected && !sourceLoading && savingSource == null,
                     modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
                     change = { allowed ->
                         if (savingSource == null) {
@@ -236,8 +235,8 @@ internal fun MemoryScreen(
                             accessError = null
                             saves.launch {
                                 try {
-                                    model.setMemoryAccess(friend.id, current.id, allowed)
-                                    sources = sources.map { if (it.id == current.id) it.copy(crossAllowed = allowed) else it }
+                                    model.setMemoryAccess(scope = readScope, sourceId = current.id, allowed = allowed)
+                                    sourceRefresh++
                                 } catch (error: IOException) {
                                     accessError = (error as? ApiException)?.message ?: "记忆权限保存失败"
                                 } finally {
@@ -364,18 +363,17 @@ internal fun MemoryScreen(
 @Composable
 private fun NearbyPage(
     model: AppViewModel,
-    roleId: String,
+    readScope: MemoryReadScope,
     anchorId: String,
     conversationId: String?,
-    revision: Long,
     connected: Boolean,
     back: () -> Unit,
     openChat: (() -> Unit)?,
 ) {
-    var records by remember(anchorId, revision) { mutableStateOf(emptyList<MemoryRecord>()) }
-    var failed by remember(anchorId, revision) { mutableStateOf(false) }
+    var records by remember(readScope, anchorId) { mutableStateOf(emptyList<MemoryRecord>()) }
+    var failed by remember(readScope, anchorId) { mutableStateOf(false) }
     var retry by remember(anchorId) { mutableIntStateOf(0) }
-    LaunchedEffect(anchorId, retry, revision, connected) {
+    LaunchedEffect(readScope, anchorId, retry, connected) {
         if (!connected) {
             failed = true
             return@LaunchedEffect
@@ -384,7 +382,7 @@ private fun NearbyPage(
         try {
             records =
                 model.memoryNearby(
-                    roleId = roleId,
+                    scope = readScope,
                     messageId = anchorId,
                     conversationId = conversationId,
                 )

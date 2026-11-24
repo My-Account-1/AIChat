@@ -181,7 +181,7 @@ internal fun SearchPage(
     openHuman: (String) -> Unit,
     openChat: (id: String, anchor: String?) -> Unit,
 ) {
-    val account = state.historyAccount ?: return
+    val account = state.accountScope ?: return
     var query by rememberSaveable { mutableStateOf("") }
     val colors = MaterialTheme.colorScheme
     val focus = remember { FocusRequester() }

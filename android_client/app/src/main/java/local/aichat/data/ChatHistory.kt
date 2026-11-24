@@ -39,12 +39,9 @@ data class MessageWindow(
 
 data class MessageSearch(val messages: List<ChatMessage>, val nextBefore: Long?)
 
-/** 页面持有账号登录实例，切换账号后的读取使用新实例。 */
-class HistoryAccount internal constructor(internal val session: Session)
-
 /** 一次读取采用页面所见的快照和会话资格。 */
 internal data class HistoryReadScope(
-    val account: HistoryAccount,
+    val account: AccountScope,
     val snapshot: Long,
     val ranges: Map<String, HistoryAccess>,
 )
