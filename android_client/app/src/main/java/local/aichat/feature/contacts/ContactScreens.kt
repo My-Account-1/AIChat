@@ -18,8 +18,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.io.IOException
 import java.util.UUID
+import kotlinx.coroutines.isActive
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
+import local.aichat.data.AccountScope
 import local.aichat.data.ApiException
 import local.aichat.data.ContactAction
 import local.aichat.data.ContactChange
@@ -36,6 +38,9 @@ internal fun AddContactPage(find: () -> Unit, addRole: () -> Unit, back: () -> U
     SettingRow(title = "添加 AI 好友", click = addRole)
 }
 
+/** 同名查询可重新提交，结果和操作归属本次登录中的具体提交。 */
+private data class PersonQuery(val account: AccountScope, val username: String, val refresh: Int)
+
 @Composable
 internal fun FindPersonPage(
     state: AppState,
@@ -44,19 +49,28 @@ internal fun FindPersonPage(
     open: (String) -> Unit,
     initialAccount: String = "",
 ) {
+    val account = state.accountScope ?: return
     var username by rememberSaveable(initialAccount) { mutableStateOf(initialAccount) }
     var searched by rememberSaveable(initialAccount) { mutableStateOf(initialAccount) }
     var refresh by rememberSaveable { mutableIntStateOf(0) }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
-    val result by produceState<Result<ContactLookup>?>(null, searched, refresh) {
-        value = null
-        if (searched.isNotEmpty()) {
-            value = try {
-                Result.success(model.findPerson(searched))
+    val lifetime = rememberCoroutineScope()
+    val query = PersonQuery(account = account, username = searched, refresh = refresh)
+    var result by remember(query) { mutableStateOf<Result<ContactLookup>?>(null) }
+    fun isCurrentQuery() = lifetime.isActive && model.isCurrentAccount(query.account) &&
+        query.username == searched && query.refresh == refresh
+    fun useMatch(action: () -> Unit) {
+        if (isCurrentQuery() && query.username == username.trim()) action()
+    }
+    LaunchedEffect(query) {
+        if (query.username.isNotEmpty() && isCurrentQuery()) {
+            val match = try {
+                Result.success(model.findPerson(account = query.account, username = query.username))
             } catch (error: IOException) {
                 Result.failure(error)
             }
+            if (isCurrentQuery()) result = match
         }
     }
     Header(title = "按账号查找", back = back)
@@ -71,7 +85,7 @@ internal fun FindPersonPage(
                 refresh++
             }
         }
-        if (searched.isNotEmpty() && searched == username.trim()) {
+        if (query.username.isNotEmpty() && query.username == username.trim() && isCurrentQuery()) {
             val match = result
             if (match == null) LinearProgressIndicator(Modifier.fillMaxWidth())
             else match.fold(
@@ -83,19 +97,34 @@ internal fun FindPersonPage(
                         name = contact?.displayName ?: peer.nickname,
                         avatar = peer.avatar,
                         detail = peer.username,
-                        open = contact?.takeIf { it.visible }?.let { { open(it.id) } },
+                        open = contact?.takeIf { it.visible }?.let { { useMatch { open(it.id) } } },
                         trailing = {
                             when (contact.availableAction()) {
-                                ContactAction.Open -> TextButton(onClick = { open(peer.id) }) { Text("查看") }
+                                ContactAction.Open -> TextButton(onClick = { useMatch { open(peer.id) } }) { Text("查看") }
                                 ContactAction.Stopped -> Text("已停用", color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 ContactAction.Accept -> TextButton(
-                                    onClick = { model.acceptContact(checkNotNull(contact?.requestId)) },
+                                    onClick = {
+                                        useMatch {
+                                            model.acceptContact(
+                                                requestId = checkNotNull(contact?.requestId),
+                                                account = query.account,
+                                            )
+                                        }
+                                    },
                                     enabled = !state.busy,
                                 ) { Text("同意") }
                                 ContactAction.Pending -> Text("等待同意", color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 ContactAction.Add -> TextButton(
                                     onClick = {
-                                        model.requestContact(peer.id, requestId) { requestId = UUID.randomUUID().toString() }
+                                        useMatch {
+                                            model.requestContact(
+                                                peerId = peer.id,
+                                                requestId = requestId,
+                                                account = query.account,
+                                            ) {
+                                                requestId = UUID.randomUUID().toString()
+                                            }
+                                        }
                                     },
                                     enabled = !state.busy,
                                 ) { Text("添加好友") }

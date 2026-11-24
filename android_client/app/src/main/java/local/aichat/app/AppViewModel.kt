@@ -132,6 +132,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun identity(session: Session?) =
         session?.let { "${it.serverId}:${it.accountId}" }.orEmpty()
 
+    internal fun isCurrentAccount(account: AccountScope): Boolean =
+        accounts.session === account.session && mutable.value.accountScope === account
+
     private fun Map<String, ChatDraft>.withDraft(conversationId: String, draft: ChatDraft) =
         if (draft.isEmpty) this - conversationId else this + (conversationId to draft)
 
@@ -389,17 +392,29 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun avatar(load: () -> String) =
         action(block = { accounts.update(JSONObject().put("avatar", load())) })
 
-    suspend fun findPerson(username: String): ContactLookup {
-        val result = withContext(Dispatchers.IO) { chats.findPerson(username) }
+    internal suspend fun findPerson(account: AccountScope, username: String): ContactLookup {
+        val result = withContext(Dispatchers.IO) { chats.findPerson(username = username, session = account.session) }
         refresh()
         return result
     }
 
-    fun requestContact(peerId: String, requestId: String, saved: () -> Unit) =
-        action(block = { chats.requestContact(peerId, requestId) }, completed = saved)
+    fun requestContact(peerId: String, requestId: String, account: AccountScope? = null, saved: () -> Unit) {
+        val session = account?.session ?: accounts.session ?: return
+        action(
+            block = { chats.requestContact(peerId = peerId, requestId = requestId, session = session) },
+            completed = saved,
+            expected = session,
+        )
+    }
 
-    fun acceptContact(requestId: String, saved: () -> Unit = {}) =
-        action(block = { chats.acceptContact(requestId) }, completed = saved)
+    fun acceptContact(requestId: String, account: AccountScope? = null, saved: () -> Unit = {}) {
+        val session = account?.session ?: accounts.session ?: return
+        action(
+            block = { chats.acceptContact(requestId = requestId, session = session) },
+            completed = saved,
+            expected = session,
+        )
+    }
 
     fun changeContact(
         contact: HumanContact,

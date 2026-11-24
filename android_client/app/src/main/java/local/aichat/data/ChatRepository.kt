@@ -41,9 +41,8 @@ class ChatRepository(private val accounts: AccountRepository) {
     suspend fun saveActivityLimits(body: JSONObject) =
         accounts.writeConfirmed(path = "/v1/activity-limits", method = "PUT", kind = SyncKind.ActivityLimits, body = body)
 
-    suspend fun findPerson(username: String): ContactLookup {
+    suspend fun findPerson(username: String, session: Session): ContactLookup {
         val encoded = Uri.encode(username)
-        val session = accounts.current()
         val result = accounts.projectionCommand(
             scope = accounts.projectionScope(session), path = "/v1/contacts/lookup?username=$encoded", method = "GET",
         ) {
@@ -56,16 +55,18 @@ class ChatRepository(private val accounts: AccountRepository) {
         )
     }
 
-    suspend fun requestContact(peerId: String, requestId: String) = contactCommand(
+    suspend fun requestContact(peerId: String, requestId: String, session: Session) = contactCommand(
         path = "/v1/contacts/requests",
         method = "POST",
         body = JSONObject().put("id", requestId).put("peer_id", peerId),
+        session = session,
     )
 
-    suspend fun acceptContact(requestId: String) = contactCommand(
+    suspend fun acceptContact(requestId: String, session: Session) = contactCommand(
         path = "/v1/contacts/requests/$requestId/accept",
         method = "POST",
         body = JSONObject(),
+        session = session,
     )
 
     suspend fun changeContact(contact: HumanContact, change: ContactChange, remark: String) = contactCommand(
@@ -75,8 +76,12 @@ class ChatRepository(private val accounts: AccountRepository) {
             .put("friendship_id", contact.friendshipId).put("remark", remark),
     )
 
-    private suspend fun contactCommand(path: String, method: String, body: JSONObject) {
-        val session = accounts.current()
+    private suspend fun contactCommand(
+        path: String,
+        method: String,
+        body: JSONObject,
+        session: Session = accounts.current(),
+    ) {
         accounts.projectionCommand(
             scope = accounts.projectionScope(session), path = path, method = method, body = body,
         ) { local.saveRevisionedEntity(session, "contact", it) }
