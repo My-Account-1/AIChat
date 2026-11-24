@@ -9,13 +9,13 @@ import uvicorn
 from aichat.modules.accounts import Accounts
 from aichat.api.accounts import LoginRequest, ProfilePatch
 from aichat.config import Settings
-from aichat.storage.database import Database
+from aichat.storage.database import DATABASE_FILENAME, Database
 
 
 def main() -> None:
     """密码通过交互输入，避免进入命令历史或进程参数。"""
     parser = argparse.ArgumentParser(description = 'AIChat server')
-    parser.add_argument('--config', type = Path, default = Path('config/default.toml'))
+    parser.add_argument('--config', type = Path)
     commands = parser.add_subparsers(dest = 'command', required = True)
     commands.add_parser(name = 'serve')
     proxy = commands.add_parser(name = 'render-caddy')
@@ -56,6 +56,9 @@ def main() -> None:
         from aichat.modules.memory.index import MemoryIndex
         from aichat.modules.moments.memory import MomentMemory
 
+        database_path = settings.server.data_dir / DATABASE_FILENAME
+        if not database_path.is_file():
+            parser.error(message = f'找不到数据库文件 {database_path}，请指定已有数据库的数据目录')
         database = Database(directory = settings.server.data_dir)
         index = MemoryIndex(database = database, options = settings.memory, semantic = None)
         index.initialize(rebuild = True)

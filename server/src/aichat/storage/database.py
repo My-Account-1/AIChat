@@ -17,6 +17,7 @@ from aichat.storage import shared_groups  # noqa: F401
 
 
 SCHEMA_VERSION = 1
+DATABASE_FILENAME = 'aichat.db'
 
 
 class Database:
@@ -24,7 +25,7 @@ class Database:
 
     def __init__(self, *, directory: Path) -> None:
         directory.mkdir(parents = True, exist_ok = True)
-        self.path = directory / 'aichat.db'
+        self.path = directory / DATABASE_FILENAME
         self.on_sync_commit: Callable[[set[str]], None] | None = None
         self.engine = create_engine(
             url = 'sqlite:///' + self.path.as_posix(),
