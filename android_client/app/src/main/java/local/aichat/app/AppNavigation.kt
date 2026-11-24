@@ -11,6 +11,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.io.Serializable
 import java.util.UUID
 import local.aichat.feature.HomePage
+import local.aichat.feature.ChatSearchState
 import local.aichat.feature.SearchPage
 import local.aichat.feature.TabBar
 import local.aichat.feature.accounts.*
@@ -139,12 +140,15 @@ internal fun AppNavigation(
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val holder = rememberSaveableStateHolder()
     val memorySearches = remember(navIdentity, state.chat.snapshotEpoch) { mutableMapOf<String, MemorySearchState>() }
+    val chatSearches = remember(navIdentity, state.chat.snapshotEpoch) { mutableMapOf<String, ChatSearchState>() }
     val snackbar = remember { SnackbarHostState() }
     val entry = stack.last()
     val page = entry.page
 
-    LaunchedEffect(stack, memorySearches) {
-        memorySearches.keys.retainAll(stack.map { it.key }.toSet())
+    LaunchedEffect(stack, memorySearches, chatSearches) {
+        val entries = stack.map { it.key }.toSet()
+        memorySearches.keys.retainAll(entries)
+        chatSearches.keys.retainAll(entries)
     }
 
     fun push(next: Page) {
@@ -292,6 +296,7 @@ internal fun AppNavigation(
                                 model = model,
                                 contactsOnly = page.contactsOnly,
                                 conversationId = page.conversationId,
+                                searchState = chatSearches.getOrPut(entry.key, ::ChatSearchState),
                                 back = ::back,
                                 openFriend = { push(Page.Role(it)) },
                                 openHuman = { push(Page.HumanProfile(it)) },

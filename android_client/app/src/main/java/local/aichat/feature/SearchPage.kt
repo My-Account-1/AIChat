@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -40,7 +41,9 @@ import local.aichat.data.ChatData
 import local.aichat.data.ChatMessage
 import local.aichat.data.Friend
 import local.aichat.data.GroupInfo
+import local.aichat.data.HistoryAccess
 import local.aichat.data.HumanContact
+import local.aichat.data.MessageSearch
 import local.aichat.data.matchesText
 import local.aichat.data.searchFold
 import local.aichat.ui.Avatar
@@ -95,12 +98,83 @@ private fun excerpt(source: String, term: String): Triple<String, String, String
     return Triple(prefix, source.substring(first, last), suffix)
 }
 
+/** 会话权限或快照变化时，原查询的分页失效。 */
+internal data class ChatSearchQuery(
+    val text: String,
+    val scopes: Map<String, HistoryAccess>,
+    val snapshot: Long,
+)
+
+/** 缓存和服务端维护各自的分页进度，返回搜索页继续使用同一次查询。 */
+internal class ChatSearchState {
+    private var query: ChatSearchQuery? = null
+    private var results = ChatSearchResults()
+
+    fun resultsFor(request: ChatSearchQuery): ChatSearchResults {
+        if (query != request) {
+            query = request
+            results = ChatSearchResults()
+        }
+        return results
+    }
+}
+
+internal class ChatSearchResults {
+    val remote = SearchResultPages()
+    val cached = SearchResultPages()
+    var remoteEpoch = -1L
+}
+
+internal class SearchResultPages {
+    var rows by mutableStateOf(emptyList<ChatMessage>())
+        private set
+    var nextBefore by mutableStateOf<Long?>(null)
+        private set
+    var loaded by mutableStateOf(false)
+        private set
+    var loading by mutableStateOf(false)
+        private set
+    var failed by mutableStateOf(false)
+        private set
+    var failedBefore by mutableStateOf<Long?>(null)
+        private set
+    private var paged = false
+
+    /** 首屏刷新与已翻页结果重叠时保留后面的页。 */
+    suspend fun load(before: Long?, fetch: suspend (Long?) -> MessageSearch): Boolean {
+        if (loading) return false
+        loading = true
+        failed = false
+        try {
+            val page = fetch(before)
+            val hasOverlap = before == null && paged && page.nextBefore != null &&
+                page.messages.last().seq <= rows.first().seq
+            rows = when {
+                hasOverlap -> (page.messages + rows).distinctBy(ChatMessage::id)
+                before != null -> (rows + page.messages).distinctBy(ChatMessage::id)
+                else -> page.messages
+            }
+            if (!hasOverlap) nextBefore = page.nextBefore
+            paged = before != null || hasOverlap
+            loaded = true
+            return true
+        } catch (_: IOException) {
+            failedBefore = before
+            failed = true
+            return false
+        } finally {
+            loading = false
+        }
+    }
+}
+
 @Composable
 internal fun SearchPage(
     state: AppState,
     model: AppViewModel,
     contactsOnly: Boolean,
     conversationId: String?,
+    searchState: ChatSearchState,
     back: () -> Unit,
     openFriend: (String) -> Unit,
     openHuman: (String) -> Unit,
@@ -124,30 +198,20 @@ internal fun SearchPage(
     val remoteSearch = !contactsOnly && term.isNotEmpty()
     val membership = if (conversationId == null) index.historyScopes
         else index.historyScopes.filterKeys { it == conversationId }
-    val searchKey = Triple(term, membership, state.chat.snapshotEpoch)
-    var remoteRows by remember(searchKey) { mutableStateOf(emptyList<ChatMessage>()) }
-    var remoteBefore by remember(searchKey) { mutableStateOf<Long?>(null) }
-    var remoteLoading by remember(searchKey) { mutableStateOf(false) }
-    var remoteError by remember(searchKey) { mutableStateOf(false) }
-    var failedBefore by remember(searchKey) { mutableStateOf<Long?>(null) }
+    val searchKey = ChatSearchQuery(term, membership, state.chat.snapshotEpoch)
+    val result = remember(searchKey, searchState) { searchState.resultsFor(searchKey) }
+    val remote = result.remote
+    val cached = result.cached
+    val cachedReady = !remoteSearch || cached.loaded || cached.failed
     val jobs = key(searchKey) { rememberCoroutineScope() }
+    val list = key(searchKey) { rememberLazyListState() }
+    val epoch = state.connection.httpEpoch
     suspend fun fetch(position: Long?) {
-        if (remoteLoading) return
-        remoteLoading = true
-        remoteError = false
-        try {
-            val page = model.searchMessages(conversationId, term, position)
-            remoteRows = if (position == null) page.messages else remoteRows + page.messages
-            remoteBefore = page.nextBefore
-        } catch (_: IOException) {
-            failedBefore = position
-            remoteError = true
-        } finally {
-            remoteLoading = false
-        }
+        val loaded = remote.load(position) { model.searchMessages(conversationId, term, it) }
+        if (position == null && loaded) result.remoteEpoch = epoch
     }
-    LaunchedEffect(searchKey, remoteSearch, state.connected, state.connection.httpEpoch) {
-        if (remoteSearch && state.connected) {
+    LaunchedEffect(searchKey, remoteSearch, state.connected, epoch) {
+        if (remoteSearch && state.connected && result.remoteEpoch != epoch) {
             delay(250)
             fetch(null)
         }
@@ -168,31 +232,18 @@ internal fun SearchPage(
         if (term.isEmpty() || conversationId != null) emptyList()
         else index.humanChats.values.filter { (it.active || !contactsOnly) && it.matchesName(term) }.sortedBy(HumanContact::displayName)
     }
-    var matches by remember(searchKey) { mutableStateOf(emptyList<ChatMessage>()) }
-    var cachedBefore by remember(searchKey) { mutableStateOf<Long?>(null) }
-    var cachedLoading by remember(searchKey) { mutableStateOf(false) }
-    var cachedLoaded by remember(searchKey) { mutableStateOf(!remoteSearch) }
     suspend fun fetchCached(position: Long?) {
-        if (cachedLoading) return
-        cachedLoading = true
-        try {
-            val page = model.cachedSearchMessages(conversationId, membership, term, position)
-            matches = if (position == null) page.messages else matches + page.messages
-            cachedBefore = page.nextBefore
-            cachedLoaded = true
-        } finally {
-            cachedLoading = false
-        }
+        cached.load(position) { model.cachedSearchMessages(conversationId, membership, term, it) }
     }
     LaunchedEffect(searchKey, remoteSearch) {
-        if (remoteSearch) {
+        if (remoteSearch && !cached.loaded) {
             delay(250)
             fetchCached(null)
         }
     }
-    val visibleMatches = remember(matches, remoteRows, index, term, state.connected) {
+    val visibleMatches = remember(cached.rows, remote.rows, index, term, state.connected) {
         if (term.isEmpty()) emptyList()
-        else (matches + remoteRows.takeIf { state.connected }.orEmpty()).filter(index::allowed)
+        else (cached.rows + remote.rows.takeIf { state.connected }.orEmpty()).filter(index::allowed)
             .filter { it.matchesText(folded) }
             .associateBy(ChatMessage::id).values.sortedByDescending(ChatMessage::seq)
     }
@@ -236,7 +287,7 @@ internal fun SearchPage(
             },
         )
     }
-    LazyColumn(Modifier.fillMaxSize().background(colors.surface).imePadding()) {
+    LazyColumn(Modifier.fillMaxSize().background(colors.surface).imePadding(), state = list) {
         if (friends.isNotEmpty() || people.isNotEmpty()) item { SearchHeading("联系人") }
         items(people, key = { "human:" + it.id }) { person ->
             SearchResult(
@@ -275,7 +326,9 @@ internal fun SearchPage(
                 open = { keyboard?.hide(); openChat(group.id, null) },
             )
         }
-        if (!cachedLoaded || cachedLoading || remoteLoading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        if (!cachedReady || cached.loading || remote.loading) {
+            item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        }
         if (visibleMatches.isNotEmpty()) item { SearchHeading(scope ?: "聊天记录") }
         items(visibleMatches, key = { "message:" + it.id }) { message ->
             val title = index.title(message.conversationId) ?: return@items
@@ -294,21 +347,22 @@ internal fun SearchPage(
                 open = { keyboard?.hide(); openChat(message.conversationId, message.id) },
             )
         }
-        if (remoteSearch && !remoteLoading && !state.connected) item {
+        if (remoteSearch && !remote.loading && !state.connected) item {
             SearchHeading(if (state.connection.httpEpoch == 0L) "显示本机记录" else "离线 · 显示本机记录")
-        } else if (remoteSearch && !remoteLoading && remoteError) item {
-            SettingRow("服务器结果加载失败", value = "重试", click = { jobs.launch { fetch(failedBefore) } })
-        } else if (remoteSearch && !remoteLoading && remoteBefore != null) item {
-            SettingRow("更早结果", click = { jobs.launch { fetch(remoteBefore) } })
+        } else if (remoteSearch && !remote.loading && remote.failed) item {
+            SettingRow("服务器结果加载失败", value = "重试", click = { jobs.launch { fetch(remote.failedBefore) } })
+        } else if (remoteSearch && !remote.loading && remote.nextBefore != null) item {
+            SettingRow("更早结果", click = { jobs.launch { fetch(remote.nextBefore) } })
         }
-        if (remoteSearch && (!state.connected || remoteError) && cachedBefore != null) item {
+        if (remoteSearch && (!state.connected || remote.failed) && cached.nextBefore != null) item {
             SettingRow(
                 title = "更早缓存",
-                click = if (cachedLoading) null else ({ jobs.launch { fetchCached(cachedBefore) }; Unit }),
+                click = if (cached.loading) null else ({ jobs.launch { fetchCached(cached.nextBefore) }; Unit }),
             )
         }
         if (term.isNotEmpty() && friends.isEmpty() && people.isEmpty() && groups.isEmpty() &&
-            sharedGroups.isEmpty() && visibleMatches.isEmpty() && cachedLoaded && !cachedLoading && !remoteLoading && !remoteError &&
+            sharedGroups.isEmpty() && visibleMatches.isEmpty() && cachedReady &&
+            !cached.loading && !remote.loading && !remote.failed &&
             (contactsOnly || state.connected)
         ) {
             item { SearchHeading("没有找到相关结果") }
