@@ -46,7 +46,9 @@ def _counter(value: object) -> int:
 
 def estimate_cost(*, model: ModelService, usage: dict) -> Decimal:
     """使用计费次数，不把搜索结果块数当作搜索费用。"""
-    details = usage.get('prompt_tokens_details', {})
+    details = usage.get('prompt_tokens_details')
+    if details is None:
+        details = {}
     cached = _counter(usage.get('prompt_cache_hit_tokens', details.get('cached_tokens', 0)))
     if 'prompt_cache_miss_tokens' in usage:
         if 'prompt_cache_hit_tokens' not in usage and 'cached_tokens' not in details and 'prompt_tokens' not in usage:
@@ -59,7 +61,9 @@ def estimate_cost(*, model: ModelService, usage: dict) -> Decimal:
     output = _counter(usage['completion_tokens'])
     if 'total_tokens' in usage:
         _counter(usage['total_tokens'])
-    tools = usage.get('server_tool_use', {})
+    tools = usage.get('server_tool_use')
+    if tools is None:
+        tools = {}
     return (
         Decimal(missed) * model.price.input_per_million / 1000000
         + Decimal(cached) * model.price.cached_input_per_million / 1000000
