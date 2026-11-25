@@ -214,6 +214,16 @@ internal fun AppNavigation(
         tab = 0
         stack = arrayListOf(Entry(Page.Home))
     }
+    LaunchedEffect(state.accountScope, state.momentDraftExits, navIdentity, stack) {
+        val account = state.accountScope ?: return@LaunchedEffect
+        if (navIdentity != state.identityKey) return@LaunchedEffect
+        val closed = model.completedMomentDraftExits(account)
+        val removed = stack.filter { it.page == Page.PublishMoment && it.key in closed }
+        if (removed.isNotEmpty()) {
+            removed.forEach { holder.removeState(it.key) }
+            stack = ArrayList(stack - removed.toSet())
+        }
+    }
     LaunchedEffect(state.chat.friends, state.chat.groups, state.chat.presets, state.chat.contacts, state.chat.sharedGroups,
         state.chat.conversations.map { it.id to it.state },
     ) {
@@ -303,6 +313,7 @@ internal fun AppNavigation(
                             Page.PublishMoment -> PublishMomentPage(
                                 state = state,
                                 model = model,
+                                entryKey = entry.key,
                                 back = ::back,
                                 saved = {
                                     if (stack.last().key == entry.key) {

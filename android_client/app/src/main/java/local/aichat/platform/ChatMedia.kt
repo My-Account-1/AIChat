@@ -20,26 +20,40 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import local.aichat.data.MediaInput
+import local.aichat.data.normalizedMediaName
 
-/** 保留系统选择器提供的文件名，上传时直接读取内容。 */
-internal fun mediaInput(resolver: ContentResolver, uri: Uri, fallback: String): MediaInput {
+/** 保留系统选择器提供的文件名，上传时直接读取内容；已锁定原名时始终沿用该名称。 */
+internal fun mediaInput(
+    resolver: ContentResolver,
+    uri: Uri,
+    fallback: String,
+    fixedName: String? = null,
+): MediaInput {
+    val lockedName = fixedName?.takeIf(String::isNotBlank)
     if (uri.scheme == ContentResolver.SCHEME_FILE) {
         val file = File(checkNotNull(uri.path))
-        return MediaInput(fallback, file.length()) { readSelectedMedia(file::inputStream) }
+        return MediaInput(lockedName ?: fallback, file.length()) { readSelectedMedia(file::inputStream) }
     }
-    var name = fallback
+    var name = lockedName ?: fallback
     var size = -1L
+    val projection = if (lockedName == null) {
+        arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+    } else {
+        arrayOf(OpenableColumns.SIZE)
+    }
     readSelectedMedia {
-        resolver
-            .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
-            ?.use { cursor ->
-                if (cursor.moveToFirst()) {
+        resolver.query(uri, projection, null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                if (lockedName == null) {
                     val nameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    val sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE)
-                    if (nameColumn >= 0) name = cursor.getString(nameColumn) ?: fallback
-                    if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) size = cursor.getLong(sizeColumn)
+                    if (nameColumn >= 0 && !cursor.isNull(nameColumn)) {
+                        name = normalizedMediaName(cursor.getString(nameColumn), fallback)
+                    }
                 }
+                val sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) size = cursor.getLong(sizeColumn)
             }
+        }
     }
     return MediaInput(name, size) {
         readSelectedMedia {

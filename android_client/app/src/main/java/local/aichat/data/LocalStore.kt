@@ -10,6 +10,9 @@ import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 
 private const val SchemaVersion = 1
+private const val MomentPublicationKind = "local_moment_publication"
+private const val MomentAttemptKind = "local_moment_attempt"
+private const val ActiveMomentAttemptId = "active"
 
 /** 缓存按服务器和账号分区，整页投影与游标原子提交。 */
 class LocalStore(context: Context, databaseName: String = "aichat.db") :
@@ -241,6 +244,187 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             arrayOf(session.serverId, session.accountId, kind, id),
         ).use { row -> if (row.moveToFirst()) row.getString(0)?.let(::JSONObject) else null }
 
+    internal fun momentPublication(session: Session, postId: String? = null): MomentPublication? =
+        entity(session, MomentPublicationKind, postId ?: "latest")?.let { value ->
+            MomentPublication(value.getString("post_id"), value.optionalString("draft_id"))
+        }
+
+    internal fun isMomentPublished(session: Session, postId: String): Boolean =
+        entity(session, MomentPublicationKind, postId) != null ||
+            momentPublication(session)?.postId == postId
+
+    internal fun isMomentDraftConsumed(session: Session, draftId: String): Boolean =
+        readableDatabase.rawQuery(
+            """SELECT payload FROM entities
+               WHERE server_id = ? AND account_id = ? AND kind = ?""",
+            arrayOf(session.serverId, session.accountId, MomentPublicationKind),
+        ).use { rows ->
+            while (rows.moveToNext()) {
+                val payload = rows.getString(0)?.let(::JSONObject) ?: continue
+                if (payload.optString("post_id") == draftId || payload.optionalString("draft_id") == draftId) {
+                    return@use true
+                }
+            }
+            false
+        }
+
+    private fun deleteEntity(session: Session, kind: String, id: String) {
+        writableDatabase.delete(
+            "entities",
+            "server_id = ? AND account_id = ? AND kind = ? AND id = ?",
+            arrayOf(session.serverId, session.accountId, kind, id),
+        )
+    }
+
+    private fun activeMomentAttemptId(session: Session): String? =
+        entity(session, MomentAttemptKind, ActiveMomentAttemptId)
+            ?.optString("post_id")
+            ?.takeIf(String::isNotBlank)
+
+    private fun deleteActiveAttemptIfMatches(session: Session, postId: String) {
+        if (activeMomentAttemptId(session) == postId) {
+            deleteEntity(session = session, kind = MomentAttemptKind, id = ActiveMomentAttemptId)
+        }
+    }
+
+    internal fun momentAttempt(session: Session, postId: String): MomentAttempt? {
+        if (postId == ActiveMomentAttemptId || isMomentPublished(session, postId)) return null
+        return entity(session, MomentAttemptKind, postId)?.let(MomentAttempt::fromJson)
+    }
+
+    internal fun activeMomentAttempt(session: Session): MomentAttempt? {
+        val postId = activeMomentAttemptId(session) ?: return null
+        return momentAttempt(session, postId)
+    }
+
+    /** 发起 POST 前原子记录本账号单帖冻结尝试与当前编辑器绑定，顺带清理已确认帖子的残留记录。 */
+    internal fun saveMomentAttempt(session: Session, attempt: MomentAttempt) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL(
+                """DELETE FROM entities
+                   WHERE server_id = ? AND account_id = ? AND kind = ?
+                     AND id != ?
+                     AND id IN (
+                       SELECT id FROM entities
+                       WHERE server_id = ? AND account_id = ? AND kind = ?
+                     )""",
+                arrayOf(
+                    session.serverId, session.accountId, MomentAttemptKind,
+                    ActiveMomentAttemptId,
+                    session.serverId, session.accountId, MomentPublicationKind,
+                ),
+            )
+            saveEntity(
+                session = session,
+                kind = MomentAttemptKind,
+                id = attempt.postId,
+                value = attempt.toJson(),
+            )
+            saveEntity(
+                session = session,
+                kind = MomentAttemptKind,
+                id = ActiveMomentAttemptId,
+                value = JSONObject().put("post_id", attempt.postId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    internal fun <T> clearActiveMomentAttempt(
+        session: Session,
+        exceptPostId: String? = null,
+        commit: () -> T,
+    ): T {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val active = activeMomentAttemptId(session)
+            if (active != null && active != exceptPostId) {
+                deleteEntity(session = session, kind = MomentAttemptKind, id = ActiveMomentAttemptId)
+            }
+            val result = commit()
+            db.setTransactionSuccessful()
+            return result
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    internal fun clearMomentAttempt(session: Session, postId: String) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            deleteEntity(session = session, kind = MomentAttemptKind, id = postId)
+            deleteActiveAttemptIfMatches(session = session, postId = postId)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** 回执与草稿消费一同落盘，并随本机编辑状态跨越快照重建。 */
+    internal fun confirmMomentPublication(
+        session: Session,
+        receipt: JSONObject,
+        sourceDraftId: String?,
+        advanceLatest: Boolean = true,
+    ) {
+        readProjection {
+            val postId = receipt.getString("id")
+            val draftId = sourceDraftId
+                ?: momentPublication(session, postId)?.consumedDraftId
+                ?: momentPublication(session)?.takeIf { it.postId == postId }?.consumedDraftId
+            val marker = JSONObject()
+                .put("post_id", postId)
+                .put("draft_id", draftId ?: JSONObject.NULL)
+            saveConfirmedProjection(session, SyncKind.Moment, receipt)
+            saveEntity(session = session, kind = MomentPublicationKind, id = postId, value = marker)
+            val latest = momentPublication(session)
+            if (advanceLatest || latest == null || latest.postId == postId) {
+                saveEntity(session = session, kind = MomentPublicationKind, id = "latest", value = marker)
+            }
+            deleteEntity(session = session, kind = MomentAttemptKind, id = postId)
+            deleteActiveAttemptIfMatches(session = session, postId = postId)
+        }
+    }
+
+    /** 同步已落盘本人动态时按精确 ID 补写单帖确认标记，不改写权威投影也不回退较新 latest。 */
+    internal fun settleSyncedMomentPublication(
+        session: Session,
+        postId: String,
+        sourceDraftId: String?,
+    ): Boolean {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val row = entity(session, SyncKind.Moment.entity, postId)
+            if (row == null || row.optBoolean("deleted") || row.optString("author_id") != session.accountId) {
+                return false
+            }
+            val latest = momentPublication(session)
+            val draftId = sourceDraftId
+                ?: momentPublication(session, postId)?.consumedDraftId
+                ?: latest?.takeIf { it.postId == postId }?.consumedDraftId
+            val marker = JSONObject()
+                .put("post_id", postId)
+                .put("draft_id", draftId ?: JSONObject.NULL)
+            saveEntity(session = session, kind = MomentPublicationKind, id = postId, value = marker)
+            if (latest == null || latest.postId == postId) {
+                saveEntity(session = session, kind = MomentPublicationKind, id = "latest", value = marker)
+            }
+            deleteEntity(session = session, kind = MomentAttemptKind, id = postId)
+            deleteActiveAttemptIfMatches(session = session, postId = postId)
+            db.setTransactionSuccessful()
+            return true
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     internal fun historyWindows(session: Session, conversationId: String?): List<Pair<String, JSONObject>> {
         val scope = if (conversationId == null) "" else " AND id = ?"
         val arguments = listOfNotNull(session.serverId, session.accountId, conversationId).toTypedArray()
@@ -280,8 +464,8 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             .rawQuery(
                 """SELECT kind, id, payload FROM entities
                    WHERE server_id = ? AND account_id = ? AND revision > ? AND revision <= ?
-                     AND kind NOT IN ('message', 'chat_window', 'shared_avatar') ORDER BY revision""",
-                arrayOf(session.serverId, session.accountId, after.toString(), through.toString()),
+                     AND kind NOT IN ('message', 'chat_window', 'shared_avatar', ?) ORDER BY revision""",
+                arrayOf(session.serverId, session.accountId, after.toString(), through.toString(), MomentAttemptKind),
             )
             .use {
                 while (it.moveToNext()) {
@@ -617,7 +801,11 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             val rewind = replace && page.cursor < cursor(session)
             if (replace) {
                 val retained = if (rewind) "" else " AND kind NOT IN ('message', 'chat_window')"
-                db.delete("entities", "server_id = ? AND account_id = ?$retained", account)
+                db.delete(
+                    "entities",
+                    "server_id = ? AND account_id = ? AND kind NOT IN (?, ?)$retained",
+                    account + MomentPublicationKind + MomentAttemptKind,
+                )
                 db.execSQL("UPDATE accounts SET snapshot = snapshot + 1 WHERE server_id = ? AND account_id = ?", account)
                 if (rewind) restageOutboxMedia(session)
                 page.baseSettings?.let {
