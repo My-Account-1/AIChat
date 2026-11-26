@@ -60,6 +60,7 @@ internal data class MomentAttempt(
     val audience: List<String>?,
     val sourceDraftId: String? = null,
     val photoLocations: List<String> = emptyList(),
+    val photoNames: List<String> = emptyList(),
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("post_id", postId)
@@ -69,6 +70,7 @@ internal data class MomentAttempt(
         .put("audience", audience?.let(::JSONArray) ?: JSONObject.NULL)
         .put("source_draft_id", sourceDraftId ?: JSONObject.NULL)
         .put("photo_locations", JSONArray(photoLocations))
+        .put("photo_names", JSONArray(photoNames))
 
     fun toDraft(): MomentDraft = MomentDraft(
         id = postId,
@@ -77,6 +79,7 @@ internal data class MomentAttempt(
             MomentPhoto(
                 id = photoId,
                 location = photoLocations.getOrNull(index).orEmpty(),
+                name = photoNames.getOrNull(index)?.takeIf(String::isNotBlank),
             )
         },
         audience = audience,
@@ -98,10 +101,17 @@ internal data class MomentAttempt(
                 audience = audience,
                 sourceDraftId = sourceDraftId,
                 photoLocations = strings("photo_locations"),
+                photoNames = strings("photo_names"),
             )
         }
     }
 }
+
+/** 草稿保存结果：记录无法读取的图片数量以及是否实际保留了草稿内容。 */
+internal data class DraftSaveResult(
+    val omittedPhotos: Int,
+    val kept: Boolean,
+)
 
 /** 发布页从同一次本地读取获得可编辑草稿、对应已发尝试和确认状态。 */
 internal data class MomentEditorState(
@@ -226,7 +236,7 @@ internal class MomentsRepository(
     }
 
     /** 单张图不可读取时保留文字、受众及其余图片；已上传尝试保留原图标识以便原样重试。 */
-    fun saveDraft(session: Session, draft: MomentDraft?): Int {
+    fun saveDraft(session: Session, draft: MomentDraft?): DraftSaveResult {
         accounts.requireCurrent(session)
         val key = draftKey(session)
         val folder = draftFolder(key)
@@ -260,16 +270,17 @@ internal class MomentsRepository(
                 } ?: if (hasPersistedAttempt) photo else null
             }
         }
+        val nextDraft = draft?.copy(photos = photos)?.takeUnless(MomentDraft::isEmpty)
         var committed = false
         var previousDraft: MomentDraft? = null
         val replaced = try {
             accounts.commit(session) {
                 try {
                     // 统一锁序：accounts -> SQLite -> MomentsRepository，避免与 refresh 的 readProjection 形成循环等待。
-                    accounts.local.clearActiveMomentAttempt(session = session, exceptPostId = draft?.id) {
+                    accounts.local.clearActiveMomentAttempt(session = session, exceptPostId = nextDraft?.id) {
                         synchronized(this) {
                             val previous = storedDraft(key)
-                            if (!commitDraft(key, previous, draft?.copy(photos = photos))) {
+                            if (!commitDraft(key, previous, nextDraft)) {
                                 throw IOException("草稿保存失败")
                             }
                             previousDraft = previous
@@ -290,8 +301,11 @@ internal class MomentsRepository(
             staged.forEach { it.delete() }
             throw error
         }
-        deleteReplacedPhotos(folder, replaced, photos)
-        return draft?.photos.orEmpty().size - photos.size
+        deleteReplacedPhotos(folder, replaced, nextDraft?.photos.orEmpty())
+        return DraftSaveResult(
+            omittedPhotos = draft?.photos.orEmpty().size - photos.size,
+            kept = nextDraft != null,
+        )
     }
 
     private fun commitDraft(key: String, previous: MomentDraft?, draft: MomentDraft?): Boolean {
@@ -405,7 +419,12 @@ internal class MomentsRepository(
         return checked
     }
 
-    private fun draftPhotoInput(session: Session, postId: String, photoId: String): MediaInput? {
+    private fun draftPhotoInput(
+        session: Session,
+        postId: String,
+        photoId: String,
+        expectedName: String?,
+    ): MediaInput? {
         val key = draftKey(session)
         val photo = synchronized(this) {
             storedDraft(key)?.takeIf { it.id == postId }?.photos?.firstOrNull { it.id == photoId }
@@ -420,7 +439,7 @@ internal class MomentsRepository(
         return try {
             openReadableInput(
                 MediaInput(
-                    name = normalizedMediaName(photo.name, DEFAULT_MOMENT_PHOTO_NAME),
+                    name = normalizedMediaName(expectedName ?: photo.name, DEFAULT_MOMENT_PHOTO_NAME),
                     size = file.length(),
                     open = file::inputStream,
                 ),
@@ -435,9 +454,17 @@ internal class MomentsRepository(
         attempt: MomentAttempt,
         images: List<Pair<String, () -> MediaInput>>,
     ): List<Pair<String, MediaInput>> = attempt.photoIds.mapIndexed { index, photoId ->
-        val input = draftPhotoInput(session, attempt.postId, photoId)
+        val expectedName = attempt.photoNames.getOrNull(index)?.takeIf(String::isNotBlank)
+        val input = draftPhotoInput(
+            session = session,
+            postId = attempt.postId,
+            photoId = photoId,
+            expectedName = expectedName,
+        )
             ?: try {
-                openReadableInput(images[index].second())
+                val opened = openReadableInput(images[index].second())
+                // 补传沿用首次上传获服务端确认的文件名，避免同 ID 重传触发 409。
+                if (expectedName != null) opened.copy(name = expectedName) else opened
             } catch (error: LocalMomentPhotoUnavailable) {
                 throw error
             } catch (error: IOException) {
@@ -585,18 +612,19 @@ internal class MomentsRepository(
             }
             persistedAttempt
         } else {
-            val attachments = images.map { (key, open) ->
+            val uploaded = images.map { (key, open) ->
                 val assetId = momentAssetId(id, key)
-                media.upload(kind = "image", input = open(), id = assetId, uploader = session).id
+                media.upload(kind = "image", input = open(), id = assetId, uploader = session)
             }
             MomentAttempt(
                 postId = id,
                 text = text,
-                imageIds = attachments,
+                imageIds = uploaded.map(MediaAsset::id),
                 photoIds = requestedPhotoIds,
                 audience = requestedAudience,
                 sourceDraftId = sourceDraftId,
                 photoLocations = photoLocations,
+                photoNames = uploaded.map(MediaAsset::name),
             ).also { fresh ->
                 try {
                     accounts.commitProjection(scope) {

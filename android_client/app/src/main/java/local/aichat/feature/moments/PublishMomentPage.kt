@@ -202,9 +202,8 @@ internal fun PublishMomentPage(
         else back()
     }
     fun leave(keep: Boolean) {
-        val draft = if (keep && (text.isNotBlank() || photos.isNotEmpty() || choice != null))
-            MomentDraft(id = id, text = text, photos = photos, audience = choice)
-        else null
+        val candidate = MomentDraft(id = id, text = text, photos = photos, audience = choice)
+        val draft = if (keep && !candidate.isEmpty) candidate else null
         model.saveMomentDraft(account, entryKey, draft)
     }
     BackHandler { goBack() }

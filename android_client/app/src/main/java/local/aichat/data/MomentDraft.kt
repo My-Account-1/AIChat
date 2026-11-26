@@ -22,6 +22,9 @@ data class MomentDraft(
     val photos: List<MomentPhoto>,
     val audience: List<String>?,
 ) {
+    val isEmpty: Boolean
+        get() = text.isBlank() && photos.isEmpty() && audience == null
+
     fun encode() = JSONObject()
         .put("id", id)
         .put("text", text)

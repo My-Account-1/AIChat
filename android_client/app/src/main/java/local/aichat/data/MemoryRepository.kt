@@ -56,6 +56,7 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
         start: Instant?,
         end: Instant?,
     ): MemoryPageData {
+        val normalized = query.normalizeMemoryQuery()
         val result =
             read(
                 scope = scope,
@@ -63,25 +64,33 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
                 method = "POST",
                 body =
                     JSONObject()
-                        .put("query", query)
+                        .put("query", normalized)
                         .put("mode", if (keyword) "keyword" else "semantic")
                         .put("conversation_id", conversationId ?: JSONObject.NULL)
                         .put("before", before ?: JSONObject.NULL)
                         .put("start", start?.toString() ?: JSONObject.NULL)
                         .put("end", end?.toString() ?: JSONObject.NULL)
-                        .put("limit", if (query.isBlank() || keyword) 30 else 8),
+                        .put("limit", if (normalized.isEmpty() || keyword) 30 else 8),
             )
-        if (query.isBlank() || keyword) {
+        // 按响应结构分发，服务端将空查询或折叠空白查询转交分页时直接解析 records。
+        val pageRecords = result.optJSONArray("records")
+        if (pageRecords != null) {
             return MemoryPageData(
-                records = records(result.getJSONArray("records")),
+                records = records(pageRecords),
                 nextBefore = if (result.isNull("next_before")) null else result.getLong("next_before"),
                 semanticStatus = result.optionalString("semantic_status"),
+                queryError = result.optionalString("query_error"),
             )
         }
         if (result.optBoolean("keyword_fallback") || result.optionalString("semantic_status") == "keyword_only") {
             return page(
-                scope = scope, query = query, keyword = true, before = before,
-                conversationId = conversationId, start = start, end = end,
+                scope = scope,
+                query = normalized,
+                keyword = true,
+                before = before,
+                conversationId = conversationId,
+                start = start,
+                end = end,
             ).copy(
                 keywordFallback = true,
                 queryError = result.optionalString("query_error"),

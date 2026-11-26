@@ -868,18 +868,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 else -> throw error
             }
         if (invalidSession) {
+            fun recordForgetFailure() {
+                if (accounts.session === expected) {
+                    val notice =
+                        if (message.isNullOrBlank()) "本机登录状态未能清除"
+                        else "$message，本机登录状态未能清除"
+                    mutable.update { it.withError(notice) }
+                }
+            }
             val forgotten =
                 try {
                     withContext(Dispatchers.IO) {
                         accounts.forgetSession(expected)
                     }
                 } catch (_: SQLiteException) {
-                    if (accounts.session === expected) {
-                        val notice =
-                            if (message.isNullOrBlank()) "本机登录状态未能清除"
-                            else "$message，本机登录状态未能清除"
-                        mutable.update { it.withError(notice) }
-                    }
+                    recordForgetFailure()
+                    return
+                } catch (_: LocalPersistenceException) {
+                    recordForgetFailure()
                     return
                 }
             if (!forgotten) return
@@ -1782,7 +1788,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         record(MomentDraftExit.Saving)
         localWrites.trySend {
-            val omitted = try {
+            val saved = try {
                 withContext(Dispatchers.IO) {
                     if (accounts.session === session) moments.saveDraft(session, draft) else null
                 }
@@ -1793,13 +1799,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 return@trySend
             }
-            if (omitted == null || !isCurrentAccount(account)) return@trySend
+            if (saved == null || !isCurrentAccount(account)) return@trySend
             try {
-                refreshOrRecover(allowStorageError = omitted == 0 && isCurrentAccount(account))
+                refreshOrRecover(allowStorageError = saved.omittedPhotos == 0 && isCurrentAccount(account))
             } finally {
                 record(MomentDraftExit.Closed)
             }
-            if (omitted > 0 && isCurrentAccount(account)) showError("$omitted 张图片无法读取，已保留其余草稿")
+            if (saved.omittedPhotos > 0 && isCurrentAccount(account)) {
+                showError(
+                    if (saved.kept) "${saved.omittedPhotos} 张图片无法读取，已保留其余草稿"
+                    else "${saved.omittedPhotos} 张图片无法读取，未保留草稿"
+                )
+            }
         }
     }
 

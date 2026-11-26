@@ -31,6 +31,7 @@ import local.aichat.data.Friend
 import local.aichat.data.MemoryReadScope
 import local.aichat.data.MemoryRecord
 import local.aichat.data.MemorySource
+import local.aichat.data.normalizeMemoryQuery
 import local.aichat.ui.Header
 import local.aichat.ui.OptionSegments
 import local.aichat.ui.SettingRow
@@ -186,7 +187,7 @@ internal fun MemoryScreen(
 
     fun search() {
         focus.clearFocus()
-        query = text.trim()
+        query = text.normalizeMemoryQuery()
         refresh++
     }
 

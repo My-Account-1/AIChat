@@ -9,6 +9,16 @@ import java.text.Normalizer
 internal fun String.searchFold(): String =
     UCharacter.foldCase(Normalizer.normalize(this, Normalizer.Form.NFKC), true)
 
+private fun Char.isUnicodeWhitespace(): Boolean =
+    isWhitespace() || Character.isSpaceChar(this) || UCharacter.isUWhiteSpace(code)
+
+/** 按服务端 NFKC 空白语义去除首尾空白；折叠后仅剩空白时归为空串。 */
+internal fun String.normalizeMemoryQuery(): String {
+    val trimmed = trim(Char::isUnicodeWhitespace)
+    val folded = Normalizer.normalize(trimmed, Normalizer.Form.NFKC)
+    return if (folded.all(Char::isUnicodeWhitespace)) "" else trimmed
+}
+
 internal fun matchesSearchName(query: String, vararg names: String): Boolean {
     val term = query.searchFold()
     return names.any { term in it.searchFold() }

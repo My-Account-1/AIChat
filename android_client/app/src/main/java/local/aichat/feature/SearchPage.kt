@@ -125,7 +125,7 @@ internal class ChatSearchState {
 internal class ChatSearchResults {
     val remote = SearchResultPages()
     val cached = SearchResultPages()
-    var remoteEpoch = -1L
+    var remoteEpoch by mutableLongStateOf(-1L)
 }
 
 private data class RemoteRefreshTarget(
@@ -244,10 +244,12 @@ internal fun SearchPage(
     val result = remember(searchKey, searchState) { searchState.resultsFor(searchKey) }
     val remote = result.remote
     val cached = result.cached
+    val epoch = state.connection.httpEpoch
     val cachedReady = !remoteSearch || cached.loaded || cached.failed
+    val remoteReady = !remoteSearch || !state.connected || remote.failed ||
+        (remote.loaded && result.remoteEpoch == epoch)
     val jobs = key(searchKey) { rememberCoroutineScope() }
     val list = key(searchKey) { rememberLazyListState() }
-    val epoch = state.connection.httpEpoch
     val refreshTarget = RemoteRefreshTarget(
         query = searchKey,
         enabled = remoteSearch,
@@ -408,7 +410,7 @@ internal fun SearchPage(
                 open = { keyboard?.hide(); openChat(group.id, null) },
             )
         }
-        if (!cachedReady || cached.loading || remote.loading) {
+        if (!cachedReady || !remoteReady || cached.loading || remote.loading) {
             item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
         }
         if (visibleMatches.isNotEmpty()) item { SearchHeading(scope ?: "聊天记录") }
@@ -457,8 +459,8 @@ internal fun SearchPage(
             }
         }
         if (term.isNotEmpty() && friends.isEmpty() && people.isEmpty() && groups.isEmpty() &&
-            sharedGroups.isEmpty() && visibleMatches.isEmpty() && cachedReady && remote.nextBefore == null &&
-            !cached.loading && !remote.loading && !remote.failed &&
+            sharedGroups.isEmpty() && visibleMatches.isEmpty() && cachedReady && remoteReady &&
+            remote.nextBefore == null && !cached.loading && !remote.loading && !remote.failed &&
             (contactsOnly || state.connected)
         ) {
             item { SearchHeading("没有找到相关结果") }

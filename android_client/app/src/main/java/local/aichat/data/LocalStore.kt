@@ -121,14 +121,14 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
     private fun writePointer(next: ConnectionPointer): Boolean =
         applyPointer(editor = preferences.edit(), next = next).commit()
 
-    /** 成组提交目标服务器地址及活动会话指针，未获确认时不更新已确认快照。 */
-    fun selectConnection(address: String, session: Session?) {
+    private inline fun updatePointer(
+        onlyIfChanged: Boolean = false,
+        transform: (ConnectionPointer) -> ConnectionPointer,
+    ) {
         synchronized(pointerState) {
-            val next = ConnectionPointer(
-                address = session?.address ?: address,
-                activeServer = session?.serverId,
-                activeAccount = session?.accountId,
-            )
+            val current = pointerState.pointer
+            val next = transform(current)
+            if (onlyIfChanged && next == current) return
             if (!writePointer(next)) {
                 throw LocalPersistenceException("未能确认保存，请重试")
             }
@@ -136,28 +136,44 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         }
     }
 
-    fun saveSession(session: Session) {
-        writableDatabase.insertWithOnConflict(
-            "sessions",
-            null,
-            ContentValues().apply {
-                put("server_id", session.serverId)
-                put("account_id", session.accountId)
-                put("address", session.address)
-                put("session_id", session.id)
-                put("key_alias", session.keyAlias)
-                put("used_at", System.currentTimeMillis())
-            },
-            SQLiteDatabase.CONFLICT_REPLACE,
-        )
-        synchronized(pointerState) {
-            val next = ConnectionPointer(
-                address = session.address,
-                activeServer = session.serverId,
-                activeAccount = session.accountId,
+    /** 成组提交目标服务器地址及活动会话指针，未获确认时不更新已确认快照。 */
+    fun selectConnection(address: String, session: Session?) {
+        updatePointer {
+            ConnectionPointer(
+                address = session?.address ?: address,
+                activeServer = session?.serverId,
+                activeAccount = session?.accountId,
             )
-            writePointer(next)
-            pointerState.pointer = next
+        }
+    }
+
+    fun saveSession(session: Session) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.insertWithOnConflict(
+                "sessions",
+                null,
+                ContentValues().apply {
+                    put("server_id", session.serverId)
+                    put("account_id", session.accountId)
+                    put("address", session.address)
+                    put("session_id", session.id)
+                    put("key_alias", session.keyAlias)
+                    put("used_at", System.currentTimeMillis())
+                },
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
+            updatePointer {
+                ConnectionPointer(
+                    address = session.address,
+                    activeServer = session.serverId,
+                    activeAccount = session.accountId,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
     }
 
@@ -169,11 +185,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
     }
 
     fun clearActive() {
-        synchronized(pointerState) {
-            val next = pointerState.pointer.copy(activeServer = null, activeAccount = null)
-            writePointer(next)
-            pointerState.pointer = next
-        }
+        updatePointer { it.copy(activeServer = null, activeAccount = null) }
     }
 
     companion object {
@@ -212,12 +224,26 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
     }
 
     fun forget(session: Session) {
-        writableDatabase.delete(
-            "sessions",
-            "server_id = ? AND account_id = ? AND session_id = ?",
-            arrayOf(session.serverId, session.accountId, session.id),
-        )
-        clearActive()
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete(
+                "sessions",
+                "server_id = ? AND account_id = ? AND session_id = ?",
+                arrayOf(session.serverId, session.accountId, session.id),
+            )
+            // 仅当被遗忘会话仍为当前活跃指针时才清空，并在指针写入失败时回滚数据库删除。
+            updatePointer(onlyIfChanged = true) { current ->
+                if (current.activeServer == session.serverId && current.activeAccount == session.accountId) {
+                    current.copy(activeServer = null, activeAccount = null)
+                } else {
+                    current
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
         DeviceKeys.delete(session.keyAlias)
     }
 

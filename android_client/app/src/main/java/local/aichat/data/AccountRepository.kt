@@ -382,8 +382,8 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
     @Synchronized
     fun forgetSession(expected: Session? = session): Boolean {
         if (session !== expected) return false
-        selection++
         session?.let(local::forget)
+        selection++
         session = null
         verified = null
         if (expected != null) ownership = SessionOwnership.TakenOver

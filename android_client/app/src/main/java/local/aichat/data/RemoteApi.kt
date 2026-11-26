@@ -10,6 +10,7 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.conflate
@@ -280,23 +281,28 @@ class RemoteApi {
                         t: Throwable,
                         response: Response?,
                     ) {
-                        val error = if (response != null) {
-                            val text = try {
-                                response.peekBody(2048).string()
-                            } catch (_: IOException) {
-                                ""
-                            }
-                            failure(response.code, text)
-                        } else {
-                            t
-                        }
-                        close(error)
+                        close(normalizeWebSocketFailure(t = t, response = response))
                     }
                 },
             )
         awaitClose { socket.cancel() }
     }
         .conflate()
+
+    /** 将非 IO 的实时通道异常收敛为 IOException，保留取消与严重错误传播。 */
+    private fun normalizeWebSocketFailure(t: Throwable, response: Response?): Throwable =
+        when {
+            response != null -> {
+                val text = try {
+                    response.peekBody(2048).string()
+                } catch (_: IOException) {
+                    ""
+                }
+                failure(response.code, text)
+            }
+            t is IOException || t is CancellationException || t is Error -> t
+            else -> IOException(t.message?.takeIf(String::isNotBlank) ?: "实时连接失败", t)
+        }
 
     /** 构造证明以后可以立即移除本机私钥，注销联网部分只占用短连接。 */
     internal fun revocation(session: Session, server: ServerIdentity): () -> Unit {

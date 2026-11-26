@@ -300,14 +300,23 @@ internal fun ConversationPage(
             recent.filter { it.id in deliveredIds && it.seq > tail && access.allows(it.seq) }
         }
     }
+    // 历史窗口与发件箱异步更新，已落库消息优先展示并从待发列表剔除，保证 LazyColumn key 唯一。
+    val confirmedIds = remember(messages, deliveries) {
+        buildSet(messages.size + deliveries.size) {
+            messages.forEach { add(it.id) }
+            deliveries.forEach { add(it.id) }
+        }
+    }
     val queued =
-        remember(state.chat.outbox, conversationId, access) {
+        remember(state.chat.outbox, conversationId, access, confirmedIds) {
             if (!access.canSend) emptyList()
-            else state.chat.outbox.filter { it.conversationId == conversationId }
+            else state.chat.outbox.filter { it.conversationId == conversationId && it.id !in confirmedIds }
         }
     val echoes = if (paging.atLatestWindow) deliveries else emptyList()
     val outbox = if (paging.atLatestWindow) queued else emptyList()
-    val displayed = remember(messages, echoes, outbox) { (messages + echoes + outbox).asReversed() }
+    val displayed = remember(messages, echoes, outbox) {
+        (messages + echoes + outbox).distinctBy(ChatMessage::id).asReversed()
+    }
     val messageIndex =
         remember(displayed) {
             displayed.mapIndexed { index, message -> message.id to index }.toMap()
