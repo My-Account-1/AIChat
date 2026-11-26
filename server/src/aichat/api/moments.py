@@ -7,8 +7,8 @@ from fastapi import APIRouter, Query
 from pydantic import BaseModel, Field, StringConstraints
 from starlette.concurrency import run_in_threadpool
 
-from aichat.contract import MOMENT_TEXT_LIMIT
 from aichat.api.dependencies import ApiServices, CurrentAccount
+from aichat.contract import MOMENT_AUDIENCE_LIMIT, MOMENT_TEXT_LIMIT
 
 Text = Annotated[str, StringConstraints(strip_whitespace = True, max_length = MOMENT_TEXT_LIMIT)]
 
@@ -19,7 +19,10 @@ class NewPost(BaseModel):
     id: UUID
     text: Text = ''
     image_ids: list[UUID] = Field(default_factory = list, max_length = 9)
-    audience: set[UUID] | None = Field(default = None, min_length = 1, max_length = 100)
+    audience: Annotated[
+        set[UUID],
+        Field(min_length = 1, json_schema_extra = {'maxItems': MOMENT_AUDIENCE_LIMIT}),
+    ] | None = None
 
 
 class NewComment(BaseModel):

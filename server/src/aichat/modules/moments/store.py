@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from aichat.contract import SyncKind
+from aichat.contract import MOMENT_AUDIENCE_LIMIT, SyncKind
 from aichat.modules.accounts import AccountError
 from aichat.modules.media.assets import asset_payload, resolve_asset
 from aichat.modules.moments.access import can_read, freeze_on_loss, reach, records
@@ -166,6 +166,12 @@ class Moments:
             ):
                 raise AccountError(message = '发布重试内容不一致', status = 409)
             return duplicate
+        if audience is not None and len(audience) > MOMENT_AUDIENCE_LIMIT:
+            raise AccountError(
+                message = f'最多指定 {MOMENT_AUDIENCE_LIMIT} 位好友',
+                status = 422,
+                code = 'moment_audience_limit',
+            )
         if not text and not images:
             raise AccountError(message = '请输入内容或添加图片')
         for ident in images:
@@ -179,7 +185,7 @@ class Moments:
             if asset.kind != 'image':
                 raise AccountError(message = '朋友圈附件需为图片')
         if audience is not None and (actor_id != account_id or set(audience) - (graph[account_id] - {account_id})):
-            raise AccountError(message = '部分角色已不是有效好友')
+            raise AccountError(message = '部分角色已不是有效好友', code = 'moment_audience_invalid')
         profile = session.get(entity = Account, ident = account_id)
         name = profile.nickname if actor_id == account_id else session.get(entity = Role, ident = actor_id).config['nickname']
         post = MomentRecord(

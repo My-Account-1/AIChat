@@ -4,6 +4,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal const val DEFAULT_MOMENT_PHOTO_NAME = "图片.png"
+internal const val MOMENT_AUDIENCE_LIMIT = 100
+
+internal fun Collection<String>?.isValidMomentAudience(): Boolean =
+    this == null || size in 1..MOMENT_AUDIENCE_LIMIT
 
 internal fun normalizedMediaName(raw: String?, fallback: String): String =
     raw?.takeIf(String::isNotBlank) ?: fallback

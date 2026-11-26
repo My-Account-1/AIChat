@@ -612,6 +612,7 @@ internal class MomentsRepository(
             }
             persistedAttempt
         } else {
+            require(audience.isValidMomentAudience()) { "请选择 1 至 $MOMENT_AUDIENCE_LIMIT 位好友" }
             val uploaded = images.map { (key, open) ->
                 val assetId = momentAssetId(id, key)
                 media.upload(kind = "image", input = open(), id = assetId, uploader = session)
@@ -665,11 +666,11 @@ internal class MomentsRepository(
             }
         }
         suspend fun clearRejectedAttemptIfDefinitive(error: ApiException) {
-            // 服务器先查同 ID 的原帖，再校验附件和受众；泛用错误和单次附件错误不能证明旧帖未提交。
-            val rejectedAfterLookup = error.status == 400 && error.message == "部分角色已不是有效好友"
+            // 受众错误在服务器按 ID 检查原帖之后返回，可以释放本次尝试并继续编辑。
+            val rejectedAudience = error.code == "moment_audience_limit" || error.code == "moment_audience_invalid"
             val rejectedFirstPost = !alreadyDispatched && error.status == 400 &&
                 (error.message == "请输入内容或添加图片" || error.message == "朋友圈附件需为图片")
-            if (rejectedAfterLookup || rejectedFirstPost) {
+            if (rejectedAudience || rejectedFirstPost) {
                 try {
                     accounts.commitProjection(scope) {
                         accounts.local.clearMomentAttempt(session, id)

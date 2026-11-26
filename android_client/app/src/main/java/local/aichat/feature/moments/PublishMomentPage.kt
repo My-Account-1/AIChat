@@ -46,10 +46,12 @@ import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.app.MomentDraftExit
 import local.aichat.data.DEFAULT_MOMENT_PHOTO_NAME
-import local.aichat.data.limitText
 import local.aichat.data.Friend
+import local.aichat.data.MOMENT_AUDIENCE_LIMIT
 import local.aichat.data.MomentDraft
 import local.aichat.data.MomentPhoto
+import local.aichat.data.isValidMomentAudience
+import local.aichat.data.limitText
 import local.aichat.data.resolveMediaUploadName
 import local.aichat.platform.mediaInput
 import local.aichat.ui.Avatar
@@ -225,7 +227,7 @@ internal fun PublishMomentPage(
     Header(title = "发布动态", back = ::goBack, containerColor = MaterialTheme.colorScheme.surface, backLabel = "取消") {
         Button(
             enabled = !busy && (syncedOwnMatch || (tupleAvailable && (namesReady || hasPersistedMedia) &&
-                (activeAttempt != null || selected == null || selected.isNotEmpty()) &&
+                (activeAttempt != null || selected.isValidMomentAudience()) &&
                 (text.isNotBlank() || photos.isNotEmpty()))),
             modifier = Modifier.padding(end = 14.dp),
             shape = RoundedCornerShape(7.dp),
@@ -243,7 +245,7 @@ internal fun PublishMomentPage(
                     else currentAttempt.audience.toSet().takeUnless { currentAttempt.publicAudience }
                 if (
                     (!hasPersistedAttemptMedia && photos.any(MomentPhoto::needsDisplayName)) ||
-                    (currentSelected != null && currentSelected.isEmpty()) ||
+                    (currentAttempt == null && !currentSelected.isValidMomentAudience()) ||
                     (text.isBlank() && photos.isEmpty()) ||
                     (currentAttempt != null &&
                         (currentAttempt.text != text.trim() || currentAttempt.photoIds != photos.map { it.id }))
@@ -423,10 +425,14 @@ private fun MomentAudiencePage(
     var anyone by rememberSaveable { mutableStateOf(initial == null) }
     var ids by rememberSaveable { mutableStateOf(initial.orEmpty().toList()) }
     val allowed = friends.map(Friend::id).toSet()
+    val selected = ids.filter { it in allowed }
     Header(title = "谁可以看", back = back) {
         TextButton(
-            onClick = { save(if (anyone) null else ids.filter { it in allowed }) },
-            enabled = anyone || ids.any { it in allowed },
+            onClick = {
+                val choice = if (anyone) null else ids.filter { it in allowed }
+                if (choice.isValidMomentAudience()) save(choice)
+            },
+            enabled = anyone || selected.isValidMomentAudience(),
         ) { Text("完成") }
     }
     LazyColumn(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
@@ -434,7 +440,7 @@ private fun MomentAudiencePage(
             Column(Modifier.selectableGroup()) {
                 AudienceOption("全部 AI 好友", selected = anyone) { anyone = true }
                 HorizontalDivider()
-                AudienceOption("指定好友", selected = !anyone) { anyone = false }
+                AudienceOption("指定好友（最多 $MOMENT_AUDIENCE_LIMIT 位）", selected = !anyone) { anyone = false }
                 HorizontalDivider()
             }
         }
@@ -445,8 +451,14 @@ private fun MomentAudiencePage(
                 }
             }
             items(friends, key = Friend::id) { friend ->
-                MomentPersonRow(friend, friend.id in ids) { checked ->
-                    ids = if (checked) ids + friend.id else ids - friend.id
+                val checked = friend.id in selected
+                MomentPersonRow(
+                    friend = friend,
+                    selected = checked,
+                    enabled = checked || selected.size < MOMENT_AUDIENCE_LIMIT,
+                ) { chosen ->
+                    val updated = if (chosen) (ids + friend.id).distinct() else ids - friend.id
+                    if (!chosen || updated.count { it in allowed } <= MOMENT_AUDIENCE_LIMIT) ids = updated
                 }
             }
         }
@@ -467,15 +479,20 @@ private fun AudienceOption(title: String, selected: Boolean, select: () -> Unit)
 }
 
 @Composable
-private fun MomentPersonRow(friend: Friend, selected: Boolean, toggle: (Boolean) -> Unit) {
+private fun MomentPersonRow(
+    friend: Friend,
+    selected: Boolean,
+    enabled: Boolean,
+    toggle: (Boolean) -> Unit,
+) {
     Row(
         Modifier.fillMaxWidth().heightIn(min = 52.dp)
-            .toggleable(value = selected, role = Role.Checkbox, onValueChange = toggle)
+            .toggleable(value = selected, enabled = enabled, role = Role.Checkbox, onValueChange = toggle)
             .padding(horizontal = 18.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Avatar(size = 32, imageData = friend.avatar, description = null)
         Text(friend.displayName, Modifier.weight(1f).padding(horizontal = 12.dp))
-        Checkbox(checked = selected, onCheckedChange = null)
+        Checkbox(checked = selected, enabled = enabled, onCheckedChange = null)
     }
 }
