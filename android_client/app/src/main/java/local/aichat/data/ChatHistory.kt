@@ -1,5 +1,9 @@
 package local.aichat.data
 
+import android.database.sqlite.SQLiteDatabaseLockedException
+import android.database.sqlite.SQLiteException
+import android.database.sqlite.SQLiteFullException
+import android.database.sqlite.SQLiteTableLockedException
 import android.net.Uri
 import java.io.IOException
 import java.util.TreeMap
@@ -45,6 +49,12 @@ internal data class HistoryReadScope(
     val snapshot: Long,
     val ranges: Map<String, HistoryAccess>,
 )
+
+/** 历史窗口与共享群头像的纯离线缓存仅对容量满或锁争用降级。 */
+internal fun SQLiteException.isTransientCacheWriteFailure(): Boolean =
+    this is SQLiteFullException ||
+        this is SQLiteDatabaseLockedException ||
+        this is SQLiteTableLockedException
 
 /** 会话范围在请求期间变化，页面应等待新的投影。 */
 internal class HistoryChanged : IOException("会话历史已更新，请重新加载")
@@ -231,17 +241,23 @@ internal class ChatHistory(
         val result = MessageWindow.from(value)
         val range = scope.ranges.getValue(id)
         if (!range.allows(result.latestSeq) || result.messages.any { !range.allows(it.seq) }) throw HistoryChanged()
-        accounts.commit(session) {
-            local.readProjection {
-                requireHistory(scope, id)
-                val head = position.isEmpty()
-                val key = position.ifEmpty { "head" }
-                val existing = cachedPages(local.entity(session, "chat_window", id))
-                    .filterNot { it.getString("key") == key }
-                val saved = listOf(value.put("key", key).put("head", head)) + existing
-                val pages = saved.filter { it.getBoolean("head") } + saved.filterNot { it.getBoolean("head") }.take(7)
-                local.saveEntity(session, "chat_window", id, JSONObject().put("pages", JSONArray(pages)))
+        var verified = false
+        try {
+            accounts.commit(session) {
+                local.readProjection {
+                    requireHistory(scope, id)
+                    verified = true
+                    val head = position.isEmpty()
+                    val key = position.ifEmpty { "head" }
+                    val existing = cachedPages(local.entity(session, "chat_window", id))
+                        .filterNot { it.getString("key") == key }
+                    val saved = listOf(value.put("key", key).put("head", head)) + existing
+                    val pages = saved.filter { it.getBoolean("head") } + saved.filterNot { it.getBoolean("head") }.take(7)
+                    local.saveEntity(session, "chat_window", id, JSONObject().put("pages", JSONArray(pages)))
+                }
             }
+        } catch (error: SQLiteException) {
+            if (!verified || !error.isTransientCacheWriteFailure()) throw error
         }
         return result
     }

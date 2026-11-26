@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.filter
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.app.imageAssets
+import local.aichat.app.momentCommentTargetKey
 import local.aichat.data.Friend
 import local.aichat.data.MediaAsset
 import local.aichat.data.MomentPerson
@@ -57,6 +58,8 @@ internal fun MomentsPage(
     var actionPost by remember { mutableStateOf<String?>(null) }
     var commentPost by rememberSaveable { mutableStateOf<String?>(null) }
     var replyTo by rememberSaveable { mutableStateOf<String?>(null) }
+    var keepOpenAfterCleanup by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingDraftRemovals by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     var previewPost by rememberSaveable { mutableStateOf<String?>(null) }
     var previewId by rememberSaveable { mutableStateOf<String?>(null) }
     val friends = remember(state.chat.friends) { state.chat.friends.associateBy(Friend::id) }
@@ -69,25 +72,46 @@ internal fun MomentsPage(
     fun closeComment() {
         commentPost = null
         replyTo = null
+        keepOpenAfterCleanup = null
     }
 
     val post = state.chat.moments.firstOrNull { it.id == commentPost }
     val parent = post?.comments?.firstOrNull { it.id == replyTo }
     val commentAvailable = post != null && (replyTo == null || parent != null)
+    val activeTargetKey = if (post != null && commentAvailable) {
+        momentCommentTargetKey(post.id, replyTo)
+    } else {
+        null
+    }
+    LaunchedEffect(activeTargetKey, pendingDraftRemovals) {
+        // SaveableStateProvider 卸载后再移除目标键，确保底层 savedStates 彻底清掉旧草稿。
+        val removable = pendingDraftRemovals.filter { it != activeTargetKey }
+        if (removable.isNotEmpty()) {
+            removable.forEach(commentDrafts::removeState)
+            pendingDraftRemovals = ArrayList(pendingDraftRemovals.filterNot { it in removable })
+        }
+    }
     LaunchedEffect(commentPost, commentAvailable) {
         if (commentPost != null && !commentAvailable) {
             closeComment()
             model.showError("这条动态或评论已不可见")
         }
     }
+    val selectedActionPost = actionPost
+    val visibleActionPost = selectedActionPost?.takeIf { id -> state.chat.moments.any { it.id == id } }
+    LaunchedEffect(selectedActionPost, visibleActionPost) {
+        if (selectedActionPost != null && visibleActionPost == null && actionPost == selectedActionPost) {
+            actionPost = null
+        }
+    }
     fun goBack() {
         when {
+            visibleActionPost != null -> actionPost = null
             commentAvailable -> closeComment()
-            actionPost != null -> actionPost = null
             else -> back()
         }
     }
-    BackHandler(enabled = commentAvailable || actionPost != null) { goBack() }
+    BackHandler(enabled = commentAvailable || visibleActionPost != null) { goBack() }
     Header(title = "朋友圈", back = ::goBack) {
         IconButton(onClick = publish, enabled = !state.busy) {
             Icon(Icons.Outlined.CameraAlt, contentDescription = "发布动态")
@@ -129,7 +153,7 @@ internal fun MomentsPage(
                     enabled = !state.busy,
                     replyTo = replyTo.takeIf { commentPost == item.id },
                     keyboardInset = { ime.getBottom(density) },
-                    actionsOpen = actionPost == item.id,
+                    actionsOpen = visibleActionPost == item.id,
                     toggleActions = { actionPost = if (actionPost == item.id) null else item.id },
                     openAuthor = { openAuthor(item.author.id) },
                     preview = {
@@ -141,6 +165,12 @@ internal fun MomentsPage(
                         model.momentLike(account, item.id, !item.liked)
                     },
                     comment = { id ->
+                        val clickedKey = momentCommentTargetKey(item.id, id)
+                        if (clickedKey in pendingDraftRemovals && clickedKey != activeTargetKey) {
+                            commentDrafts.removeState(clickedKey)
+                            pendingDraftRemovals = ArrayList(pendingDraftRemovals - clickedKey)
+                        }
+                        keepOpenAfterCleanup = clickedKey.takeIf { !state.busy && it != activeTargetKey }
                         actionPost = null
                         replyTo = id
                         commentPost = item.id
@@ -150,21 +180,42 @@ internal fun MomentsPage(
             }
         }
         if (post != null && commentAvailable) {
-            val targetKey = post.id + ":" + replyTo.orEmpty()
+            val targetKey = momentCommentTargetKey(post.id, replyTo)
+            val confirmedCommentId = state.confirmedMomentComments[targetKey]
+                ?.takeIf { state.accountScope === account && it.postId == post.id && it.replyTo == replyTo }
+                ?.commentId
             commentDrafts.SaveableStateProvider(targetKey) {
                 MomentCommentBar(
                     account = account,
                     limit = state.chat.momentTextLimit,
                     postId = post.id,
+                    replyTo = parent?.id,
+                    authorId = profile.id,
+                    comments = post.comments,
+                    confirmedCommentId = confirmedCommentId,
                     target = parent?.let { personName(it.author) },
                     friends = state.chat.friends.filter { it.state == "active" },
                     model = model,
                     busy = state.busy,
-                    send = { id, text, mentions ->
-                        model.momentComment(account, post.id, id, text, parent?.id, mentions) {
+                    onConfirmed = { confirmedId ->
+                        model.consumeConfirmedMomentComment(account, targetKey, confirmedId)
+                        if (keepOpenAfterCleanup == targetKey) {
+                            keepOpenAfterCleanup = null
+                        } else {
                             commentDrafts.removeState(targetKey)
+                            if (targetKey !in pendingDraftRemovals) {
+                                pendingDraftRemovals = ArrayList(pendingDraftRemovals + targetKey)
+                            }
                             closeComment()
                         }
+                    },
+                    onStaleConfirmation = { staleId ->
+                        model.consumeConfirmedMomentComment(account, targetKey, staleId)
+                        if (keepOpenAfterCleanup == targetKey) keepOpenAfterCleanup = null
+                    },
+                    send = { id, text, mentions ->
+                        keepOpenAfterCleanup = null
+                        model.momentComment(account, post.id, id, text, parent?.id, mentions)
                     },
                 )
             }

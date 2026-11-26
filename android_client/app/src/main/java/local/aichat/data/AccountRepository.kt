@@ -1,5 +1,6 @@
 package local.aichat.data
 
+import android.database.sqlite.SQLiteException
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
@@ -22,7 +23,10 @@ internal class ConnectionConfiguration(message: String) : IOException(message)
 internal class DeviceCredentialLost : IOException("本机登录凭据已失效，请重新登录")
 
 /** 页面使用账号实例保留发起操作时的登录身份。 */
-class AccountScope internal constructor(internal val session: Session)
+class AccountScope internal constructor(
+    internal val session: Session,
+    internal val id: String = UUID.randomUUID().toString(),
+)
 
 internal data class RequestFailure(val session: Session, val epoch: Long, val error: IOException)
 /** 在同一个登录会话内区分恢复前后的数据。 */
@@ -30,12 +34,22 @@ internal data class ProjectionScope(val session: Session, val baseline: Long)
 
 /** 维护本地会话、已确认的服务端作用域与同步游标。 */
 class AccountRepository(val local: LocalStore, private val remote: RemoteApi = RemoteApi()) {
+    internal sealed interface RestoreResult {
+        data class Restored(val session: Session) : RestoreResult
+        data object SignedOut : RestoreResult
+        data object Superseded : RestoreResult
+    }
+
+    private enum class SessionOwnership { Pending, Restored, TakenOver }
+
     @Volatile
-    var session: Session? = local.activeSession()
+    var session: Session? = null
         private set
 
     private val networkGeneration = AtomicLong()
     private var selection = 0L
+    private var activeSelections = 0
+    private var ownership = SessionOwnership.Pending
     private data class Verified(val session: Session, val generation: Long, val server: ServerIdentity)
     @Volatile
     private var verified: Verified? = null
@@ -51,63 +65,100 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         networkGeneration.incrementAndGet()
     }
 
+    /** 仅在尚未被显式登录、选服或注销接管时读取持久会话指针并提交一次。 */
+    internal fun restoreSession(): RestoreResult {
+        val attempt = synchronized(this) {
+            if (activeSelections > 0) return RestoreResult.Superseded
+            when (ownership) {
+                SessionOwnership.TakenOver -> return RestoreResult.Superseded
+                SessionOwnership.Restored ->
+                    return session?.let(RestoreResult::Restored) ?: RestoreResult.SignedOut
+                SessionOwnership.Pending -> selection
+            }
+        }
+        val loaded = local.activeSession()
+        return synchronized(this) {
+            if (ownership != SessionOwnership.Pending || activeSelections > 0 || selection != attempt) {
+                return RestoreResult.Superseded
+            }
+            session = loaded
+            verified = null
+            ownership = SessionOwnership.Restored
+            if (loaded != null) RestoreResult.Restored(loaded) else RestoreResult.SignedOut
+        }
+    }
+
     suspend fun selectServer(input: String) {
         val address = serverAddress(input)
-        val attempt = synchronized(this) { ++selection }
-        val server = identify(address)
-        synchronized(this) {
-            checkSelection(attempt)
-            val previous = local.session(serverId = server.id)?.takeIf { it.address == address }
-            local.address = address
-            local.clearActive()
-            session = previous
-            previous?.let(local::saveSession)
-            verified = previous?.let { Verified(it, networkGeneration.get(), server) }
+        val attempt = synchronized(this) {
+            activeSelections++
+            ++selection
+        }
+        try {
+            val server = identify(address)
+            synchronized(this) {
+                checkSelection(attempt)
+                val previous = local.session(serverId = server.id)?.takeIf { it.address == address }
+                local.selectConnection(address = address, session = previous)
+                session = previous
+                verified = previous?.let { Verified(it, networkGeneration.get(), server) }
+                ownership = SessionOwnership.TakenOver
+            }
+        } finally {
+            synchronized(this) { activeSelections-- }
         }
     }
 
     suspend fun login(username: String, password: String) {
-        val (address, attempt) = synchronized(this) { local.address to ++selection }
-        val server = identify(address)
-        val generation = networkGeneration.get()
-        val alias = "aichat.device.${UUID.randomUUID()}"
+        val (address, attempt) = synchronized(this) {
+            activeSelections++
+            local.address to ++selection
+        }
         try {
-            val result =
-                remote.request(
+            val server = identify(address)
+            val generation = networkGeneration.get()
+            val alias = "aichat.device.${UUID.randomUUID()}"
+            try {
+                val result =
+                    remote.request(
+                        address = address,
+                        path = "/v1/auth/login",
+                        method = "POST",
+                        body =
+                            JSONObject()
+                                .put("username", username.trim())
+                                .put("password", password)
+                                .put("device_id", local.deviceId)
+                                .put("server_id", server.id)
+                                .put("instance", server.instance)
+                                .put("public_key", DeviceKeys.create(alias)),
+                    )
+                if (result.getString("server_id") != server.id) {
+                    throw SessionChanged("服务器身份已变化，请重新连接")
+                }
+                val account = result.getJSONObject("account")
+                val signedIn = Session(
+                    serverId = server.id,
+                    accountId = account.getString("id"),
                     address = address,
-                    path = "/v1/auth/login",
-                    method = "POST",
-                    body =
-                        JSONObject()
-                            .put("username", username.trim())
-                            .put("password", password)
-                            .put("device_id", local.deviceId)
-                            .put("server_id", server.id)
-                            .put("instance", server.instance)
-                            .put("public_key", DeviceKeys.create(alias)),
+                    id = result.getString("session_id"),
+                    keyAlias = alias,
                 )
-            if (result.getString("server_id") != server.id) {
-                throw SessionChanged("服务器身份已变化，请重新连接")
-            }
-            val account = result.getJSONObject("account")
-            val signedIn = Session(
-                serverId = server.id,
-                accountId = account.getString("id"),
-                address = address,
-                id = result.getString("session_id"),
-                keyAlias = alias,
-            )
-            synchronized(this) {
-                checkSelection(attempt)
-                val previous = local.session(server.id, signedIn.accountId)
-                local.saveConfirmedProjection(signedIn, SyncKind.Profile, account, replace = true)
-                local.saveSession(signedIn)
-                session = signedIn
-                verified = Verified(signedIn, generation, server)
-                previous?.let { DeviceKeys.delete(it.keyAlias) }
+                synchronized(this) {
+                    checkSelection(attempt)
+                    val previous = local.session(server.id, signedIn.accountId)
+                    local.saveConfirmedProjection(signedIn, SyncKind.Profile, account, replace = true)
+                    local.saveSession(signedIn)
+                    session = signedIn
+                    verified = Verified(signedIn, generation, server)
+                    ownership = SessionOwnership.TakenOver
+                    previous?.let { DeviceKeys.delete(it.keyAlias) }
+                }
+            } finally {
+                if (session?.keyAlias != alias) DeviceKeys.delete(alias)
             }
         } finally {
-            if (session?.keyAlias != alias) DeviceKeys.delete(alias)
+            synchronized(this) { activeSelections-- }
         }
     }
 
@@ -289,6 +340,8 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
             pullEvents(expected)
         } catch (_: IOException) {
             // 保留已确认的写入结果，由连接重试推进游标。
+        } catch (_: SQLiteException) {
+            // 保留已确认的写入结果，由连接重试推进游标。
         }
     }
 
@@ -333,6 +386,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         session?.let(local::forget)
         session = null
         verified = null
+        if (expected != null) ownership = SessionOwnership.TakenOver
         return true
     }
 

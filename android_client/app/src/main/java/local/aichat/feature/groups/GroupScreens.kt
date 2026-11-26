@@ -14,8 +14,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import java.util.UUID
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
+import local.aichat.app.DestructiveAction
+import local.aichat.data.AccountScope
 import local.aichat.data.ChatSummary
 import local.aichat.data.Friend
 import local.aichat.data.GroupInfo
@@ -24,19 +27,47 @@ import local.aichat.data.SharedGroup
 import local.aichat.ui.*
 import org.json.JSONObject
 
+private fun validGroupSelection(selected: List<String>, validIds: Set<String>): Set<String> =
+    selected.filterTo(LinkedHashSet()) { it in validIds }
+
+private data class PendingRoleNickname(
+    val intentId: String,
+    val account: AccountScope,
+    val groupId: String,
+    val roleId: String,
+    val initialNickname: String,
+)
+
+private data class PendingGroupEdit(
+    val intentId: String,
+    val account: AccountScope,
+    val groupId: String,
+    val field: String,
+    val title: String,
+    val initialValue: String,
+    val optional: Boolean,
+)
+
+private enum class EditSubmitResult { Accepted, Busy, Invalid }
+
 @Composable
 internal fun SelectGroupMembers(
     state: AppState,
     group: GroupInfo?,
+    model: AppViewModel? = null,
     back: () -> Unit,
-    rename: ((String, String) -> Unit)? = null,
+    rename: ((AccountScope, String, String) -> Boolean)? = null,
     save: (String, Set<String>) -> Unit,
 ) {
-    var title by rememberSaveable(group?.id) { mutableStateOf(group?.title.orEmpty()) }
-    var memberSearch by rememberSaveable(group?.id) { mutableStateOf("") }
-    var nicknameRole by remember(group?.id) { mutableStateOf<Friend?>(null) }
+    val identity = state.identityKey
+    val targetGroupId = group?.id
+    var title by rememberSaveable(identity, targetGroupId) { mutableStateOf(group?.title.orEmpty()) }
+    var memberSearch by rememberSaveable(identity, targetGroupId) { mutableStateOf("") }
+    var pendingNickname by remember(state.accountScope, targetGroupId) {
+        mutableStateOf<PendingRoleNickname?>(null)
+    }
     var selected by
-        rememberSaveable(group?.id) {
+        rememberSaveable(identity, targetGroupId) {
             mutableStateOf<List<String>>(
                 ArrayList(group?.members.orEmpty().filter { it.active }.map { it.roleId })
             )
@@ -45,6 +76,15 @@ internal fun SelectGroupMembers(
     val candidates = remember(state.chat.friends) {
         state.chat.friends.filter { it.state != "revoked" }.sortedBy(Friend::displayName)
     }
+    val validIds = remember(candidates) { candidates.mapTo(HashSet()) { it.id } }
+    val effectiveSelected = remember(selected, validIds) { validGroupSelection(selected, validIds) }
+    val latestIdentity by rememberUpdatedState(identity)
+    val latestTargetGroupId by rememberUpdatedState(targetGroupId)
+    val latestGroup by rememberUpdatedState(group)
+    val latestValidIds by rememberUpdatedState(validIds)
+    val latestBusy by rememberUpdatedState(state.busy)
+    val latestSave by rememberUpdatedState(save)
+    val latestRename by rememberUpdatedState(rename)
     val identities = remember(candidates, group) {
         candidates.map { friend ->
             MentionOption(
@@ -74,14 +114,18 @@ internal fun SelectGroupMembers(
                 Text(if (term.isBlank()) "还没有可选好友" else "没有匹配的好友", modifier = Modifier.padding(20.dp))
             }
             items(friends, key = { it.id }) { friend ->
-                val checked = friend.id in selected
+                val checked = friend.id in effectiveSelected
                 Row(
                     Modifier.fillMaxWidth()
                         .heightIn(min = 56.dp)
                         .toggleable(value = checked, enabled = !state.busy, role = Role.Checkbox) {
                             value ->
-                            selected =
-                                ArrayList(if (value) selected + friend.id else selected - friend.id)
+                            if (!latestBusy && latestIdentity == identity && latestTargetGroupId == targetGroupId) {
+                                val current = validGroupSelection(selected, latestValidIds)
+                                selected = ArrayList(
+                                    if (value && friend.id in latestValidIds) current + friend.id else current - friend.id
+                                )
+                            }
                         }
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -94,8 +138,30 @@ internal fun SelectGroupMembers(
                             Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                         }
                     }
-                    if (rename != null && group?.members?.any { it.roleId == friend.id && it.active } == true) {
-                        TextButton(onClick = { nicknameRole = friend }, enabled = !state.busy) {
+                    if (rename != null && model != null && group?.members?.any { it.roleId == friend.id && it.active } == true) {
+                        TextButton(
+                            onClick = {
+                                val pageAccount = state.accountScope ?: return@TextButton
+                                val live = model.state.value
+                                val account = live.accountScope ?: return@TextButton
+                                if (account !== pageAccount || !model.isCurrentAccount(account)) return@TextButton
+                                val liveGroup = live.chat.groups.firstOrNull {
+                                    it.id == group.id && it.state != "dissolved"
+                                } ?: return@TextButton
+                                val liveMember = liveGroup.members.firstOrNull {
+                                    it.roleId == friend.id && it.active
+                                } ?: return@TextButton
+                                if (live.chat.friends.none { it.id == friend.id && it.state != "revoked" }) return@TextButton
+                                pendingNickname = PendingRoleNickname(
+                                    intentId = UUID.randomUUID().toString(),
+                                    account = account,
+                                    groupId = liveGroup.id,
+                                    roleId = friend.id,
+                                    initialNickname = liveMember.nickname,
+                                )
+                            },
+                            enabled = !state.busy,
+                        ) {
                             Text("群昵称")
                         }
                     }
@@ -105,32 +171,74 @@ internal fun SelectGroupMembers(
         }
         Box(Modifier.padding(16.dp)) {
             PrimaryButton(
-                text = if (group == null) "创建群聊（${selected.size}）" else "保存成员（${selected.size}）",
+                text = if (group == null) "创建群聊（${effectiveSelected.size}）" else "保存成员（${effectiveSelected.size}）",
                 busy = state.busy,
-                enabled = group != null || (title.isNotBlank() && selected.isNotEmpty()),
-                click = { save(title.trim(), selected.toSet()) },
+                enabled = !state.busy && (group != null || (title.isNotBlank() && effectiveSelected.isNotEmpty())),
+                click = {
+                    if (!latestBusy && latestIdentity == identity && latestTargetGroupId == targetGroupId) {
+                        val current = validGroupSelection(selected, latestValidIds)
+                        if (latestGroup != null || (title.isNotBlank() && current.isNotEmpty())) {
+                            latestSave(title.trim(), current)
+                        }
+                    }
+                },
             )
         }
     }
-    nicknameRole?.let { role ->
-        val member = group?.members?.firstOrNull { it.roleId == role.id && it.active }
-        if (member != null) EditGroupDialog(
-            field = EditGroupValue("群昵称", member.nickname) { rename?.invoke(role.id, it) },
-            dismiss = { nicknameRole = null },
-            busy = state.busy,
-        )
+    if (model != null) {
+        fun isRoleNicknameValid(current: AppState, intent: PendingRoleNickname): Boolean {
+            if (current.accountScope !== intent.account || !model.isCurrentAccount(intent.account)) return false
+            val liveGroup = current.chat.groups.firstOrNull {
+                it.id == intent.groupId && it.state != "dissolved"
+            } ?: return false
+            val activeMember = liveGroup.members.any { it.roleId == intent.roleId && it.active }
+            val activeRole = current.chat.friends.any { it.id == intent.roleId && it.state != "revoked" }
+            return activeMember && activeRole
+        }
+        fun clearNickname(intent: PendingRoleNickname) {
+            if (pendingNickname?.intentId == intent.intentId) pendingNickname = null
+        }
+        val activeNickname = pendingNickname?.takeIf { isRoleNicknameValid(state, it) }
+        LaunchedEffect(pendingNickname, activeNickname) {
+            val stale = pendingNickname
+            if (stale != null && activeNickname == null) clearNickname(stale)
+        }
+        activeNickname?.let { intent ->
+            EditGroupDialog(
+                field = EditGroupValue(
+                    intentId = intent.intentId,
+                    title = "群昵称",
+                    value = intent.initialNickname,
+                ) { trimmed ->
+                    if (pendingNickname?.intentId != intent.intentId || !isRoleNicknameValid(model.state.value, intent)) {
+                        EditSubmitResult.Invalid
+                    } else {
+                        val accepted = latestRename?.invoke(intent.account, intent.roleId, trimmed) == true
+                        when {
+                            accepted -> EditSubmitResult.Accepted
+                            !isRoleNicknameValid(model.state.value, intent) -> EditSubmitResult.Invalid
+                            else -> EditSubmitResult.Busy
+                        }
+                    }
+                },
+                dismiss = { clearNickname(intent) },
+                busy = state.busy,
+            )
+        }
     }
 }
 
 private data class EditGroupValue(
+    val intentId: String,
     val title: String,
     val value: String,
     val optional: Boolean = true,
-    val save: (String) -> Unit,
+    val submit: (String) -> EditSubmitResult,
 )
 
 @Composable
 internal fun GroupSettings(
+    entryKey: String,
     state: AppState,
     group: GroupInfo,
     model: AppViewModel,
@@ -141,8 +249,38 @@ internal fun GroupSettings(
     search: () -> Unit,
     copyToShared: () -> Unit,
 ) {
-    var edit by remember { mutableStateOf<EditGroupValue?>(null) }
-    var confirmation by remember { mutableStateOf<JSONObject?>(null) }
+    var pendingEdit by remember(state.accountScope, group.id) { mutableStateOf<PendingGroupEdit?>(null) }
+    fun isGroupEditValid(current: AppState, intent: PendingGroupEdit): Boolean =
+        current.accountScope === intent.account &&
+            model.isCurrentAccount(intent.account) &&
+            current.chat.groups.any { it.id == intent.groupId && it.state != "dissolved" }
+    fun clearEdit(intent: PendingGroupEdit) {
+        if (pendingEdit?.intentId == intent.intentId) pendingEdit = null
+    }
+    fun openEdit(field: String, title: String, optional: Boolean = true) {
+        val pageAccount = state.accountScope ?: return
+        val live = model.state.value
+        val account = live.accountScope ?: return
+        if (account !== pageAccount || !model.isCurrentAccount(account)) return
+        val liveGroup = live.chat.groups.firstOrNull {
+            it.id == group.id && it.state != "dissolved"
+        } ?: return
+        val initialValue = if (field == "title") liveGroup.title else liveGroup.userNickname
+        pendingEdit = PendingGroupEdit(
+            intentId = UUID.randomUUID().toString(),
+            account = account,
+            groupId = liveGroup.id,
+            field = field,
+            title = title,
+            initialValue = initialValue,
+            optional = optional,
+        )
+    }
+    val activeEdit = pendingEdit?.takeIf { isGroupEditValid(state, it) }
+    LaunchedEffect(pendingEdit, activeEdit) {
+        val stale = pendingEdit
+        if (stale != null && activeEdit == null) clearEdit(stale)
+    }
     val roster = group.mentionOptions(state.chat, displayRemarks = true)
     val identities = roster.distinctIdentities()
     Header(title = "群聊信息", back = back)
@@ -170,22 +308,12 @@ internal fun GroupSettings(
             SettingRow(
                 "群聊名称",
                 value = group.title,
-                click = {
-                    edit =
-                        EditGroupValue("群聊名称", group.title, optional = false) {
-                            model.groupField(group.id, "title", it)
-                        }
-                },
+                click = { openEdit(field = "title", title = "群聊名称", optional = false) },
             )
             SettingRow(
                 "我在本群的昵称",
                 value = group.userNickname,
-                click = {
-                    edit =
-                        EditGroupValue("我在本群的昵称", group.userNickname) {
-                            model.groupField(group.id, "user_nickname", it)
-                        }
-                },
+                click = { openEdit(field = "user_nickname", title = "我在本群的昵称") },
             )
             HorizontalDivider(thickness = .5.dp)
             Spacer(Modifier.height(10.dp))
@@ -216,40 +344,61 @@ internal fun GroupSettings(
                 modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).height(56.dp),
                 enabled = !state.busy,
                 onClick = {
-                    model.requestDissolution(group.id) { confirmation = it }
+                    state.accountScope?.let { model.requestDissolution(it, entryKey, group.id) }
                 },
             ) {
                 Text("解散群聊", color = MaterialTheme.colorScheme.error)
             }
         }
     }
-    edit?.let { field ->
-        EditGroupDialog(field, dismiss = { edit = null }, busy = state.busy)
-    }
-    confirmation?.let { token ->
-        val id = token.getString("confirmation_id")
-        TimedGroupDissolution(
-            token = id,
-            seconds = token.getDouble("wait_seconds"),
-            text = "解散后会从消息列表移除该群。",
+    activeEdit?.let { intent ->
+        EditGroupDialog(
+            field = EditGroupValue(
+                intentId = intent.intentId,
+                title = intent.title,
+                value = intent.initialValue,
+                optional = intent.optional,
+            ) { trimmed ->
+                if (pendingEdit?.intentId != intent.intentId || !isGroupEditValid(model.state.value, intent)) {
+                    EditSubmitResult.Invalid
+                } else {
+                    val accepted = model.groupField(
+                        id = intent.groupId,
+                        field = intent.field,
+                        value = trimmed,
+                        account = intent.account,
+                    )
+                    when {
+                        accepted -> EditSubmitResult.Accepted
+                        !isGroupEditValid(model.state.value, intent) -> EditSubmitResult.Invalid
+                        else -> EditSubmitResult.Busy
+                    }
+                }
+            },
+            dismiss = { clearEdit(intent) },
             busy = state.busy,
-            dismiss = { confirmation = null },
-            confirm = { model.dissolveGroup(group.id, id) },
         )
     }
+    PendingDestructiveDialog(
+        state = state, model = model, entryKey = entryKey,
+        action = DestructiveAction.DissolveGroup, targetId = group.id,
+        text = "解散后会从消息列表移除该群。",
+    )
 }
 
 @Composable
 private fun EditGroupDialog(field: EditGroupValue, dismiss: () -> Unit, busy: Boolean) {
-    var value by remember(field) { mutableStateOf(field.value) }
+    var value by remember(field.intentId) { mutableStateOf(field.value) }
     AlertDialog(
         onDismissRequest = dismiss,
         title = { Text(field.title) },
         text = { Field(value, { value = it.take(64) }, field.title, enabled = !busy) },
         confirmButton = {
             TextButton(enabled = !busy && (field.optional || value.isNotBlank()), onClick = {
-                dismiss()
-                field.save(value.trim())
+                when (field.submit(value.trim())) {
+                    EditSubmitResult.Accepted, EditSubmitResult.Invalid -> dismiss()
+                    EditSubmitResult.Busy -> Unit
+                }
             }) { Text("保存") }
         },
         dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },

@@ -1,5 +1,6 @@
 package local.aichat.data
 
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
 import java.net.ConnectException
@@ -25,11 +26,20 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.BufferedSink
-import okio.source
 import org.json.JSONException
 import org.json.JSONObject
 
 class ApiException(val status: Int, message: String, val code: String? = null) : IOException(message)
+
+/** 本地上传源在打开、读取或关闭时失效，继承 FileNotFoundException 以保留 OkHttp 不重放语义。 */
+internal class UploadSourceUnavailable(
+    message: String,
+    cause: Throwable? = null,
+) : FileNotFoundException(message) {
+    init {
+        if (cause != null) initCause(cause)
+    }
+}
 
 internal val ApiException.canResign: Boolean
     get() = code == "server_instance" || code == "stale_proof"
@@ -39,10 +49,70 @@ internal enum class RequestDisposition { Reconnect, Retry, Rejected }
 internal fun IOException.requestDisposition(): RequestDisposition = when {
     this is SessionChanged || this is DeviceCredentialLost || this is ConnectionConfiguration ->
         RequestDisposition.Reconnect
+    this is UploadSourceUnavailable -> RequestDisposition.Rejected
     this is ApiException && (status == 401 || code == "device_time") -> RequestDisposition.Reconnect
     this !is ApiException || canResign || status in 500..599 || status in setOf(408, 425, 429) ->
         RequestDisposition.Retry
     else -> RequestDisposition.Rejected
+}
+
+private inline fun <T> readUploadSource(action: () -> T): T =
+    try {
+        action()
+    } catch (error: UploadSourceUnavailable) {
+        throw error
+    } catch (error: IllegalArgumentException) {
+        throw UploadSourceUnavailable(
+            message = error.message?.takeIf(String::isNotBlank) ?: "无法读取所选附件，请重新选择",
+            cause = error,
+        )
+    } catch (error: SecurityException) {
+        throw UploadSourceUnavailable(
+            message = "无法读取所选附件，请重新选择",
+            cause = error,
+        )
+    } catch (error: FileNotFoundException) {
+        if (error.javaClass == FileNotFoundException::class.java) {
+            throw UploadSourceUnavailable(
+                message = "找不到所选附件，请重新选择",
+                cause = error,
+            )
+        }
+        throw error
+    }
+
+private fun closeUploadSource(stream: InputStream, primary: Throwable?) {
+    if (primary != null) {
+        try {
+            stream.close()
+        } catch (suppressed: Throwable) {
+            primary.addSuppressed(suppressed)
+        }
+        return
+    }
+    readUploadSource(stream::close)
+}
+
+/** 仅转换本地上传源的打开、读取与关闭错误，不介入网络写入和取消异常。 */
+private inline fun consumeUploadSource(
+    input: MediaInput,
+    consume: (buffer: ByteArray, count: Int) -> Unit,
+) {
+    val stream = readUploadSource { input.open() }
+    var primary: Throwable? = null
+    try {
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        while (true) {
+            val count = readUploadSource { stream.read(buffer) }
+            if (count == -1) break
+            if (count > 0) consume(buffer, count)
+        }
+    } catch (error: Throwable) {
+        primary = error
+        throw error
+    } finally {
+        closeUploadSource(stream, primary)
+    }
 }
 
 internal fun IOException.connectionFailure(): Boolean =
@@ -112,7 +182,9 @@ class RemoteApi {
                 override fun contentLength() = input.size
 
                 override fun writeTo(sink: BufferedSink) {
-                    input.open().source().use { source -> sink.writeAll(source) }
+                    consumeUploadSource(input) { buffer, count ->
+                        sink.write(buffer, 0, count)
+                    }
                 }
             }
         val request =
@@ -121,13 +193,8 @@ class RemoteApi {
                 .put(body)
                 .build()
         val digest = sha256()
-        input.open().use { source ->
-            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-            while (true) {
-                val count = source.read(buffer)
-                if (count == -1) break
-                digest.update(buffer, 0, count)
-            }
+        consumeUploadSource(input) { buffer, count ->
+            digest.update(buffer, 0, count)
         }
         return mediaClient.newCall(signed(request, session, server, digest.digest())).read { response ->
             val text = response.body.string()
@@ -213,11 +280,17 @@ class RemoteApi {
                         t: Throwable,
                         response: Response?,
                     ) {
-                        close(
-                            if (response != null)
-                                failure(response.code, response.peekBody(2048).string())
-                            else t
-                        )
+                        val error = if (response != null) {
+                            val text = try {
+                                response.peekBody(2048).string()
+                            } catch (_: IOException) {
+                                ""
+                            }
+                            failure(response.code, text)
+                        } else {
+                            t
+                        }
+                        close(error)
                     }
                 },
             )

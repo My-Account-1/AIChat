@@ -26,16 +26,24 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import java.io.IOException
 import java.util.UUID
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import local.aichat.app.AppViewModel
 import local.aichat.data.AccountScope
 import local.aichat.data.ApiException
 import local.aichat.data.ChatDraft
+import local.aichat.data.DeviceCredentialLost
 import local.aichat.data.Friend
+import local.aichat.data.MomentComment
+import local.aichat.data.SessionChanged
 import local.aichat.ui.MentionPicker
 import local.aichat.ui.MentionOption
 import local.aichat.ui.DraftEditor
 import local.aichat.ui.draftUndo
 import org.json.JSONObject
+
+private fun IOException.isRootSessionFailure(): Boolean =
+    this is SessionChanged || this is DeviceCredentialLost || (this is ApiException && status == 401)
 
 private val DraftSaver = listSaver<DraftEditor, String>(
     save = { editor ->
@@ -52,11 +60,17 @@ private val DraftSaver = listSaver<DraftEditor, String>(
 internal fun MomentCommentBar(
     account: AccountScope,
     postId: String,
+    replyTo: String?,
+    authorId: String,
+    comments: List<MomentComment>,
+    confirmedCommentId: String?,
     target: String?,
     friends: List<Friend>,
     model: AppViewModel,
     busy: Boolean,
     limit: Int,
+    onConfirmed: (String) -> Unit,
+    onStaleConfirmation: (String) -> Unit,
     send: (String, String, Set<String>) -> Unit,
 ) {
     val editor = rememberSaveable(saver = DraftSaver) {
@@ -64,6 +78,8 @@ internal fun MomentCommentBar(
     }
     SideEffect { editor.maxLength = limit }
     var pick by remember { mutableStateOf(false) }
+    var pickRequest by remember { mutableLongStateOf(0L) }
+    var disposed by remember { mutableStateOf(false) }
     var id by rememberSaveable { mutableStateOf(UUID.randomUUID().toString()) }
     var eligible by remember { mutableStateOf<Set<String>?>(null) }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -72,6 +88,27 @@ internal fun MomentCommentBar(
     val label = target?.let { "回复 $it" } ?: "写评论"
     val canSend = !busy && editor.field.text.isNotBlank() && !pick
     var tracked by remember { mutableStateOf(editor.current()) }
+    val latestAccount by rememberUpdatedState(account)
+    val latestPostId by rememberUpdatedState(postId)
+    val latestBusy by rememberUpdatedState(busy)
+    val latestSend by rememberUpdatedState(send)
+    val latestComments by rememberUpdatedState(comments)
+    val latestOnConfirmed by rememberUpdatedState(onConfirmed)
+    val latestOnStaleConfirmation by rememberUpdatedState(onStaleConfirmation)
+
+    DisposableEffect(Unit) {
+        onDispose {
+            disposed = true
+            pickRequest++
+        }
+    }
+    DisposableEffect(account, postId) {
+        onDispose {
+            pick = false
+            eligible = null
+            pickRequest++
+        }
+    }
 
     fun committedDraft(): ChatDraft {
         val draft = editor.current()
@@ -82,17 +119,51 @@ internal fun MomentCommentBar(
         return draft
     }
 
+    fun resetSubmittedDraft() {
+        editor.replace(ChatDraft(), cursor = 0, reset = true)
+        tracked = editor.current()
+        id = UUID.randomUUID().toString()
+        pick = false
+        eligible = null
+        pickRequest++
+    }
+
     fun submit() {
         val draft = committedDraft()
-        if (!busy && !pick && draft.text.isNotBlank()) {
-            send(id, draft.text.trim(), draft.mentions.map { it.roleId }.toSet())
+        if (!latestBusy && !pick && draft.text.isNotBlank()) {
+            latestSend(id, draft.text.trim(), draft.mentions.map { it.roleId }.toSet())
         }
     }
 
     fun chooseMention() {
         eligible = null
         keyboard?.hide()
+        pickRequest++
         pick = true
+    }
+
+    val visibleConfirmed = remember(comments, id, authorId, replyTo) {
+        comments.any { item ->
+            item.id == id && item.author.id == authorId && item.replyTo == replyTo
+        }
+    }
+    LaunchedEffect(account, postId, replyTo, confirmedCommentId, visibleConfirmed) {
+        if (confirmedCommentId == null && !visibleConfirmed) return@LaunchedEffect
+        committedDraft()
+        val currentId = id
+        val matchesVm = confirmedCommentId != null && confirmedCommentId == currentId
+        val matchesProjection = latestComments.any { item ->
+            item.id == currentId && item.author.id == authorId && item.replyTo == replyTo
+        }
+        when {
+            matchesVm || matchesProjection -> {
+                resetSubmittedDraft()
+                latestOnConfirmed(currentId)
+            }
+            confirmedCommentId != null -> {
+                latestOnStaleConfirmation(confirmedCommentId)
+            }
+        }
     }
 
     val canMention by rememberUpdatedState(friends.isNotEmpty())
@@ -104,16 +175,32 @@ internal fun MomentCommentBar(
         }
     }
 
-    LaunchedEffect(account, pick, postId) {
+    LaunchedEffect(account, postId, pick, pickRequest) {
         if (!pick) {
             focus.requestFocus()
             keyboard?.show()
-        } else {
-            try {
-                eligible = model.momentMentionable(account, postId)
-            } catch (error: IOException) {
+            return@LaunchedEffect
+        }
+        val request = pickRequest
+        eligible = null
+        fun isCurrentMentionRequest(): Boolean =
+            !disposed &&
+                latestAccount === account &&
+                latestPostId == postId &&
+                pick &&
+                pickRequest == request &&
+                model.isCurrentAccount(account)
+        try {
+            val allowed = model.momentMentionable(account, postId)
+            currentCoroutineContext().ensureActive()
+            if (!isCurrentMentionRequest()) return@LaunchedEffect
+            eligible = allowed
+        } catch (error: IOException) {
+            currentCoroutineContext().ensureActive()
+            if (!isCurrentMentionRequest()) return@LaunchedEffect
+            pick = false
+            if (!error.isRootSessionFailure()) {
                 model.showError((error as? ApiException)?.message ?: "暂时无法读取可提及的好友")
-                pick = false
             }
         }
     }
@@ -167,7 +254,11 @@ internal fun MomentCommentBar(
                     identity = it.nickname.takeIf { name -> name != it.displayName },
                 )
             },
-            dismiss = { pick = false },
+            dismiss = {
+                pick = false
+                eligible = null
+                pickRequest++
+            },
             select = { friend ->
                 val draft = editor.current()
                 val updated = draft.mention(
@@ -182,6 +273,8 @@ internal fun MomentCommentBar(
                     committedDraft()
                 }
                 pick = false
+                eligible = null
+                pickRequest++
             },
         )
     }

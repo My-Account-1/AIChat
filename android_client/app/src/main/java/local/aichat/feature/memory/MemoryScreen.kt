@@ -1,5 +1,6 @@
 package local.aichat.feature.memory
 
+import android.database.sqlite.SQLiteException
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -21,6 +22,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.io.IOException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import local.aichat.app.AppViewModel
 import local.aichat.data.ApiException
@@ -33,6 +36,9 @@ import local.aichat.ui.OptionSegments
 import local.aichat.ui.SettingRow
 import local.aichat.ui.SwitchRow
 import local.aichat.ui.messageTime
+
+private const val MEMORY_STORAGE_READ_ERROR = "本机存储读取失败"
+private const val MEMORY_ACCESS_REFRESH_ERROR = "权限已保存，本机刷新失败"
 
 internal data class MemoryQuery(
     val scope: MemoryReadScope,
@@ -55,18 +61,34 @@ internal data class MemoryResults(
     val error: String? = null,
 )
 
+/** 追踪单条异步槽位的当前请求代次，阻止已取消的旧请求回写共享状态。 */
+internal class RequestOwnership {
+    private var current = 0L
+
+    fun next(): Long = ++current
+
+    fun isCurrent(ticket: Long): Boolean = current == ticket
+}
+
+internal class MemorySearchSlot(
+    val results: MutableState<MemoryResults> = mutableStateOf(MemoryResults()),
+    val ownership: RequestOwnership = RequestOwnership(),
+)
+
 /** 结果随导航条目保留，查询条件改变时重新加载。 */
 internal class MemorySearchState {
     private var query: MemoryQuery? = null
-    private var results = mutableStateOf(MemoryResults())
+    private var slot = MemorySearchSlot()
 
-    fun resultsFor(request: MemoryQuery): MutableState<MemoryResults> {
+    internal fun slotFor(request: MemoryQuery): MemorySearchSlot {
         if (query != request) {
             query = request
-            results = mutableStateOf(MemoryResults())
+            slot = MemorySearchSlot()
         }
-        return results
+        return slot
     }
+
+    fun resultsFor(request: MemoryQuery): MutableState<MemoryResults> = slotFor(request).results
 }
 
 /** 按来源和时间浏览角色记忆，选择记录后展开同一来源的上下文。 */
@@ -94,47 +116,71 @@ internal fun MemoryScreen(
     var refresh by rememberSaveable { mutableIntStateOf(0) }
     var sourceRefresh by remember { mutableIntStateOf(0) }
     val request = MemoryQuery(readScope, conversationId, query, keyword, start, end, refresh)
-    var result by remember(request, searchState) { searchState.resultsFor(request) }
+    val searchSlot = remember(request, searchState) { searchState.slotFor(request) }
+    var result by searchSlot.results
+    val sourceOwnership = remember { RequestOwnership() }
     var sources by remember(readScope) { mutableStateOf(emptyList<MemorySource>()) }
-    var sourceLoading by remember(friend.id) { mutableStateOf(true) }
-    var sourceFailed by remember(friend.id) { mutableStateOf(false) }
+    var sourceLoading by remember(readScope) { mutableStateOf(connected) }
+    var sourceFailed by remember(readScope) { mutableStateOf(!connected) }
+    val latestConnected by rememberUpdatedState(connected)
+    val latestReadScope by rememberUpdatedState(readScope)
+    val currentSourceId = conversationId ?: friend.conversationId
+    val latestSourceId by rememberUpdatedState(currentSourceId)
     val scope = key(request, connected) {
         rememberCoroutineScope()
     }
     val saves = rememberCoroutineScope()
-    var savingSource by remember(friend.id) { mutableStateOf<String?>(null) }
-    var accessError by remember(friend.id, conversationId) { mutableStateOf<String?>(null) }
+    var savingSource by remember(readScope) { mutableStateOf<String?>(null) }
+    var accessError by remember(readScope, conversationId) { mutableStateOf<String?>(null) }
     val scroll = key(request) { rememberLazyListState() }
     val focus = LocalFocusManager.current
 
     suspend fun load(before: Long?) {
-        if (before != null && result.loading) return
-        result = result.copy(loading = true, error = null)
+        val slot = searchSlot
+        if (before != null && slot.results.value.loading) return
+        val ticket = slot.ownership.next()
+        slot.results.value = slot.results.value.copy(loading = true, error = null)
         try {
             val page =
                 model.memoryPage(
                     scope = request.scope,
                     query = request.term,
-                    keyword = request.keyword || (before != null && result.keywordFallback),
+                    keyword = request.keyword || (before != null && slot.results.value.keywordFallback),
                     before = before,
                     conversationId = request.source,
                     start = dateBoundary(request.start),
                     end = dateBoundary(request.end, nextDay = true),
                 )
-            result = MemoryResults(
-                records = if (before == null) page.records
-                else (result.records + page.records).distinctBy(MemoryRecord::id),
-                nextBefore = page.nextBefore,
-                semanticStatus = page.semanticStatus,
-                queryError = if (before == null) page.queryError else result.queryError,
-                keywordFallback = page.keywordFallback || (before != null && result.keywordFallback),
-                loaded = true,
-                loading = false,
-            )
+            currentCoroutineContext().ensureActive()
+            if (slot.ownership.isCurrent(ticket)) {
+                val current = slot.results.value
+                slot.results.value = MemoryResults(
+                    records = if (before == null) page.records
+                    else (current.records + page.records).distinctBy(MemoryRecord::id),
+                    nextBefore = page.nextBefore,
+                    semanticStatus = page.semanticStatus,
+                    queryError = if (before == null) page.queryError else current.queryError,
+                    keywordFallback = page.keywordFallback || (before != null && current.keywordFallback),
+                    loaded = true,
+                    loading = false,
+                )
+            }
         } catch (error: IOException) {
-            result = result.copy(error = (error as? ApiException)?.message ?: "加载失败")
+            currentCoroutineContext().ensureActive()
+            if (slot.ownership.isCurrent(ticket)) {
+                slot.results.value = slot.results.value.copy(
+                    error = (error as? ApiException)?.message ?: "加载失败",
+                )
+            }
+        } catch (_: SQLiteException) {
+            currentCoroutineContext().ensureActive()
+            if (slot.ownership.isCurrent(ticket)) {
+                slot.results.value = slot.results.value.copy(error = MEMORY_STORAGE_READ_ERROR)
+            }
         } finally {
-            if (result.loading) result = result.copy(loading = false)
+            if (slot.ownership.isCurrent(ticket) && slot.results.value.loading) {
+                slot.results.value = slot.results.value.copy(loading = false)
+            }
         }
     }
 
@@ -145,6 +191,7 @@ internal fun MemoryScreen(
     }
 
     LaunchedEffect(readScope, connected, sourceRefresh) {
+        val ticket = sourceOwnership.next()
         if (!connected) {
             sourceLoading = false
             sourceFailed = true
@@ -153,11 +200,26 @@ internal fun MemoryScreen(
         sourceLoading = true
         sourceFailed = false
         try {
-            sources = model.memorySources(scope = readScope)
+            val loaded = model.memorySources(scope = readScope)
+            ensureActive()
+            if (sourceOwnership.isCurrent(ticket)) {
+                sources = loaded
+                if (accessError == MEMORY_ACCESS_REFRESH_ERROR) accessError = null
+            }
         } catch (_: IOException) {
-            sourceFailed = true
+            ensureActive()
+            if (sourceOwnership.isCurrent(ticket)) {
+                sourceFailed = true
+            }
+        } catch (_: SQLiteException) {
+            ensureActive()
+            if (sourceOwnership.isCurrent(ticket)) {
+                sourceFailed = true
+            }
         } finally {
-            sourceLoading = false
+            if (sourceOwnership.isCurrent(ticket)) {
+                sourceLoading = false
+            }
         }
     }
     val reading = anchorId == null && picker.isEmpty()
@@ -165,7 +227,10 @@ internal fun MemoryScreen(
         if (!reading) return@LaunchedEffect
         if (connected) {
             if (!result.loaded) load(before = null)
-        } else if (!result.loaded) result = result.copy(loading = false, error = "连接后查看记忆")
+        } else if (!result.loaded) {
+            searchSlot.ownership.next()
+            result = result.copy(loading = false, error = "连接后查看记忆")
+        }
     }
     if (anchorId != null) {
         BackHandler { select(null) }
@@ -230,17 +295,46 @@ internal fun MemoryScreen(
                     enabled = connected && !sourceLoading && savingSource == null,
                     modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
                     change = { allowed ->
-                        if (savingSource == null) {
-                            savingSource = current.id
+                        if (
+                            latestConnected &&
+                            !sourceLoading &&
+                            savingSource == null &&
+                            latestReadScope == readScope &&
+                            latestSourceId == current.id &&
+                            sources.firstOrNull { it.id == current.id } == current
+                        ) {
+                            val requestScope = readScope
+                            val targetId = current.id
+                            savingSource = targetId
                             accessError = null
                             saves.launch {
                                 try {
-                                    model.setMemoryAccess(scope = readScope, sourceId = current.id, allowed = allowed)
-                                    sourceRefresh++
+                                    val refreshed = model.setMemoryAccess(
+                                        scope = requestScope,
+                                        sourceId = targetId,
+                                        allowed = allowed,
+                                    )
+                                    ensureActive()
+                                    if (latestReadScope == requestScope) {
+                                        if (!refreshed && latestSourceId == targetId) {
+                                            accessError = MEMORY_ACCESS_REFRESH_ERROR
+                                        }
+                                        sourceRefresh++
+                                    }
                                 } catch (error: IOException) {
-                                    accessError = (error as? ApiException)?.message ?: "记忆权限保存失败"
+                                    ensureActive()
+                                    if (latestReadScope == requestScope && latestSourceId == targetId) {
+                                        accessError = (error as? ApiException)?.message ?: "记忆权限保存失败"
+                                    }
+                                } catch (_: SQLiteException) {
+                                    ensureActive()
+                                    if (latestReadScope == requestScope && latestSourceId == targetId) {
+                                        accessError = "本机存储读取失败，未能保存"
+                                    }
                                 } finally {
-                                    savingSource = null
+                                    if (latestReadScope == requestScope && savingSource == targetId) {
+                                        savingSource = null
+                                    }
                                 }
                             }
                         }
@@ -370,35 +464,40 @@ private fun NearbyPage(
     back: () -> Unit,
     openChat: (() -> Unit)?,
 ) {
-    var records by remember(readScope, anchorId) { mutableStateOf(emptyList<MemoryRecord>()) }
-    var failed by remember(readScope, anchorId) { mutableStateOf(false) }
-    var retry by remember(anchorId) { mutableIntStateOf(0) }
-    LaunchedEffect(readScope, anchorId, retry, connected) {
-        if (!connected) {
-            failed = true
-            return@LaunchedEffect
-        }
-        failed = false
+    var loaded by remember(readScope, anchorId, conversationId) { mutableStateOf<List<MemoryRecord>?>(null) }
+    var error by remember(readScope, anchorId, conversationId) { mutableStateOf<String?>(null) }
+    var retry by remember(readScope, anchorId, conversationId) { mutableIntStateOf(0) }
+    LaunchedEffect(readScope, anchorId, conversationId, retry, connected) {
+        if (!connected || loaded != null) return@LaunchedEffect
+        error = null
         try {
-            records =
-                model.memoryNearby(
-                    scope = readScope,
-                    messageId = anchorId,
-                    conversationId = conversationId,
-                )
+            val records = model.memoryNearby(
+                scope = readScope,
+                messageId = anchorId,
+                conversationId = conversationId,
+            )
+            ensureActive()
+            loaded = records
         } catch (_: IOException) {
-            failed = true
+            ensureActive()
+            error = "加载失败"
+        } catch (_: SQLiteException) {
+            ensureActive()
+            error = MEMORY_STORAGE_READ_ERROR
         }
     }
+    val records = loaded
     Header(title = "附近记录", back = back)
-    if (failed) {
+    if (records == null && (error != null || !connected)) {
         SettingRow(
-            title = if (connected) "加载失败" else "连接后查看附近记录",
+            title = if (connected) error ?: "加载失败" else "连接后查看附近记录",
             value = if (connected) "重试" else "",
             click = if (connected) ({ retry++ }) else null,
         )
-    } else if (records.isEmpty()) {
+    } else if (records == null) {
         LinearProgressIndicator(Modifier.fillMaxWidth())
+    } else if (records.isEmpty()) {
+        SettingRow(title = "暂无附近记录")
     } else {
         if (openChat != null) SettingRow(title = "在聊天中查看", click = openChat)
         Spacer(Modifier.height(8.dp))

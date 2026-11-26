@@ -4,9 +4,13 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import java.io.File
 import java.io.Serializable
 import java.util.UUID
 import local.aichat.feature.HomePage
@@ -15,8 +19,11 @@ import local.aichat.feature.SearchPage
 import local.aichat.feature.TabBar
 import local.aichat.feature.accounts.*
 import local.aichat.feature.characters.*
+import local.aichat.feature.chat.ActiveChatEntry
 import local.aichat.feature.chat.ConversationTarget
 import local.aichat.feature.chat.PagedConversation
+import local.aichat.feature.chat.rememberChatAttachmentOwner
+import local.aichat.feature.chat.rememberVoiceSubmission
 import local.aichat.feature.contacts.*
 import local.aichat.data.ContactChange
 import local.aichat.data.MemoryReadScope
@@ -77,6 +84,14 @@ private sealed interface Page : Serializable {
         val remark: String = "",
     ) : Page
 
+    fun conversationId(state: AppState): String? = when (this) {
+        is PrivateChat -> state.chat.friends.firstOrNull { it.id == roleId }?.conversationId
+        is HumanChat -> state.chat.contacts.firstOrNull { it.id == peerId }?.conversationId
+        is GroupChat -> id
+        is SharedChat -> id
+        else -> null
+    }
+
     fun available(state: AppState): Boolean {
         fun role(id: String, showRevoked: Boolean = false) =
             state.chat.friends.any { it.id == id && (showRevoked || it.state != "revoked") }
@@ -85,20 +100,15 @@ private sealed interface Page : Serializable {
         fun person(id: String) = state.chat.contacts.any { it.id == id && it.visible }
         fun shared(id: String, activeOnly: Boolean = false) =
             access[id]?.let { !activeOnly || it.canSend } == true
-        fun roleHistory(id: String) = state.chat.friends.any { it.id == id && it.conversationId in access }
-        fun humanHistory(id: String) = state.chat.contacts.any { it.id == id && it.conversationId in access }
         return when (this) {
             is Role -> role(id, showRevoked = fromGroup)
             is RoleRemark -> role(roleId)
             is FriendSettings -> role(roleId)
-            is PrivateChat -> roleHistory(roleId)
-            is HumanChat -> humanHistory(peerId)
+            is PrivateChat, is HumanChat, is GroupChat, is SharedChat -> conversationId(state) in access
             is HumanProfile -> person(peerId)
             is HumanRemark -> person(peerId)
-            is GroupChat -> group(id)
             is GroupInfo -> group(id)
             is GroupMembers -> group(id)
-            is SharedChat -> shared(id)
             is SharedInfo -> shared(id)
             is SharedRoster -> shared(id)
             is SharedPerson -> shared(id)
@@ -139,28 +149,90 @@ internal fun AppNavigation(
     var stack by rememberSaveable { mutableStateOf<List<Entry>>(arrayListOf(Entry(Page.Home))) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val holder = rememberSaveableStateHolder()
+    var editorAvatarPaths by rememberSaveable(
+        stateSaver = listSaver<Map<String, String>, String>(
+            save = { paths -> paths.entries.flatMap { listOf(it.key, it.value) } },
+            restore = { saved -> saved.chunked(2).associate { (key, path) -> key to path } },
+        ),
+    ) { mutableStateOf(emptyMap()) }
     val memorySearches = remember(navIdentity, state.chat.snapshotEpoch) { mutableMapOf<String, MemorySearchState>() }
     val chatSearches = remember(navIdentity, state.chat.snapshotEpoch) { mutableMapOf<String, ChatSearchState>() }
     val snackbar = remember { SnackbarHostState() }
     val entry = stack.last()
     val page = entry.page
+    val visiblePage = state.initialized && navIdentity == state.identityKey && page.available(state)
+    SideEffect {
+        model.syncConfirmationPage(
+            entry.key.takeIf { visiblePage && (page is Page.GroupInfo || page is Page.SharedInfo || page is Page.FriendSettings) },
+        )
+    }
+    val conversationId = if (visiblePage && state.signedIn) page.conversationId(state) else null
+    val attachmentOwner = rememberChatAttachmentOwner(
+        model = model,
+        initialized = state.initialized,
+        currentActiveEntry = { liveState ->
+            val currentIdentity = navIdentity
+            val currentEntry = stack.lastOrNull()
+            val currentPage = currentEntry?.page
+            val currentConversation = if (
+                currentEntry != null &&
+                currentPage != null &&
+                liveState.initialized &&
+                liveState.signedIn &&
+                currentIdentity == liveState.identityKey &&
+                currentPage.available(liveState)
+            ) currentPage.conversationId(liveState) else null
+            if (currentEntry != null && currentConversation != null) {
+                ActiveChatEntry(
+                    entryKey = currentEntry.key,
+                    conversationId = currentConversation,
+                    identityKey = currentIdentity,
+                )
+            } else {
+                null
+            }
+        },
+    )
+    val voiceSubmission = rememberVoiceSubmission(
+        account = state.identityKey,
+        conversation = conversationId,
+        access = conversationId?.let { state.chat.historyAccess[it] },
+    )
 
-    LaunchedEffect(stack, memorySearches, chatSearches) {
+    fun removeEntryState(key: String) {
+        holder.removeState(key)
+        editorAvatarPaths[key]?.let { path ->
+            editorAvatarPaths = editorAvatarPaths - key
+            File(path).delete()
+        }
+    }
+
+    LaunchedEffect(stack, memorySearches, chatSearches, editorAvatarPaths) {
         val entries = stack.map { it.key }.toSet()
         memorySearches.keys.retainAll(entries)
         chatSearches.keys.retainAll(entries)
+        val activeEditorKeys = stack.filter { it.page is Page.Editor }.mapTo(hashSetOf()) { it.key }
+        val staleKeys = editorAvatarPaths.keys - activeEditorKeys
+        if (staleKeys.isNotEmpty()) {
+            val stalePaths = staleKeys.mapNotNull { editorAvatarPaths[it] }
+            editorAvatarPaths = editorAvatarPaths - staleKeys
+            stalePaths.forEach { File(it).delete() }
+        }
     }
 
     fun push(next: Page) {
+        model.syncConfirmationPage(null)
         stack = ArrayList(stack + Entry(next))
     }
     fun back() {
         if (stack.size <= 1) return
-        holder.removeState(stack.last().key)
+        model.syncConfirmationPage(null)
+        removeEntryState(stack.last().key)
         stack = ArrayList(stack.dropLast(1))
     }
     fun replace(next: Page, reset: Boolean = false) {
-        if (reset) holder.removeState(entry.key)
+        if (reset || next != entry.page) model.syncConfirmationPage(null)
+        if (reset) removeEntryState(entry.key)
         val replacement = if (reset) Entry(next) else entry.copy(page = next)
         stack = ArrayList(stack.dropLast(1) + replacement)
     }
@@ -201,15 +273,14 @@ internal fun AppNavigation(
     LaunchedEffect(state.signedIn) {
         if (state.signedIn) requestNotifications()
     }
-    LaunchedEffect(state.error) {
-        state.error?.let {
-            snackbar.showSnackbar(it)
-            model.clearError()
-        }
+    LaunchedEffect(state.errorNotice) {
+        val notice = state.errorNotice ?: return@LaunchedEffect
+        snackbar.showSnackbar(notice.message)
+        model.clearError(notice)
     }
     LaunchedEffect(state.initialized, state.identityKey) {
         if (!state.initialized || navIdentity == state.identityKey) return@LaunchedEffect
-        stack.forEach { holder.removeState(it.key) }
+        stack.forEach { removeEntryState(it.key) }
         navIdentity = state.identityKey
         tab = 0
         stack = arrayListOf(Entry(Page.Home))
@@ -220,7 +291,7 @@ internal fun AppNavigation(
         val closed = model.completedMomentDraftExits(account)
         val removed = stack.filter { it.page == Page.PublishMoment && it.key in closed }
         if (removed.isNotEmpty()) {
-            removed.forEach { holder.removeState(it.key) }
+            removed.forEach { removeEntryState(it.key) }
             stack = ArrayList(stack - removed.toSet())
         }
     }
@@ -229,7 +300,7 @@ internal fun AppNavigation(
     ) {
         if (!state.signedIn || navIdentity != state.identityKey) return@LaunchedEffect
         val prefix = stack.takeWhile { it.page.available(state) }
-        stack.drop(prefix.size).forEach { holder.removeState(it.key) }
+        stack.drop(prefix.size).forEach { removeEntryState(it.key) }
         val valid = prefix.map { item ->
             val memory = item.page
             if (memory is Page.Memory && memory.source != null &&
@@ -240,7 +311,7 @@ internal fun AppNavigation(
         }
         if (stack != valid) stack = ArrayList(valid)
     }
-    BackHandler(enabled = stack.size > 1, onBack = ::back)
+    BackHandler(enabled = state.initialized && stack.size > 1, onBack = ::back)
     ChatTheme {
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
@@ -257,7 +328,39 @@ internal fun AppNavigation(
             },
         ) { padding ->
             Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
-                if (!state.initialized || navIdentity != state.identityKey || !page.available(state)) return@Column
+                if (!state.initialized) {
+                    val retry = when {
+                        state.startupState == StartupState.Failed -> model::retryStartup
+                        state.sessionRecovery == SessionRecoveryState.Failed -> model::retrySessionRefresh
+                        else -> null
+                    }
+                    val loading = state.startupState == StartupState.Restoring ||
+                        state.sessionRecovery == SessionRecoveryState.Recovering
+                    when {
+                        retry != null -> Box(
+                            modifier = Modifier.fillMaxSize().padding(24.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Text("本机存储读取失败", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Button(onClick = retry) {
+                                    Text("重试")
+                                }
+                            }
+                        }
+                        loading -> Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator()
+                        }
+                    }
+                    return@Column
+                }
+                if (!visiblePage) return@Column
                 holder.SaveableStateProvider(entry.key) {
                     when {
                         page == Page.Server -> ServerPage(
@@ -396,10 +499,11 @@ internal fun AppNavigation(
                             }
                             Page.Presets -> PresetManager(
                                 state = state,
+                                model = model,
                                 back = ::back,
                                 create = { edit(CharacterEditKind.NewPreset, state.chat.defaults) },
                                 edit = { edit(CharacterEditKind.EditPreset, it.config, id = it.id) },
-                                delete = model::deletePreset,
+                                delete = { account, id -> model.deletePreset(id = id, account = account) },
                             )
                             is Page.Editor -> CharacterEditor(
                                 state = state,
@@ -407,6 +511,17 @@ internal fun AppNavigation(
                                 seed = page.seed,
                                 initialRemark = page.remark,
                                 back = ::back,
+                                onAvatarCacheChanged = { path ->
+                                    if (stack.any { it.key == entry.key && it.page is Page.Editor }) {
+                                        editorAvatarPaths = if (path == null) {
+                                            editorAvatarPaths - entry.key
+                                        } else {
+                                            editorAvatarPaths + (entry.key to path)
+                                        }
+                                    } else if (path != null) {
+                                        File(path).delete()
+                                    }
+                                },
                                 save = { config, remark ->
                                     model.saveCharacter(
                                         config = config,
@@ -451,6 +566,7 @@ internal fun AppNavigation(
                             is Page.FriendSettings -> {
                                 val friend = state.chat.friends.first { it.id == page.roleId }
                                 FriendSettings(
+                                    entryKey = entry.key,
                                     state = state,
                                     friend = friend,
                                     model = model,
@@ -509,6 +625,9 @@ internal fun AppNavigation(
                                 state = state,
                                 target = ConversationTarget.Shared(state.chat.sharedGroups.first { it.id == page.id }),
                                 model = model,
+                                entryKey = entry.key,
+                                attachmentOwner = attachmentOwner,
+                                voiceSubmission = voiceSubmission,
                                 anchor = page.anchor,
                                 back = ::back,
                                 info = { push(Page.SharedInfo(page.id)) },
@@ -518,6 +637,7 @@ internal fun AppNavigation(
                                 latest = { if (stack.last().key == entry.key) replace(page.copy(anchor = null), reset = true) },
                             )
                             is Page.SharedInfo -> SharedGroupSettings(
+                                entryKey = entry.key,
                                 state = state,
                                 group = state.chat.sharedGroups.first { it.id == page.id },
                                 model = model,
@@ -543,9 +663,18 @@ internal fun AppNavigation(
                             )
                             is Page.SharedInvite -> {
                                 val group = state.chat.sharedGroups.first { it.id == page.id }
-                                SelectSharedFriends(state, group, back = ::back) { _, friends, _ ->
-                                    model.inviteShared(group, entry.key, friends) { if (stack.last().key == entry.key) back() }
-                                }
+                                SelectSharedFriends(
+                                    state = state,
+                                    group = group,
+                                    back = ::back,
+                                    settled = { if (stack.last().key == entry.key) back() },
+                                    model = model,
+                                    invite = { targetGroup, inviteId, friends, onCompleted ->
+                                        state.accountScope?.let { account ->
+                                            model.inviteShared(account, targetGroup, inviteId, friends, onCompleted)
+                                        }
+                                    },
+                                )
                             }
                             is Page.SharedRoles -> SharedRolesPage(
                                 state = state, group = state.chat.sharedGroups.first { it.id == page.id }, model = model,
@@ -575,13 +704,21 @@ internal fun AppNavigation(
                             is Page.GroupMembers -> {
                                 val group = state.chat.groups.first { it.id == page.id }
                                 SelectGroupMembers(
-                                    state, group = group, back = ::back,
-                                    rename = { role, name -> model.groupNickname(group.id, role, name) },
+                                    state, group = group, model = model, back = ::back,
+                                    rename = { account, role, name ->
+                                        model.groupNickname(
+                                            id = group.id,
+                                            roleId = role,
+                                            value = name,
+                                            account = account,
+                                        )
+                                    },
                                 ) { _, roles ->
                                     model.groupMembers(group.id, roles) { if (stack.last().key == entry.key) back() }
                                 }
                             }
                             is Page.GroupInfo -> GroupSettings(
+                                entryKey = entry.key,
                                 state = state,
                                 group = state.chat.groups.first { it.id == page.id },
                                 model = model,
@@ -596,6 +733,9 @@ internal fun AppNavigation(
                                 state = state,
                                 target = ConversationTarget.Group(state.chat.groups.first { it.id == page.id }),
                                 model = model,
+                                entryKey = entry.key,
+                                attachmentOwner = attachmentOwner,
+                                voiceSubmission = voiceSubmission,
                                 back = ::back,
                                 info = { push(Page.GroupInfo(page.id)) },
                                 search = { push(Page.Search(conversationId = page.id)) },
@@ -639,6 +779,9 @@ internal fun AppNavigation(
                                 state = state,
                                 target = ConversationTarget.Direct(state.chat.friends.first { it.id == page.roleId }),
                                 model = model,
+                                entryKey = entry.key,
+                                attachmentOwner = attachmentOwner,
+                                voiceSubmission = voiceSubmission,
                                 back = ::back,
                                 info = { push(Page.Role(page.roleId)) },
                                 search = {
@@ -655,6 +798,9 @@ internal fun AppNavigation(
                                     state = state,
                                     target = ConversationTarget.Human(contact),
                                     model = model,
+                                    entryKey = entry.key,
+                                    attachmentOwner = attachmentOwner,
+                                    voiceSubmission = voiceSubmission,
                                     back = ::back,
                                     info = { open(Page.HumanProfile(page.peerId)) },
                                     search = { push(Page.Search(conversationId = contact.conversationId)) },

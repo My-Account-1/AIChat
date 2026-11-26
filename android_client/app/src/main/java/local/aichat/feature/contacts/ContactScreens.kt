@@ -1,5 +1,6 @@
 package local.aichat.feature.contacts
 
+import android.database.sqlite.SQLiteException
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -69,6 +70,8 @@ internal fun FindPersonPage(
                 Result.success(model.findPerson(account = query.account, username = query.username))
             } catch (error: IOException) {
                 Result.failure(error)
+            } catch (error: SQLiteException) {
+                Result.failure(error)
             }
             if (isCurrentQuery()) result = match
         }
@@ -133,7 +136,13 @@ internal fun FindPersonPage(
                     )
                 },
                 onFailure = { error ->
-                    PageStatus((error as? ApiException)?.message ?: "查找失败，请重试")
+                    PageStatus(
+                        when (error) {
+                            is ApiException -> error.message ?: "查找失败，请重试"
+                            is SQLiteException -> "本机存储写入失败，请重试"
+                            else -> "查找失败，请重试"
+                        }
+                    )
                 },
             )
         }
@@ -182,6 +191,26 @@ internal fun StoppedContactsPage(state: AppState, model: AppViewModel, back: () 
     }
 }
 
+private data class PendingContactDelete(
+    val intentId: String,
+    val identityKey: String,
+    val sessionId: String,
+    val peerId: String,
+    val friendshipId: String,
+) {
+    fun encode(): ArrayList<String> =
+        arrayListOf(intentId, identityKey, sessionId, peerId, friendshipId)
+
+    companion object {
+        fun decode(values: List<String>?): PendingContactDelete? =
+            if (values != null && values.size == 5) {
+                PendingContactDelete(values[0], values[1], values[2], values[3], values[4])
+            } else {
+                null
+            }
+    }
+}
+
 @Composable
 internal fun HumanProfilePage(
     contact: HumanContact,
@@ -191,9 +220,38 @@ internal fun HumanProfilePage(
     chat: () -> Unit,
     remark: () -> Unit,
 ) {
+    val identity = state.identityKey
+    val accountScope = state.accountScope
+    val sessionId = accountScope?.session?.id
+    val friendshipId = contact.friendshipId
     val conversationId = checkNotNull(contact.conversationId)
-    var confirmDelete by rememberSaveable { mutableStateOf(false) }
+    var pendingDeleteRaw by rememberSaveable(identity, sessionId, contact.id) {
+        mutableStateOf<List<String>?>(null)
+    }
     var requestId by rememberSaveable { mutableStateOf(UUID.randomUUID().toString()) }
+    fun resolveDeleteTarget(
+        current: AppState,
+        intent: PendingContactDelete,
+    ): Pair<AccountScope, HumanContact>? {
+        val currentAccount = current.accountScope ?: return null
+        if (!model.isCurrentAccount(currentAccount)) return null
+        if (current.identityKey != intent.identityKey || currentAccount.session.id != intent.sessionId) return null
+        val currentContact = current.chat.contacts.firstOrNull { it.id == intent.peerId } ?: return null
+        if (currentContact.friendshipId != intent.friendshipId) return null
+        return currentAccount to currentContact
+    }
+    val pendingDelete = PendingContactDelete.decode(pendingDeleteRaw)
+    val activeDelete = pendingDelete?.takeIf { resolveDeleteTarget(state, it) != null }
+    fun clearPendingDelete(intent: PendingContactDelete) {
+        if (PendingContactDelete.decode(pendingDeleteRaw) == intent) {
+            pendingDeleteRaw = null
+        }
+    }
+    LaunchedEffect(pendingDelete, activeDelete) {
+        if (pendingDelete != null && activeDelete == null) {
+            clearPendingDelete(pendingDelete)
+        }
+    }
     Header(title = "好友资料", back = back)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         PersonRow(
@@ -243,23 +301,62 @@ internal fun HumanProfilePage(
         }
         Spacer(Modifier.height(10.dp))
         TextButton(
-            onClick = { confirmDelete = true },
-            enabled = !state.busy,
+            onClick = {
+                val live = model.state.value
+                val liveAccount = live.accountScope ?: return@TextButton
+                if (
+                    live.busy ||
+                    liveAccount !== accountScope ||
+                    !model.isCurrentAccount(liveAccount) ||
+                    live.identityKey != identity
+                ) return@TextButton
+                val liveContact = live.chat.contacts.firstOrNull { it.id == contact.id } ?: return@TextButton
+                val liveFriendshipId = liveContact.friendshipId ?: return@TextButton
+                if (liveAccount.session.id == sessionId && liveFriendshipId == friendshipId) {
+                    pendingDeleteRaw = PendingContactDelete(
+                        intentId = UUID.randomUUID().toString(),
+                        identityKey = live.identityKey,
+                        sessionId = liveAccount.session.id,
+                        peerId = liveContact.id,
+                        friendshipId = liveFriendshipId,
+                    ).encode()
+                }
+            },
+            enabled = !state.busy && sessionId != null && friendshipId != null,
             modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).height(54.dp),
         ) { Text("删除好友", color = MaterialTheme.colorScheme.error) }
     }
-    if (confirmDelete) AlertDialog(
-        onDismissRequest = { confirmDelete = false },
-        title = { Text("删除好友") },
-        text = { Text("删除后，你的会话入口将隐藏。重新添加后可查看原聊天记录。") },
-        confirmButton = {
-            TextButton(onClick = {
-                confirmDelete = false
-                model.changeContact(contact, ContactChange.Delete)
-            }) { Text("删除", color = MaterialTheme.colorScheme.error) }
-        },
-        dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("取消") } },
-    )
+    activeDelete?.let { intent ->
+        AlertDialog(
+            onDismissRequest = { clearPendingDelete(intent) },
+            title = { Text("删除好友") },
+            text = { Text("删除后，你的会话入口将隐藏。重新添加后可查看原聊天记录。") },
+            confirmButton = {
+                TextButton(
+                    enabled = !state.busy,
+                    onClick = {
+                        if (PendingContactDelete.decode(pendingDeleteRaw) != intent) return@TextButton
+                        val live = model.state.value
+                        val resolved = resolveDeleteTarget(live, intent)
+                        if (resolved == null) {
+                            clearPendingDelete(intent)
+                            return@TextButton
+                        }
+                        val (liveAccount, liveContact) = resolved
+                        val accepted = model.changeContact(
+                            contact = liveContact,
+                            change = ContactChange.Delete,
+                            account = liveAccount,
+                        )
+                        if (accepted || resolveDeleteTarget(model.state.value, intent) == null) {
+                            clearPendingDelete(intent)
+                        }
+                    },
+                ) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { clearPendingDelete(intent) }) { Text("取消") } },
+        )
+    }
 }
 
 @Composable

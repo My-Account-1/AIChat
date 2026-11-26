@@ -93,6 +93,45 @@ internal sealed interface ConversationTarget {
     }
 }
 
+/** 失败文本弹窗绑定弹出时的所属成员代次，避免切权或重加后沿用新代次提交。 */
+private data class FailedMessageDialog(
+    val message: ChatMessage,
+    val membershipId: String?,
+)
+
+/** 两个拍一拍入口与执行前复核共用同一当前目标判定。 */
+private fun nudgeTargetId(
+    state: AppState,
+    target: ConversationTarget,
+    senderId: String,
+): String? {
+    val accountId = state.profile?.id ?: return null
+    if (senderId.isBlank() || senderId == accountId) return null
+    val access = state.chat.historyAccess[target.id] ?: return null
+    if (!access.canSend) return null
+    return when (target) {
+        is ConversationTarget.Human -> {
+            val current = state.chat.contacts.firstOrNull { it.conversationId == target.id } ?: return null
+            if (current.state == "active" && current.visible && current.id == senderId) current.id else null
+        }
+        is ConversationTarget.Direct -> {
+            val current = state.chat.friends.firstOrNull { it.conversationId == target.id } ?: return null
+            if (current.state == "active" && current.id == senderId) current.id else null
+        }
+        is ConversationTarget.Group -> {
+            val current = state.chat.groups.firstOrNull { it.id == target.id } ?: return null
+            val inRoster = current.state == "active" &&
+                current.members.any { it.active && it.roleId == senderId } &&
+                state.chat.friends.any { it.id == senderId }
+            if (inRoster) senderId else null
+        }
+        is ConversationTarget.Shared -> {
+            val current = state.chat.sharedGroups.firstOrNull { it.id == target.id } ?: return null
+            if (current.active && current.members.any { it.id == senderId }) senderId else null
+        }
+    }
+}
+
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -100,11 +139,12 @@ internal fun ConversationPage(
     state: AppState,
     target: ConversationTarget,
     model: AppViewModel,
+    entryKey: String,
+    attachmentOwner: ChatAttachmentOwner,
+    voiceSubmission: VoiceSubmission,
     back: () -> Unit,
     profile: () -> Unit,
     search: (() -> Unit)? = null,
-    initialMessageId: String? = null,
-    initialScrollOffset: Int = 0,
     highlightedMessageId: String? = null,
     memberProfile: (String, String, Boolean) -> Unit = { _, _, _ -> },
     paging: ChatPaging,
@@ -140,53 +180,75 @@ internal fun ConversationPage(
         val friend = friends[id] ?: return fallback
         return group?.displayName(friend) ?: friend.displayName
     }
-    var mentionPicker by remember { mutableStateOf(false) }
-    var focusComposer by remember { mutableStateOf(false) }
     var voiceMode by remember(conversationId) { mutableStateOf(false) }
     var mediaPanel by remember(conversationId) { mutableStateOf<ComposerPanel?>(null) }
     var previewAsset by remember(conversationId) { mutableStateOf<MediaAsset?>(null) }
     val playback = rememberVoicePlayback()
-    var actionMessage by remember { mutableStateOf<ChatMessage?>(null) }
-    var failedMessage by remember { mutableStateOf<ChatMessage?>(null) }
-    var restoringDraft by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val fieldFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
 
     val draft = state.chat.drafts[conversationId] ?: ChatDraft()
-    val editor = remember(state.identityKey, conversationId) {
+    val draftAccount = checkNotNull(state.accountScope)
+    var mentionPicker by remember(draftAccount, conversationId, membershipId) { mutableStateOf(false) }
+    var focusComposer by remember(draftAccount, conversationId, membershipId) { mutableStateOf(false) }
+    var failedMessage by remember(draftAccount, conversationId, membershipId) {
+        mutableStateOf<FailedMessageDialog?>(null)
+    }
+    var actionMessage by remember(draftAccount, conversationId, membershipId) {
+        mutableStateOf<ChatMessage?>(null)
+    }
+    LaunchedEffect(draftAccount, conversationId, membershipId, access.canSend) {
+        if (!access.canSend) {
+            actionMessage = null
+            failedMessage = null
+            mentionPicker = false
+            focusComposer = false
+        }
+    }
+    val recovery = state.draftRecovery(conversationId)
+    val editor = remember(draftAccount, conversationId, recovery.revision) {
         DraftEditor(draft, model.draftSelection(conversationId, draft.text))
     }
+    var seenRecovery by remember(draftAccount, conversationId) { mutableLongStateOf(recovery.revision) }
     SideEffect { editor.maxLength = state.chat.messageTextLimit }
-    fun persist() {
-        model.persistDraft(state.identityKey, conversationId, editor.current(), editor.field.selection)
-    }
+    fun persist(): Boolean =
+        model.persistDraft(draftAccount, conversationId, recovery.revision, editor.current(), editor.field.selection)
+    fun acceptsDraftEdits() = model.acceptsDraftEdits(draftAccount, conversationId, recovery.revision)
+
     fun editLink(value: ChatDraft) {
-        if (restoringDraft) return
+        if (!acceptsDraftEdits()) return
         editor.replace(value, editor.field.selection.end)
         persist()
     }
 
-    val canMention by rememberUpdatedState(mentionOptions.isNotEmpty())
+    val canMention by rememberUpdatedState(mentionOptions.isNotEmpty() && access.canSend)
     LaunchedEffect(editor) {
         snapshotFlow { Triple(editor.field.text.toString(), editor.field.selection, editor.metadataRevision) }.collect {
             val mention = editor.synchronize()
-            persist()
-            if (canMention && mention) mentionPicker = true
+            if (persist() && canMention && mention) mentionPicker = true
         }
     }
-    LaunchedEffect(draft) {
-        if (editor.current().isEmpty && !draft.isEmpty && model.chatDraft(conversationId) == draft) {
+    LaunchedEffect(editor, draft) {
+        if (acceptsDraftEdits() && editor.current().isEmpty && !draft.isEmpty && model.chatDraft(conversationId) == draft) {
             editor.replace(draft, model.draftSelection(conversationId, draft.text).end, reset = true)
         }
+    }
+    LaunchedEffect(recovery.revision) {
+        if (seenRecovery != recovery.revision && recovery.restored && access.canSend && acceptsDraftEdits()) {
+            voiceMode = false
+            mediaPanel = null
+            focusComposer = true
+        }
+        seenRecovery = recovery.revision
     }
     DisposableEffect(editor) {
         onDispose { persist() }
     }
 
     fun mention(person: MentionOption) {
-        if (restoringDraft) return
+        if (!acceptsDraftEdits()) return
         voiceMode = false
         mediaPanel = null
         val current = editor.current()
@@ -205,8 +267,20 @@ internal fun ConversationPage(
         }
     }
 
-    fun nudge(roleId: String) {
-        model.send(conversationId, "", MessageLinks(nudge = roleId), membershipId = membershipId)
+    fun nudge(senderId: String) {
+        if (!model.isCurrentAccount(draftAccount)) return
+        val latest = model.state.value
+        if (latest.accountScope !== draftAccount) return
+        val latestAccess = latest.chat.historyAccess[conversationId] ?: return
+        if (!latestAccess.canSend || latestAccess.generation != membershipId) return
+        val targetId = nudgeTargetId(latest, target, senderId) ?: return
+        model.send(
+            account = draftAccount,
+            conversationId = conversationId,
+            text = "",
+            links = MessageLinks(nudge = targetId),
+            membershipId = latestAccess.generation,
+        )
     }
 
     LaunchedEffect(focusComposer, mentionPicker, access.canSend) {
@@ -238,11 +312,10 @@ internal fun ConversationPage(
         remember(displayed) {
             displayed.mapIndexed { index, message -> message.id to index }.toMap()
         }
-    val initialIndex = messageIndex[initialMessageId] ?: -1
+    val position = paging.position
+    val initialIndex = messageIndex[position?.id] ?: -1
     val list = remember(conversationId) { LazyListState() }
-    var pendingAnchor by remember(conversationId, initialMessageId) {
-        mutableStateOf(initialMessageId != null)
-    }
+    val pendingAnchor = position != null
     var latestId by remember { mutableStateOf(displayed.firstOrNull()?.id) }
     var followSentMessage by remember(conversationId) { mutableStateOf(false) }
     val bottomVisible by remember {
@@ -253,8 +326,8 @@ internal fun ConversationPage(
             displayed.isNotEmpty() && list.layoutInfo.visibleItemsInfo.any { it.index >= displayed.lastIndex - 2 }
         }
     }
-    LaunchedEffect(nearOlder, messages.firstOrNull()?.seq, paging.older, paging.loading, paging.error) {
-        if (nearOlder && paging.older && !paging.loading && paging.error == null)
+    LaunchedEffect(nearOlder, messages.firstOrNull()?.seq, paging.older, paging.loading, paging.error, pendingAnchor) {
+        if (!pendingAnchor && nearOlder && paging.older && !paging.loading && paging.error == null)
             paging.loadOlder()
     }
     val summary = state.chat.conversations.firstOrNull { it.id == conversationId }
@@ -277,7 +350,7 @@ internal fun ConversationPage(
     })
     fun send(asset: MediaAsset? = null) {
         val consumeDraft = asset == null
-        if (consumeDraft) persist()
+        if (consumeDraft && !persist()) return
         val value = if (consumeDraft) model.chatDraft(conversationId) else ChatDraft()
         val links =
             MessageLinks(
@@ -286,27 +359,46 @@ internal fun ConversationPage(
                 asset = asset,
                 referencePreview = value.referencePreview,
             )
+        val followAfterSend = latestPaging.position == null
         val accepted = model.send(
-            conversationId, value.text, links,
+            account = draftAccount,
+            conversationId = conversationId,
+            text = value.text,
+            links = links,
             membershipId = membershipId,
             originalDraft = value.takeIf { consumeDraft },
             enqueued = { saved ->
-                if (saved) {
+                if (saved && followAfterSend && latestPaging.followSent()) {
                     followSentMessage = true
-                    latestPaging.takeIf { it.newer }?.latest?.invoke()
                 }
             },
         )
         if (accepted && consumeDraft) editor.replace(ChatDraft(), reset = true)
     }
-    fun upload(kind: String, source: () -> MediaInput, settled: (Boolean) -> Unit = {}) {
-        model.queueMedia(conversationId, membershipId, kind, source) { saved ->
-            settled(saved)
-            if (saved) {
-                followSentMessage = true
-                latestPaging.takeIf { it.newer }?.latest?.invoke()
-            }
+    val followAttachment = remember(conversationId) {
+        {
+            if (latestPaging.followSent()) followSentMessage = true
         }
+    }
+    DisposableEffect(attachmentOwner, entryKey, followAttachment) {
+        attachmentOwner.bindFollow(entryKey, followAttachment)
+        onDispose { attachmentOwner.unbindFollow(entryKey, followAttachment) }
+    }
+    fun upload(kind: String, source: () -> MediaInput, settled: (Boolean) -> Unit = {}) {
+        val followAfterSend = latestPaging.position == null
+        model.queueMedia(
+            account = draftAccount,
+            conversationId = conversationId,
+            membershipId = membershipId,
+            kind = kind,
+            source = source,
+            settled = { saved ->
+                settled(saved)
+                if (saved && followAfterSend && latestPaging.followSent()) {
+                    followSentMessage = true
+                }
+            },
+        )
     }
     fun togglePanel(next: ComposerPanel) {
         if (mediaPanel == next) {
@@ -319,12 +411,11 @@ internal fun ConversationPage(
         }
     }
     BackHandler(enabled = mediaPanel != null && access.canSend) { mediaPanel = null }
-    LaunchedEffect(initialIndex, paging.anchorSettled) {
-        if (pendingAnchor && initialIndex >= 0) {
-            list.scrollToItem(initialIndex, initialScrollOffset)
-            pendingAnchor = false
-        } else if (paging.anchorSettled) {
-            pendingAnchor = false
+    val currentInitialIndex by rememberUpdatedState(initialIndex)
+    LaunchedEffect(position, initialIndex >= 0) {
+        if (position != null && currentInitialIndex >= 0) {
+            list.scrollToItem(currentInitialIndex, position.offset)
+            latestPaging.positioned(position)
         }
     }
     LaunchedEffect(list, pendingAnchor) {
@@ -360,7 +451,8 @@ internal fun ConversationPage(
         if (
             next != latestId &&
                 next != null &&
-                (ownSend || (!pendingAnchor && (bottomVisible || wasFollowing)))
+                !pendingAnchor &&
+                (ownSend || bottomVisible || wasFollowing)
         ) {
             list.scrollToItem(0)
             if (ownSend) followSentMessage = false
@@ -470,9 +562,7 @@ internal fun ConversationPage(
                         }
                     }
                     val actor = friends[message.senderId] ?: direct
-                    val actionActor = actor?.takeIf {
-                        access.canSend && (group == null || it.id in participantIds)
-                    }
+                    val nudgeTarget = nudgeTargetId(state, target, message.senderId)
                     val sender = name(message.senderId, message.senderName)
                     val person = people[message.senderId]
                     val mentionTarget = mentionOptions.firstOrNull { it.id == message.senderId }
@@ -504,17 +594,23 @@ internal fun ConversationPage(
                                 group == null -> profile
                                 else -> ({ memberProfile(actor.id, sender, true) })
                             },
-                        nudgeActor = when {
-                            human != null && access.canSend -> ({ nudge(human.id) })
-                            shared?.active == true && mentionTarget != null -> ({ nudge(mentionTarget.id) })
-                            shared == null && actionActor != null -> ({ nudge(actionActor.id) })
-                            else -> null
-                        },
+                        nudgeActor = nudgeTarget?.let { id -> ({ nudge(id) }) },
                         mentionActor = if (access.canSend && mentionTarget != null)
                             ({ mention(mentionTarget) }) else null,
                         retry = if (access.canSend) ({
-                            if (message.originalDraft == null) model.retryMessage(message.id, membershipId)
-                            else failedMessage = message
+                            if (message.originalDraft == null) {
+                                model.retryMessage(
+                                    account = draftAccount,
+                                    conversationId = conversationId,
+                                    id = message.id,
+                                    membershipId = membershipId,
+                                )
+                            } else {
+                                failedMessage = FailedMessageDialog(
+                                    message = message,
+                                    membershipId = membershipId,
+                                )
+                            }
                         }) else null,
                         attachment =
                             message.links.asset?.let { asset ->
@@ -536,12 +632,12 @@ internal fun ConversationPage(
                 "${deliveries.size} 条已送达".takeIf { deliveries.isNotEmpty() },
             ).joinToString(" · ")
             if (delivery.isNotEmpty()) {
-                TextButton(onClick = paging.latest, enabled = paging.canOpenLatest && !paging.loading) {
+                TextButton(onClick = paging.returnToLatest, enabled = paging.canOpenLatest && !paging.loading) {
                     Text(delivery)
                 }
             }
         }
-        if (paging.newer || offerRead) Row(
+        if (paging.newer || pendingAnchor || offerRead) Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,
         ) {
@@ -549,7 +645,9 @@ internal fun ConversationPage(
                 TextButton(enabled = paging.canLoadNewer && !paging.loading, onClick = paging.loadNewer) {
                     Text(if (state.connected) "较新记录" else "较新缓存")
                 }
-                TextButton(enabled = paging.canOpenLatest && !paging.loading, onClick = paging.latest) {
+            }
+            if (paging.newer || pendingAnchor) {
+                TextButton(enabled = paging.canOpenLatest && !paging.loading, onClick = paging.returnToLatest) {
                     Text("回到最新")
                 }
             } else {
@@ -587,7 +685,7 @@ internal fun ConversationPage(
                 }
             }
             MessageComposer(
-                busy = state.busy || restoringDraft,
+                busy = state.busy || recovery.pending,
                 toggleVoice = {
                     keyboard?.hide()
                     focusManager.clearFocus()
@@ -608,7 +706,12 @@ internal fun ConversationPage(
                                 state.chat.catalog
                                     .optJSONObject("media_limits")
                                     ?.optInt("voice_seconds", 120) ?: 120
-                            ChatVoiceInput(model, state.busy, maxSeconds) { file, done ->
+                            ChatVoiceInput(
+                                model = model,
+                                submission = voiceSubmission,
+                                busy = state.busy,
+                                maxSeconds = maxSeconds,
+                            ) { file, done ->
                                 upload("voice", { file.voiceInput() }, done)
                             }
                         }),
@@ -617,12 +720,55 @@ internal fun ConversationPage(
                 send = { send() },
             )
             ChatMediaPanels(
-                mediaPanel,
-                { mediaPanel = null },
-                model,
-                state.chat.stickers,
-                state.busy,
-                upload = { kind, source, settled -> upload(kind, source, settled) },
+                panel = mediaPanel,
+                close = { mediaPanel = null },
+                model = model,
+                personal = state.chat.stickers,
+                busy = state.busy,
+                onPickImage = {
+                    if (model.isCurrentAccount(draftAccount)) {
+                        attachmentOwner.pickImage(
+                            account = draftAccount,
+                            identityKey = state.identityKey,
+                            entryKey = entryKey,
+                            conversationId = conversationId,
+                            membershipId = membershipId,
+                            followAfterSend = latestPaging.position == null,
+                        )
+                    }
+                },
+                onTakePhoto = {
+                    if (model.isCurrentAccount(draftAccount)) {
+                        attachmentOwner.takePhoto(
+                            account = draftAccount,
+                            identityKey = state.identityKey,
+                            entryKey = entryKey,
+                            conversationId = conversationId,
+                            membershipId = membershipId,
+                            followAfterSend = latestPaging.position == null,
+                        )
+                    }
+                },
+                onPickFile = {
+                    if (model.isCurrentAccount(draftAccount)) {
+                        attachmentOwner.pickFile(
+                            account = draftAccount,
+                            identityKey = state.identityKey,
+                            entryKey = entryKey,
+                            conversationId = conversationId,
+                            membershipId = membershipId,
+                            followAfterSend = latestPaging.position == null,
+                        )
+                    }
+                },
+                onImportSticker = {
+                    if (model.isCurrentAccount(draftAccount) && !state.busy) {
+                        attachmentOwner.importSticker(
+                            account = draftAccount,
+                            identityKey = state.identityKey,
+                        )
+                    }
+                },
                 sendSticker = { send(it) },
             )
         }
@@ -651,32 +797,34 @@ internal fun ConversationPage(
             },
         )
     }
-    failedMessage?.let { message ->
+    if (access.canSend) failedMessage?.let { dialog ->
         FailedTextActions(
-            hasDraft = !draft.isEmpty,
+            hasDraft = !editor.current().isEmpty,
             dismiss = { failedMessage = null },
             retry = {
                 failedMessage = null
-                model.retryMessage(message.id, membershipId)
+                model.retryMessage(
+                    account = draftAccount,
+                    conversationId = conversationId,
+                    id = dialog.message.id,
+                    membershipId = dialog.membershipId,
+                )
             },
             restore = {
                 failedMessage = null
-                restoringDraft = true
-                model.restoreMessageDraft(message) { restored ->
-                    restoringDraft = false
-                    if (restored != null) {
-                        editor.replace(restored, reset = true)
-                        voiceMode = false
-                        mediaPanel = null
-                        focusComposer = true
-                    }
-                }
+                model.restoreMessageDraft(
+                    account = draftAccount,
+                    revision = recovery.revision,
+                    message = dialog.message,
+                    value = editor.current(),
+                    selection = editor.field.selection,
+                    membershipId = dialog.membershipId,
+                )
             },
         )
     }
-    actionMessage?.let { message ->
-        val nudgeTarget =
-            if (message.senderKind == "role") friends[message.senderId] ?: direct else null
+    if (access.canSend) actionMessage?.let { message ->
+        val nudgeTarget = nudgeTargetId(state, target, message.senderId)
         ModalBottomSheet(
             onDismissRequest = { actionMessage = null },
             containerColor = MaterialTheme.colorScheme.surface,
@@ -687,20 +835,30 @@ internal fun ConversationPage(
                     icon = Icons.Outlined.FormatQuote,
                     showChevron = false,
                     click = {
-                        editLink(editor.current().copy(reference = message.id, referencePreview = ReferencePreview.from(message)))
-                        voiceMode = false
-                        mediaPanel = null
-                        focusComposer = true
+                        val latest = model.state.value
+                        val latestAccess = latest.chat.historyAccess[conversationId]
+                        if (
+                            model.isCurrentAccount(draftAccount) &&
+                            latest.accountScope === draftAccount &&
+                            latestAccess != null &&
+                            latestAccess.canSend &&
+                            latestAccess.generation == membershipId
+                        ) {
+                            editLink(editor.current().copy(reference = message.id, referencePreview = ReferencePreview.from(message)))
+                            voiceMode = false
+                            mediaPanel = null
+                            focusComposer = true
+                        }
                         actionMessage = null
                     },
                 )
-                if (nudgeTarget != null && (group == null || nudgeTarget.id in participantIds)) {
+                if (nudgeTarget != null) {
                     SettingRow(
                         "拍一拍",
                         icon = Icons.Outlined.TouchApp,
                         showChevron = false,
                         click = {
-                            nudge(nudgeTarget.id)
+                            nudge(nudgeTarget)
                             actionMessage = null
                         },
                     )

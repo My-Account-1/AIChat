@@ -36,6 +36,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import local.aichat.app.AppViewModel
+import local.aichat.data.HistoryAccess
 import local.aichat.platform.recordVoice
 
 private class VoiceCapture {
@@ -47,10 +48,68 @@ private class VoiceCapture {
     }
 }
 
-/** 手势释放决定录音去向，保留上传失败的录音以供重试。 */
+/** 从录音结束到入队确认期间，由当前会话的发送范围持有原文件。 */
+internal class VoiceSubmission {
+    var retry by mutableStateOf<File?>(null)
+        private set
+    private var inFlight by mutableStateOf<File?>(null)
+    val uploading get() = inFlight != null
+    private var left = false
+
+    /** 新录音和重试都在交出原文件前取得唯一的入队位置。 */
+    fun enqueue(file: File, send: (File, (Boolean) -> Unit) -> Unit): Boolean {
+        if (left || uploading || (retry != null && retry != file)) return false
+        inFlight = file
+        send(file) { saved ->
+            if (saved || left) {
+                file.delete()
+                retry = null
+            } else {
+                retry = file
+            }
+            inFlight = null
+        }
+        return true
+    }
+
+    fun retry(file: File, send: (File, (Boolean) -> Unit) -> Unit) {
+        if (retry == file) enqueue(file, send)
+    }
+
+    fun delete(file: File) {
+        if (!uploading && retry == file) {
+            file.delete()
+            retry = null
+        }
+    }
+
+    fun leave() {
+        left = true
+        if (!uploading) retry?.delete()
+        retry = null
+    }
+}
+
+@Composable
+internal fun rememberVoiceSubmission(
+    account: String,
+    conversation: String?,
+    access: HistoryAccess?,
+): VoiceSubmission {
+    val sendAccess = access?.takeIf { it.canSend }
+    val writableConversation = conversation.takeIf { sendAccess != null }
+    val submission = remember(account, writableConversation, sendAccess?.generation) { VoiceSubmission() }
+    DisposableEffect(submission) {
+        onDispose(submission::leave)
+    }
+    return submission
+}
+
+/** 手势释放决定录音去向，保留入队失败的录音以供重试。 */
 @Composable
 internal fun ChatVoiceInput(
     model: AppViewModel,
+    submission: VoiceSubmission,
     busy: Boolean,
     maxSeconds: Int,
     onSend: (File, (Boolean) -> Unit) -> Unit,
@@ -61,27 +120,14 @@ internal fun ChatVoiceInput(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var capture by remember { mutableStateOf<VoiceCapture?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
-    var retry by remember { mutableStateOf<File?>(null) }
-    var uploading by remember { mutableStateOf(false) }
-    var attached by remember { mutableStateOf(true) }
     var cancelling by remember { mutableStateOf(false) }
     var seconds by remember { mutableIntStateOf(0) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (!granted) model.showError("录音需要麦克风权限")
     }
 
-    fun upload(file: File) {
-        uploading = true
-        onSend(file) { sent ->
-            uploading = false
-            if (sent || !attached) {
-                file.delete()
-                retry = null
-            } else retry = file
-        }
-    }
     fun start() {
-        if (busy || capture != null || retry != null) return
+        if (busy || submission.uploading || capture != null || submission.retry != null) return
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             permission.launch(Manifest.permission.RECORD_AUDIO)
             return
@@ -100,8 +146,7 @@ internal fun ChatVoiceInput(
                 val duration = recordVoice(recording, current.stopped, maxSeconds)
                 if (current.send.await()) {
                     if (duration >= 250) {
-                        handedOff = true
-                        upload(recording)
+                        handedOff = submission.enqueue(recording, onSend)
                     } else model.showError("说话时间太短")
                 }
             } catch (_: SecurityException) {
@@ -120,7 +165,7 @@ internal fun ChatVoiceInput(
 
     val begin by rememberUpdatedState<() -> Unit>({ start() })
     val release by rememberUpdatedState<(Boolean) -> Unit>({ capture?.release(it) })
-    val canPress by rememberUpdatedState(!busy && !uploading && retry == null)
+    val canPress by rememberUpdatedState(!busy && !submission.uploading && submission.retry == null)
     LaunchedEffect(capture) {
         if (capture != null) while (seconds < maxSeconds) {
             delay(1000)
@@ -133,21 +178,17 @@ internal fun ChatVoiceInput(
         }
         lifecycle.addObserver(observer)
         onDispose {
-            attached = false
             lifecycle.removeObserver(observer)
             job?.cancel()
-            if (!uploading) retry?.delete()
         }
     }
 
-    val pending = retry
+    val pending = submission.retry
     if (pending != null) {
+        val canAct = !busy && !submission.uploading
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-            TextButton(enabled = !busy, onClick = {
-                pending.delete()
-                retry = null
-            }) { Text("删除") }
-            TextButton(enabled = !busy, onClick = { upload(pending) }) { Text("重试") }
+            TextButton(enabled = canAct, onClick = { submission.delete(pending) }) { Text("删除") }
+            TextButton(enabled = canAct, onClick = { submission.retry(pending, onSend) }) { Text("重试") }
         }
         return
     }
@@ -203,7 +244,7 @@ internal fun ChatVoiceInput(
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(when {
-                uploading -> "正在发送…"
+                submission.uploading -> "正在发送…"
                 cancelling -> "松开取消"
                 capture != null -> "松开发送 · $seconds 秒"
                 else -> "按住说话"

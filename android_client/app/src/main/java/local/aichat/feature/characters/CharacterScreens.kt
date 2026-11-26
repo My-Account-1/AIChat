@@ -24,20 +24,25 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.net.toUri
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
+import local.aichat.app.DestructiveAction
+import local.aichat.feature.groups.PendingDestructiveDialog
 import local.aichat.data.CharacterPreset
 import local.aichat.data.Friend
 import local.aichat.data.optionalString
 import local.aichat.platform.compressedAvatar
 import local.aichat.ui.*
 import java.io.File
+import java.util.UUID
+import local.aichat.data.AccountScope
 import org.json.JSONObject
 
 internal enum class CharacterEditKind(val preset: Boolean) {
@@ -59,15 +64,34 @@ internal fun PresetChooser(state: AppState, back: () -> Unit, choose: (JSONObjec
     }
 }
 
+private data class PendingPresetDelete(
+    val intentId: String,
+    val account: AccountScope,
+    val presetId: String,
+)
+
 @Composable
 internal fun PresetManager(
     state: AppState,
+    model: AppViewModel,
     back: () -> Unit,
     create: () -> Unit,
     edit: (CharacterPreset) -> Unit,
-    delete: (String) -> Unit,
+    delete: (AccountScope, String) -> Boolean,
 ) {
-    var deleting by remember { mutableStateOf<String?>(null) }
+    var pendingDelete by remember(state.accountScope) { mutableStateOf<PendingPresetDelete?>(null) }
+    fun isPresetDeleteValid(current: AppState, intent: PendingPresetDelete): Boolean =
+        current.accountScope === intent.account &&
+            model.isCurrentAccount(intent.account) &&
+            current.chat.presets.any { it.id == intent.presetId }
+    fun clearDelete(intent: PendingPresetDelete) {
+        if (pendingDelete?.intentId == intent.intentId) pendingDelete = null
+    }
+    val activeDelete = pendingDelete?.takeIf { isPresetDeleteValid(state, it) }
+    LaunchedEffect(pendingDelete, activeDelete) {
+        val stale = pendingDelete
+        if (stale != null && activeDelete == null) clearDelete(stale)
+    }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f)) { Header(title = "角色预设", back = back) }
         IconButton(onClick = create, enabled = !state.busy) {
@@ -86,24 +110,53 @@ internal fun PresetManager(
     } else
         LazyColumn {
             items(state.chat.presets, key = { it.id }) { preset ->
-                PresetRow(preset, open = { edit(preset) }, delete = { deleting = preset.id })
+                PresetRow(
+                    preset,
+                    open = { edit(preset) },
+                    delete = {
+                        val pageAccount = state.accountScope
+                        val live = model.state.value
+                        val account = live.accountScope
+                        if (
+                            pageAccount != null &&
+                            account === pageAccount &&
+                            model.isCurrentAccount(account) &&
+                            live.chat.presets.any { it.id == preset.id }
+                        ) {
+                            pendingDelete = PendingPresetDelete(
+                                intentId = UUID.randomUUID().toString(),
+                                account = account,
+                                presetId = preset.id,
+                            )
+                        }
+                    },
+                )
             }
         }
-    deleting?.let { id ->
+    activeDelete?.let { intent ->
         AlertDialog(
-            onDismissRequest = { deleting = null },
+            onDismissRequest = { clearDelete(intent) },
             title = { Text("删除预设？") },
             confirmButton = {
                 TextButton(
+                    enabled = !state.busy,
                     onClick = {
-                        deleting = null
-                        delete(id)
-                    }
+                        if (pendingDelete?.intentId != intent.intentId) return@TextButton
+                        val live = model.state.value
+                        if (!isPresetDeleteValid(live, intent)) {
+                            clearDelete(intent)
+                            return@TextButton
+                        }
+                        val accepted = delete(intent.account, intent.presetId)
+                        if (accepted || !isPresetDeleteValid(model.state.value, intent)) {
+                            clearDelete(intent)
+                        }
+                    },
                 ) {
                     Text("删除")
                 }
             },
-            dismissButton = { TextButton(onClick = { deleting = null }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { clearDelete(intent) }) { Text("取消") } },
         )
     }
 }
@@ -145,12 +198,49 @@ private fun services(state: AppState, kind: String): List<JSONObject> {
     return (0 until array.length()).map { array.getJSONObject(it) }
 }
 
+private fun serviceVoices(service: JSONObject?): List<JSONObject> =
+    service
+        ?.optJSONArray("voices")
+        ?.let { array ->
+            List(array.length()) { index ->
+                val id = array.getString(index)
+                JSONObject().put("id", id).put("name", id)
+            }
+        }
+        .orEmpty()
+
+private fun isSttValid(
+    stt: String,
+    initialStt: String,
+    editingRole: Boolean,
+    sttServices: List<JSONObject>,
+): Boolean =
+    stt.isBlank() ||
+        sttServices.any { it.getString("id") == stt } ||
+        (editingRole && stt == initialStt)
+
+private fun isTtsPairValid(
+    tts: String,
+    voice: String,
+    initialTts: String,
+    initialVoice: String,
+    editingRole: Boolean,
+    ttsServices: List<JSONObject>,
+): Boolean {
+    if (editingRole && tts == initialTts && voice == initialVoice) return true
+    if (tts.isBlank()) return voice.isBlank()
+    val service = ttsServices.firstOrNull { it.getString("id") == tts } ?: return false
+    val voices = serviceVoices(service)
+    return voice.isNotBlank() && voices.any { it.getString("id") == voice }
+}
+
 @Composable
 internal fun ModelPicker(
     label: String,
     selected: String,
     available: List<JSONObject>,
     enabled: Boolean,
+    fallbackLabel: String = "请选择",
     choose: (String) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -161,7 +251,7 @@ internal fun ModelPicker(
             modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
         ) {
             Text(
-                "$label：${available.firstOrNull { it.getString("id") == selected }?.getString("name") ?: "请选择"}",
+                "$label：${available.firstOrNull { it.getString("id") == selected }?.getString("name") ?: fallbackLabel}",
                 modifier = Modifier.weight(1f),
             )
             Icon(Icons.Outlined.ArrowDropDown, contentDescription = null)
@@ -188,6 +278,7 @@ internal fun CharacterEditor(
     initialRemark: String,
     back: () -> Unit,
     save: (JSONObject, String) -> Unit,
+    onAvatarCacheChanged: (String?) -> Unit = {},
 ) {
     val initial = remember(seed) { JSONObject(seed) }
     var nickname by rememberSaveable(mode, seed) { mutableStateOf(initial.optString("nickname")) }
@@ -231,72 +322,147 @@ internal fun CharacterEditor(
     var quietEnd by rememberSaveable(mode, seed) { mutableIntStateOf(initialHours?.getInt("end") ?: 480) }
     val originalAvatar = if (initial.isNull("avatar")) null else initial.optString("avatar")
     var avatarPath by rememberSaveable(mode, seed) { mutableStateOf<String?>(null) }
+    var pendingAvatarUri by rememberSaveable(mode, seed) { mutableStateOf<String?>(null) }
+    var pendingAvatarRequestId by rememberSaveable(mode, seed) { mutableLongStateOf(0L) }
     var avatar by remember(mode, seed) { mutableStateOf(originalAvatar) }
     var loadedAvatarPath by remember(mode, seed) { mutableStateOf<String?>(null) }
     var failedAvatarPath by remember(mode, seed) { mutableStateOf<String?>(null) }
     var imageError by remember { mutableStateOf(false) }
+    val latestBusy by rememberUpdatedState(state.busy)
+    val latestAvatarCacheChanged by rememberUpdatedState(onAvatarCacheChanged)
     val context = LocalContext.current
     LaunchedEffect(avatarPath) {
         val path = avatarPath ?: return@LaunchedEffect
+        if (loadedAvatarPath == path) return@LaunchedEffect
         try {
             val loadedAvatar = withContext(Dispatchers.IO) { File(path).readText() }
+            ensureActive()
             if (avatarPath == path) {
                 avatar = loadedAvatar
                 loadedAvatarPath = path
+                failedAvatarPath = null
             }
         } catch (_: java.io.IOException) {
             if (avatarPath == path) failedAvatarPath = path
         }
     }
-    val scope = rememberCoroutineScope()
-    val sttServices = services(state, "speech_to_text")
-    val ttsServices = services(state, "text_to_speech")
-    val selectedTts = ttsServices.firstOrNull { it.getString("id") == tts }
-    val voices =
-        selectedTts
-            ?.optJSONArray("voices")
-            ?.let { array ->
-                List(array.length()) { index ->
-                    val id = array.getString(index)
-                    JSONObject().put("id", id).put("name", id)
+    LaunchedEffect(mode, seed, pendingAvatarRequestId, pendingAvatarUri) {
+        val requestUri = pendingAvatarUri ?: return@LaunchedEffect
+        val requestId = pendingAvatarRequestId
+        var createdPath: String? = null
+        var adopted = false
+        try {
+            val (image, path) = withContext(Dispatchers.IO) {
+                val compressed = compressedAvatar(context.contentResolver, requestUri.toUri())
+                ensureActive()
+                val file = File.createTempFile("role-avatar-", ".cache", context.cacheDir)
+                createdPath = file.path
+                var written = false
+                try {
+                    file.writeText(compressed)
+                    ensureActive()
+                    written = true
+                } finally {
+                    if (!written) file.delete()
+                }
+                compressed to file.path
+            }
+            ensureActive()
+            if (pendingAvatarRequestId == requestId && pendingAvatarUri == requestUri) {
+                val previousPath = avatarPath
+                avatarPath = path
+                loadedAvatarPath = path
+                avatar = image
+                failedAvatarPath = null
+                imageError = false
+                pendingAvatarUri = null
+                adopted = true
+                latestAvatarCacheChanged(path)
+                if (previousPath != null && previousPath != path) {
+                    withContext(NonCancellable + Dispatchers.IO) { File(previousPath).delete() }
                 }
             }
-            .orEmpty()
+        } catch (_: java.io.IOException) {
+            if (pendingAvatarRequestId == requestId && pendingAvatarUri == requestUri) {
+                pendingAvatarUri = null
+                imageError = true
+            }
+        } catch (_: IllegalArgumentException) {
+            if (pendingAvatarRequestId == requestId && pendingAvatarUri == requestUri) {
+                pendingAvatarUri = null
+                imageError = true
+            }
+        } catch (_: SecurityException) {
+            if (pendingAvatarRequestId == requestId && pendingAvatarUri == requestUri) {
+                pendingAvatarUri = null
+                imageError = true
+            }
+        } finally {
+            if (!adopted) {
+                createdPath?.let { path ->
+                    withContext(NonCancellable + Dispatchers.IO) { File(path).delete() }
+                }
+            }
+        }
+    }
+    val initialStt = remember(seed) { initial.optionalString("stt_service").orEmpty() }
+    val initialTts = remember(seed) { initial.optionalString("tts_service").orEmpty() }
+    val initialVoice = remember(seed) { initial.optionalString("tts_voice").orEmpty() }
+    val sttServices = services(state, "speech_to_text")
+    val ttsServices = services(state, "text_to_speech")
+    val latestSttServices by rememberUpdatedState(sttServices)
+    val latestTtsServices by rememberUpdatedState(ttsServices)
+    val latestSave by rememberUpdatedState(save)
+    val selectedTts = ttsServices.firstOrNull { it.getString("id") == tts }
+    val voices = serviceVoices(selectedTts)
+    val sttUnavailable = stt.isNotBlank() && sttServices.none { it.getString("id") == stt }
+    val ttsUnavailable = tts.isNotBlank() && selectedTts == null
+    val orphanVoice = tts.isBlank() && voice.isNotBlank()
+    val voiceUnavailable = when {
+        orphanVoice -> true
+        tts.isNotBlank() && selectedTts != null -> voice.isBlank() || voices.none { it.getString("id") == voice }
+        else -> false
+    }
+    val showStt = sttServices.isNotEmpty() || stt.isNotBlank() || initialStt.isNotBlank()
+    val showTts =
+        ttsServices.isNotEmpty() || tts.isNotBlank() || voice.isNotBlank() ||
+            initialTts.isNotBlank() || initialVoice.isNotBlank()
     val disabledService = remember { JSONObject().put("id", "").put("name", "关闭") }
     val picker =
         rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-            if (uri != null)
-                scope.launch {
-                    try {
-                        val path = withContext(Dispatchers.IO) {
-                            val image = compressedAvatar(context.contentResolver, uri)
-                            File.createTempFile("role-avatar-", ".cache", context.cacheDir)
-                                .apply { writeText(image) }.path
-                        }
-                        avatarPath?.let { File(it).delete() }
-                        avatarPath = path
-                        failedAvatarPath = null
-                        imageError = false
-                    } catch (error: java.io.IOException) {
-                        imageError = true
-                    } catch (error: IllegalArgumentException) {
-                        imageError = true
-                    }
-                }
+            if (uri != null) {
+                pendingAvatarRequestId++
+                pendingAvatarUri = uri.toString()
+                imageError = false
+            }
         }
     val available = models(state)
+    val latestAvailable by rememberUpdatedState(available)
     val preparation = available.firstOrNull { it.getString("id") == prepare }
     val capabilities =
         preparation?.optJSONArray("capabilities")?.let { array ->
             (0 until array.length()).map { array.getString(it) }
         } ?: emptyList()
     val editingRole = mode == CharacterEditKind.EditRole
-    val canSave = nickname.isNotBlank() && persona.isNotBlank() &&
-        (!quiet || quietStart != quietEnd) &&
-        (available.any { it.getString("id") == prepare } || editingRole && prepare == initial.optString("prepare_model")) &&
-        (available.any { it.getString("id") == reply } || editingRole && reply == initial.optString("reply_model")) &&
-        avatarPath == loadedAvatarPath && !state.busy
+    fun canSaveNow(): Boolean {
+        val currentModels = latestAvailable
+        return nickname.isNotBlank() && persona.isNotBlank() &&
+            (!quiet || quietStart != quietEnd) &&
+            (currentModels.any { it.getString("id") == prepare } || editingRole && prepare == initial.optString("prepare_model")) &&
+            (currentModels.any { it.getString("id") == reply } || editingRole && reply == initial.optString("reply_model")) &&
+            isSttValid(stt, initialStt, editingRole, latestSttServices) &&
+            isTtsPairValid(tts, voice, initialTts, initialVoice, editingRole, latestTtsServices) &&
+            pendingAvatarUri == null &&
+            avatarPath == loadedAvatarPath &&
+            !latestBusy
+    }
     fun submit() {
+        if (!canSaveNow()) return
+        val currentPreparation = latestAvailable.firstOrNull { it.getString("id") == prepare }
+        val currentCapabilities =
+            currentPreparation?.optJSONArray("capabilities")?.let { array ->
+                (0 until array.length()).map { array.getString(it) }
+            } ?: emptyList()
         val samePreparation = editingRole && prepare == initial.optString("prepare_model")
         val configuration = JSONObject()
             .put("nickname", nickname.trim())
@@ -304,9 +470,9 @@ internal fun CharacterEditor(
             .put("avatar", avatar ?: JSONObject.NULL)
             .put("prepare_model", prepare)
             .put("reply_model", reply)
-            .put("search_enabled", search && ("search" in capabilities || samePreparation))
-            .put("read_url_enabled", readUrl && ("read_url" in capabilities || samePreparation))
-            .put("file_reading", fileReading && ("files" in capabilities || samePreparation))
+            .put("search_enabled", search && ("search" in currentCapabilities || samePreparation))
+            .put("read_url_enabled", readUrl && ("read_url" in currentCapabilities || samePreparation))
+            .put("file_reading", fileReading && ("files" in currentCapabilities || samePreparation))
             .put(
                 "stt_service",
                 stt.takeIf(String::isNotBlank)
@@ -340,7 +506,7 @@ internal fun CharacterEditor(
                 }
             }
         } else configuration
-        save(changes, remark.trim())
+        latestSave(changes, remark.trim())
     }
     Header(
         title =
@@ -352,7 +518,7 @@ internal fun CharacterEditor(
             },
         back = back,
     ) {
-        TextButton(onClick = ::submit, enabled = canSave) {
+        TextButton(onClick = ::submit, enabled = canSaveNow()) {
             Text(if (mode == CharacterEditKind.NewRole) "添加" else "保存")
         }
     }
@@ -385,6 +551,9 @@ internal fun CharacterEditor(
                         onClick = {
                             if (avatarPath == failedPath) {
                                 File(failedPath).delete()
+                                latestAvatarCacheChanged(null)
+                                pendingAvatarRequestId++
+                                pendingAvatarUri = null
                                 avatarPath = null
                                 loadedAvatarPath = null
                                 failedAvatarPath = null
@@ -421,23 +590,79 @@ internal fun CharacterEditor(
         if ("read_url" in capabilities) SwitchRow("网址阅读", readUrl, !state.busy) { readUrl = it }
         if ("files" in capabilities)
             SwitchRow("文件解析", fileReading, !state.busy) { fileReading = it }
-        if (sttServices.isNotEmpty() || ttsServices.isNotEmpty()) CharacterSection("语音")
-        if (sttServices.isNotEmpty()) {
-            ModelPicker("语音识别", stt, listOf(disabledService) + sttServices, !state.busy) {
-                stt = it
+        if (showStt || showTts) CharacterSection("语音")
+        if (showStt) {
+            ModelPicker(
+                label = "语音识别",
+                selected = stt,
+                available = listOf(disabledService) + sttServices,
+                enabled = !state.busy,
+                fallbackLabel = if (sttUnavailable) "当前不可用" else "请选择",
+            ) { stt = it }
+            if (sttUnavailable) {
+                Text(
+                    "当前不可用，可重新选择或关闭",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
             }
         }
-        if (ttsServices.isNotEmpty()) {
-            ModelPicker("语音合成", tts, listOf(disabledService) + ttsServices, !state.busy) { chosen ->
+        if (showTts) {
+            ModelPicker(
+                label = "语音合成",
+                selected = tts,
+                available = listOf(disabledService) + ttsServices,
+                enabled = !state.busy,
+                fallbackLabel = if (ttsUnavailable) "当前不可用" else "请选择",
+            ) { chosen ->
                 tts = chosen
                 voice =
-                    ttsServices
+                    if (chosen.isBlank()) ""
+                    else latestTtsServices
                         .firstOrNull { it.getString("id") == chosen }
                         ?.optJSONArray("voices")
                         ?.optString(0)
                         .orEmpty()
             }
-            if (voices.isNotEmpty()) ModelPicker("声音", voice, voices, !state.busy) { voice = it }
+            if (ttsUnavailable) {
+                Text(
+                    "当前不可用，可重新选择或关闭",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            if (orphanVoice) {
+                ModelPicker(
+                    label = "声音",
+                    selected = voice,
+                    available = listOf(disabledService),
+                    enabled = !state.busy,
+                    fallbackLabel = "当前不可用",
+                ) { chosen ->
+                    if (chosen.isBlank()) voice = ""
+                }
+                Text(
+                    "当前不可用，可关闭",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            } else if (tts.isNotBlank() && selectedTts != null) {
+                ModelPicker(
+                    label = "声音",
+                    selected = voice,
+                    available = voices,
+                    enabled = !state.busy,
+                    fallbackLabel = if (voiceUnavailable) "当前不可用" else "请选择",
+                ) { voice = it }
+                if (voiceUnavailable) {
+                    Text(
+                        if (voices.isNotEmpty()) "当前不可用，可重新选择或关闭语音合成"
+                        else "当前不可用，可关闭语音合成",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
         }
         CharacterSection("记忆")
         OutlinedTextField(
@@ -563,20 +788,13 @@ internal fun FriendPage(
 
 @Composable
 internal fun FriendSettings(
+    entryKey: String,
     state: AppState,
     friend: Friend,
     model: AppViewModel,
     back: () -> Unit,
     edit: () -> Unit,
 ) {
-    var confirmation by remember { mutableStateOf<JSONObject?>(null) }
-    var remaining by remember { mutableIntStateOf(0) }
-    LaunchedEffect(confirmation) {
-        while (remaining > 0) {
-            delay(1000)
-            remaining--
-        }
-    }
     Header("好友设置", back)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         SettingRow("角色配置", click = edit)
@@ -594,10 +812,7 @@ internal fun FriendSettings(
         Spacer(Modifier.height(18.dp))
         TextButton(
             onClick = {
-                model.requestRevocation(friend.id) {
-                    remaining = kotlin.math.ceil(it.getDouble("wait_seconds")).toInt()
-                    confirmation = it
-                }
+                state.accountScope?.let { model.requestRevocation(it, entryKey, friend.id) }
             },
             enabled = !state.busy,
             modifier = Modifier.fillMaxWidth(),
@@ -605,48 +820,70 @@ internal fun FriendSettings(
             Text("彻底删除角色", color = MaterialTheme.colorScheme.error)
         }
     }
-    confirmation?.let { value ->
-        AlertDialog(
-            onDismissRequest = { confirmation = null },
-            title = { Text("彻底删除角色？") },
-            text = { Text("注销后将隐藏私聊，角色无法再次添加。") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        confirmation = null
-                        model.revoke(friend.id, value.getString("confirmation_id"))
-                    },
-                    enabled = remaining == 0 && !state.busy,
-                ) {
-                    Text(
-                        if (remaining > 0) "确认注销（$remaining）" else "确认注销",
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-            },
-            dismissButton = { TextButton(onClick = { confirmation = null }) { Text("取消") } },
-        )
-    }
+    PendingDestructiveDialog(
+        state = state, model = model, entryKey = entryKey,
+        action = DestructiveAction.RevokeRole, targetId = friend.id,
+        title = "彻底删除角色？", text = "注销后将隐藏私聊，角色无法再次添加。",
+        confirmLabel = "确认注销",
+    )
+}
+
+private fun resolveDefaultModels(
+    defaults: JSONObject,
+    available: List<JSONObject>,
+    prepareOverride: String?,
+    replyOverride: String?,
+): Pair<String, String>? {
+    val prepare = prepareOverride ?: defaults.optString("prepare_model")
+    val reply = replyOverride ?: defaults.optString("reply_model")
+    if (prepare.isBlank() || reply.isBlank()) return null
+    if (available.none { it.getString("id") == prepare } ||
+        available.none { it.getString("id") == reply }
+    ) return null
+    return prepare to reply
 }
 
 @Composable
 internal fun DefaultModelsPage(state: AppState, back: () -> Unit, save: (String, String) -> Unit) {
-    var prepare by rememberSaveable {
-        mutableStateOf(state.chat.defaults.optString("prepare_model"))
-    }
-    var reply by rememberSaveable { mutableStateOf(state.chat.defaults.optString("reply_model")) }
+    val identity = state.identityKey
+    val defaults = state.chat.defaults
     val available = models(state)
-    val canSave = available.any { it.getString("id") == prepare } &&
-        available.any { it.getString("id") == reply }
+    var prepareOverride by rememberSaveable(identity) { mutableStateOf<String?>(null) }
+    var replyOverride by rememberSaveable(identity) { mutableStateOf<String?>(null) }
+    val latestIdentity by rememberUpdatedState(identity)
+    val latestDefaults by rememberUpdatedState(defaults)
+    val latestAvailable by rememberUpdatedState(available)
+    val latestBusy by rememberUpdatedState(state.busy)
+    val latestSave by rememberUpdatedState(save)
+
+    val prepare = prepareOverride ?: defaults.optString("prepare_model")
+    val reply = replyOverride ?: defaults.optString("reply_model")
+    val canSave = resolveDefaultModels(
+        defaults = defaults,
+        available = available,
+        prepareOverride = prepareOverride,
+        replyOverride = replyOverride,
+    ) != null
     Header("新好友默认模型", back)
     Column(
         Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        ModelPicker("准备模型", prepare, available, !state.busy) { prepare = it }
-        ModelPicker("回复模型", reply, available, !state.busy) { reply = it }
-        PrimaryButton(text = "保存", busy = state.busy, enabled = canSave) {
-            save(prepare, reply)
+        ModelPicker("准备模型", prepare, available, !state.busy) {
+            if (!latestBusy && latestIdentity == identity) prepareOverride = it
+        }
+        ModelPicker("回复模型", reply, available, !state.busy) {
+            if (!latestBusy && latestIdentity == identity) replyOverride = it
+        }
+        PrimaryButton(text = "保存", busy = state.busy, enabled = canSave && !state.busy) {
+            if (latestBusy || latestIdentity != identity) return@PrimaryButton
+            val selected = resolveDefaultModels(
+                defaults = latestDefaults,
+                available = latestAvailable,
+                prepareOverride = prepareOverride,
+                replyOverride = replyOverride,
+            ) ?: return@PrimaryButton
+            latestSave(selected.first, selected.second)
         }
     }
 }

@@ -11,6 +11,9 @@ import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
 
+private const val PARTIAL_SUFFIX = "part"
+private val FILE_SUFFIX = Regex("[a-z0-9]{1,12}")
+
 /** 消息和表情目录共用附件标识，文件本体按需缓存。 */
 data class MediaAsset(
     val id: String,
@@ -82,61 +85,93 @@ class MediaRepository(
     private val pendingDirectory: File,
     private val remote: RemoteApi,
 ) {
-    private fun validate(kind: String, input: MediaInput, uploader: Session) {
-        accounts.local.cache(uploader).catalog?.optJSONObject("media_limits")?.let { limits ->
-            val limit =
-                limits.optLong(
-                    (if (kind == "sticker") "image" else kind) + "_bytes",
-                    Long.MAX_VALUE,
-                )
-            require(input.size <= limit) { "附件超过服务器大小限制" }
-            if (kind == "file") {
-                val formats = limits.getJSONArray("file_formats")
-                val extension = "." + input.name.substringAfterLast('.', "").lowercase()
-                require((0 until formats.length()).any { formats.getString(it) == extension }) {
-                    "暂不支持这种文件格式"
-                }
+    private fun validate(kind: String, input: MediaInput, uploader: Session): Long? {
+        val limits = accounts.local.cache(uploader).catalog?.optJSONObject("media_limits") ?: return null
+        val limitKey = (if (kind == "sticker") "image" else kind) + "_bytes"
+        val limit = limits.optLong(limitKey).takeIf { it in 1 until Long.MAX_VALUE }
+        require(limit == null || input.size <= limit) { "附件超过服务器大小限制" }
+        if (kind == "file") {
+            val formats = limits.getJSONArray("file_formats")
+            val extension = "." + input.name.substringAfterLast('.', "").lowercase()
+            require((0 until formats.length()).any { formats.getString(it) == extension }) {
+                "暂不支持这种文件格式"
             }
         }
+        return limit
     }
 
     /** 先持久化系统选择器或录音的内容，稍后按相同编号上传。 */
     internal fun stage(session: Session, kind: String, id: String, input: MediaInput): MediaAsset {
-        validate(kind, input, session)
-        val asset = MediaAsset(
-            id = id, kind = kind, name = input.name, mime = "application/octet-stream",
-            size = input.size, durationMs = 0, animated = false, description = "",
-            status = "staged", processing = "", mediaText = "", public = false,
-        )
-        val destination = path(pendingDirectory, session, asset)
-        val partial = File(destination.parentFile, "$id.part")
+        val serverLimit = validate(kind, input, session)
+        val declaredSize = input.size.takeIf { it >= 0 }
+        val copyLimit = declaredSize ?: requireNotNull(serverLimit) {
+            "暂时无法确认附件大小限制，请连接服务器后重试"
+        }
+        val pending = folder(pendingDirectory, session)
+        val destination = path(pending, id, input.name, pending = true)
+        val partial = File(pending, "${destination.nameWithoutExtension}.$PARTIAL_SUFFIX")
+        val written: Long
         try {
-            FileOutputStream(partial).use { output ->
-                val written = input.open().use { source -> source.copyTo(output) }
-                if (written != input.size) throw IOException("附件内容已变化")
+            written = FileOutputStream(partial).use { output ->
+                val copied = input.open().use { source ->
+                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                    var count = 0L
+                    while (count < copyLimit) {
+                        val size = source.read(buffer, 0, minOf(buffer.size.toLong(), copyLimit - count).toInt())
+                        if (size == -1) break
+                        output.write(buffer, 0, size)
+                        count += size
+                    }
+                    if (declaredSize != null && count != declaredSize) throw IOException("附件内容已变化")
+                    if (count == copyLimit && source.read() != -1) {
+                        if (declaredSize != null) throw IOException("附件内容已变化")
+                        throw IllegalArgumentException("附件超过服务器大小限制")
+                    }
+                    count
+                }
+                require(copied > 0) { "附件为空" }
                 output.fd.sync()
+                copied
             }
             Files.move(partial.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE)
         } finally {
             partial.delete()
         }
-        return asset
+        return MediaAsset(
+            id = id,
+            kind = kind,
+            name = input.name,
+            mime = "application/octet-stream",
+            size = written,
+            durationMs = 0,
+            animated = false,
+            description = "",
+            status = "staged",
+            processing = "",
+            mediaText = "",
+            public = false,
+        )
     }
 
-    internal fun stagedInput(session: Session, asset: MediaAsset): MediaInput {
-        val source = path(pendingDirectory, session, asset)
-        if (!source.isFile) throw ApiException(410, "本机待发附件已不存在")
+    /** 补传已确认的附件时，按唯一原件和服务器确认的长度恢复字节流。 */
+    private fun stagedInput(session: Session, asset: MediaAsset): MediaInput {
+        val recovering = asset.status == "ready"
+        val source = stagedFile(session, asset, requireUnique = recovering)
+            ?: throw ApiException(410, "本机待发附件已不存在")
+        if (recovering && (asset.size <= 0 || source.length() != asset.size)) {
+            throw ApiException(410, "本机待发附件内容已变化")
+        }
         return MediaInput(name = asset.name, size = asset.size, open = source::inputStream)
     }
 
     internal fun releaseStaged(session: Session, asset: MediaAsset) {
-        path(pendingDirectory, session, asset).delete()
+        stagedFile(session, asset)?.delete()
     }
 
     /** 确认上传后保留本机副本，已打开的预览可以跨越发件箱确认。 */
     internal fun cacheUploaded(session: Session, staged: MediaAsset, uploaded: MediaAsset) {
-        val source = path(pendingDirectory, session, staged)
-        val destination = path(directory, session, uploaded)
+        val source = stagedFile(session, staged) ?: return
+        val destination = path(folder(directory, session), uploaded.id, uploaded.name)
         if (source.length() != uploaded.size) return
         val partial = File.createTempFile("upload-", ".part", destination.parentFile)
         try {
@@ -193,24 +228,41 @@ class MediaRepository(
         return File(parent, partition).apply { mkdirs() }
     }
 
-    private fun path(parent: File, session: Session, asset: MediaAsset): File {
+    private fun path(folder: File, id: String, name: String, pending: Boolean = false): File {
         // 系统阅读器也会从 FileProvider 查询类型，文件缓存保留服务器确认的后缀。
-        val suffix = asset.name.substringAfterLast('.', "").lowercase()
-            .takeIf { it.matches(Regex("[a-z0-9]{1,12}")) } ?: "bin"
-        return File(folder(parent, session), "${UUID.fromString(asset.id)}.$suffix")
+        val extension = name.substringAfterLast('.', "").lowercase().takeIf(FILE_SUFFIX::matches) ?: "bin"
+        val suffix = if (pending && extension == PARTIAL_SUFFIX) "bin" else extension
+        return File(folder, "${UUID.fromString(id)}.$suffix")
+    }
+
+    /** 上传确认可以规范化文件名，回退后仍按附件 ID 查找提交完成的原件。 */
+    private fun stagedFile(
+        session: Session,
+        asset: MediaAsset,
+        requireUnique: Boolean = false,
+        ifAbsent: () -> File? = { null },
+    ): File? {
+        val pending = folder(pendingDirectory, session)
+        val expected = path(pending, asset.id, asset.name, pending = true)
+        if (!requireUnique && expected.isFile) return expected
+        val candidates = pending.listFiles { file ->
+            file.nameWithoutExtension == expected.nameWithoutExtension &&
+                file.extension != PARTIAL_SUFFIX && FILE_SUFFIX.matches(file.extension) && file.isFile
+        } ?: return null
+        return if (candidates.isEmpty()) ifAbsent() else candidates.singleOrNull()
     }
 
     internal suspend fun file(session: Session, asset: MediaAsset): File {
         accounts.requireCurrent(session)
-        val destination = path(directory, session, asset)
-        if (destination.isFile && destination.length() == asset.size) {
+        val destination = path(folder(directory, session), asset.id, asset.name)
+        fun confirmedCache() = destination.takeIf { it.isFile && it.length() == asset.size }
+        val local = if (asset.status == "staged") {
+            stagedFile(session, asset, ifAbsent = ::confirmedCache)
+                ?: throw ApiException(410, "本机待发附件已不存在")
+        } else confirmedCache()
+        if (local != null) {
             accounts.requireCurrent(session)
-            return destination
-        }
-        if (asset.status == "staged") {
-            stagedInput(session, asset)
-            accounts.requireCurrent(session)
-            return path(pendingDirectory, session, asset)
+            return local
         }
         accounts.authenticated(session) { server ->
             remote.download(session, server, asset.id) { source ->

@@ -7,7 +7,9 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.FilterInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.UUID
 import org.json.JSONArray
@@ -114,6 +116,60 @@ internal class MomentConfirmationFailed(
     message: String = "动态确认保存失败，请重试",
 ) : IOException(message, cause)
 
+private const val MOMENT_ASSET_UNAVAILABLE = "moment_asset_unavailable"
+
+private class LocalMomentPhotoUnavailable(cause: Throwable? = null) : FileNotFoundException() {
+    init {
+        if (cause != null) initCause(cause)
+    }
+}
+
+private class LocalPhotoInputStream(source: InputStream) : FilterInputStream(source) {
+    override fun read(): Int = try {
+        `in`.read()
+    } catch (error: LocalMomentPhotoUnavailable) {
+        throw error
+    } catch (error: IOException) {
+        throw LocalMomentPhotoUnavailable(error)
+    } catch (error: SecurityException) {
+        throw LocalMomentPhotoUnavailable(error)
+    } catch (error: IllegalArgumentException) {
+        throw LocalMomentPhotoUnavailable(error)
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int = try {
+        `in`.read(buffer, offset, length)
+    } catch (error: LocalMomentPhotoUnavailable) {
+        throw error
+    } catch (error: IOException) {
+        throw LocalMomentPhotoUnavailable(error)
+    } catch (error: SecurityException) {
+        throw LocalMomentPhotoUnavailable(error)
+    } catch (error: IllegalArgumentException) {
+        throw LocalMomentPhotoUnavailable(error)
+    }
+
+    override fun close() = try {
+        `in`.close()
+    } catch (error: LocalMomentPhotoUnavailable) {
+        throw error
+    } catch (error: IOException) {
+        throw LocalMomentPhotoUnavailable(error)
+    } catch (error: SecurityException) {
+        throw LocalMomentPhotoUnavailable(error)
+    } catch (error: IllegalArgumentException) {
+        throw LocalMomentPhotoUnavailable(error)
+    }
+}
+
+private enum class UnavailableConfirmOutcome { Published, Cleared, Unchanged }
+
+private fun ApiException.isMomentAssetUnavailable(): Boolean =
+    status == 404 && code == MOMENT_ASSET_UNAVAILABLE
+
+private fun momentAssetId(postId: String, photoId: String): String =
+    UUID.nameUUIDFromBytes("$postId:$photoId".toByteArray()).toString()
+
 /** 朋友圈写入和互动受众通过同一账号连接，正式记录经同步更新。 */
 internal class MomentsRepository(
     private val accounts: AccountRepository,
@@ -174,7 +230,16 @@ internal class MomentsRepository(
         accounts.requireCurrent(session)
         val key = draftKey(session)
         val folder = draftFolder(key)
-        val hasPersistedAttempt = draft != null && accounts.local.momentAttempt(session, draft.id) != null
+        val hasPersistedAttempt =
+            if (draft == null) {
+                false
+            } else {
+                try {
+                    accounts.local.momentAttempt(session, draft.id) != null
+                } catch (error: SQLiteException) {
+                    throw IOException("草稿保存失败", error)
+                }
+            }
         val staged = mutableListOf<File>()
         val photos = draft?.photos.orEmpty().mapNotNull { photo ->
             val uri = Uri.parse(photo.location)
@@ -293,6 +358,186 @@ internal class MomentsRepository(
         }
     }
 
+    private fun requireProjection(scope: ProjectionScope) {
+        if (accounts.projectionScope(scope.session) != scope) throw ProjectionChanged()
+    }
+
+    private fun hasStableMomentAssets(
+        attempt: MomentAttempt,
+        images: List<Pair<String, () -> MediaInput>>,
+    ): Boolean =
+        attempt.imageIds.isNotEmpty() &&
+            attempt.imageIds.size == attempt.photoIds.size &&
+            images.size == attempt.photoIds.size &&
+            attempt.photoIds.indices.all { index ->
+                images[index].first == attempt.photoIds[index] &&
+                    attempt.imageIds[index] == momentAssetId(attempt.postId, attempt.photoIds[index])
+            }
+
+    private fun openReadableInput(input: MediaInput): MediaInput {
+        val checked = MediaInput(
+            name = input.name,
+            size = input.size,
+            open = {
+                try {
+                    LocalPhotoInputStream(input.open())
+                } catch (error: LocalMomentPhotoUnavailable) {
+                    throw error
+                } catch (error: IOException) {
+                    throw LocalMomentPhotoUnavailable(error)
+                } catch (error: SecurityException) {
+                    throw LocalMomentPhotoUnavailable(error)
+                } catch (error: IllegalArgumentException) {
+                    throw LocalMomentPhotoUnavailable(error)
+                }
+            },
+        )
+        checked.open().use { stream ->
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            var hasBytes = false
+            while (true) {
+                val count = stream.read(buffer)
+                if (count == -1) break
+                if (count > 0) hasBytes = true
+            }
+            if (!hasBytes) throw LocalMomentPhotoUnavailable()
+        }
+        return checked
+    }
+
+    private fun draftPhotoInput(session: Session, postId: String, photoId: String): MediaInput? {
+        val key = draftKey(session)
+        val photo = synchronized(this) {
+            storedDraft(key)?.takeIf { it.id == postId }?.photos?.firstOrNull { it.id == photoId }
+        } ?: return null
+        val uri = Uri.parse(photo.location)
+        if (uri.scheme != "file") return null
+        val path = uri.path ?: return null
+        val file = File(path)
+        if (file.parentFile != draftFolder(key) || !file.isFile || !file.canRead() || file.length() <= 0L) {
+            return null
+        }
+        return try {
+            openReadableInput(
+                MediaInput(
+                    name = normalizedMediaName(photo.name, DEFAULT_MOMENT_PHOTO_NAME),
+                    size = file.length(),
+                    open = file::inputStream,
+                ),
+            )
+        } catch (_: LocalMomentPhotoUnavailable) {
+            null
+        }
+    }
+
+    private fun resolveReuploadInputs(
+        session: Session,
+        attempt: MomentAttempt,
+        images: List<Pair<String, () -> MediaInput>>,
+    ): List<Pair<String, MediaInput>> = attempt.photoIds.mapIndexed { index, photoId ->
+        val input = draftPhotoInput(session, attempt.postId, photoId)
+            ?: try {
+                openReadableInput(images[index].second())
+            } catch (error: LocalMomentPhotoUnavailable) {
+                throw error
+            } catch (error: IOException) {
+                throw LocalMomentPhotoUnavailable(error)
+            } catch (error: SecurityException) {
+                throw LocalMomentPhotoUnavailable(error)
+            } catch (error: IllegalArgumentException) {
+                throw LocalMomentPhotoUnavailable(error)
+            }
+        attempt.imageIds[index] to input
+    }
+
+    private fun settleSyncedInProjection(
+        session: Session,
+        id: String,
+        sourceDraftId: String?,
+    ): Boolean {
+        val attemptSourceDraftId = try {
+            accounts.local.momentAttempt(session, id)?.sourceDraftId
+        } catch (error: SQLiteException) {
+            throw MomentConfirmationFailed(error)
+        }
+        val effectiveSourceDraftId = synchronized(this) {
+            storedDraft(draftKey(session))?.id?.takeIf { it == id || it == attemptSourceDraftId }
+                ?: sourceDraftId
+                ?: attemptSourceDraftId
+        }
+        val settled = try {
+            accounts.local.settleSyncedMomentPublication(session, id, effectiveSourceDraftId)
+        } catch (error: SQLiteException) {
+            throw MomentConfirmationFailed(error)
+        }
+        if (settled) {
+            effectiveSourceDraftId?.let { clearConsumedDraft(session, it) }
+        }
+        return settled
+    }
+
+    private suspend fun settleIfPublished(
+        scope: ProjectionScope,
+        id: String,
+        sourceDraftId: String?,
+    ): Boolean = accounts.commitProjection(scope) {
+        val session = scope.session
+        val published = try {
+            accounts.local.isMomentPublished(session, id)
+        } catch (error: SQLiteException) {
+            throw MomentConfirmationFailed(error)
+        }
+        if (published) return@commitProjection true
+        settleSyncedInProjection(session, id, sourceDraftId)
+    }
+
+    private suspend fun confirmUnavailableMomentPhoto(
+        scope: ProjectionScope,
+        attempt: MomentAttempt,
+        sourceDraftId: String?,
+        postAttempt: suspend () -> Unit,
+        clearRejected: suspend (ApiException) -> Unit,
+        onPostRejected: () -> Unit,
+    ) {
+        val session = scope.session
+        val id = attempt.postId
+        // 原图缺失时第一次 404 只反映当时，先核对已同步记录，再以同内容复核一次，不补传。
+        if (settleIfPublished(scope, id, sourceDraftId)) return
+        requireProjection(scope)
+        try {
+            postAttempt()
+            return
+        } catch (confirmError: ApiException) {
+            if (!confirmError.isMomentAssetUnavailable()) {
+                clearRejected(confirmError)
+                throw confirmError
+            }
+            val outcome = accounts.commitProjection(scope) {
+                try {
+                    when {
+                        accounts.local.isMomentPublished(session, id) -> UnavailableConfirmOutcome.Published
+                        settleSyncedInProjection(session, id, sourceDraftId) -> UnavailableConfirmOutcome.Published
+                        accounts.local.momentAttempt(session, id) == attempt -> {
+                            accounts.local.clearMomentAttempt(session, id)
+                            UnavailableConfirmOutcome.Cleared
+                        }
+                        else -> UnavailableConfirmOutcome.Unchanged
+                    }
+                } catch (storageError: SQLiteException) {
+                    throw MomentConfirmationFailed(storageError, "发布状态更新失败，请重试")
+                }
+            }
+            when (outcome) {
+                UnavailableConfirmOutcome.Published -> return
+                UnavailableConfirmOutcome.Cleared -> {
+                    onPostRejected()
+                    throw IllegalArgumentException("原图已不可用，请重新选择图片后再发布")
+                }
+                UnavailableConfirmOutcome.Unchanged -> throw confirmError
+            }
+        }
+    }
+
     /** 在当前投影基线与会话锁内复核本人权威动态，补写精确确认并消费对应源草稿。 */
     internal suspend fun settlePublished(
         session: Session,
@@ -301,21 +546,7 @@ internal class MomentsRepository(
     ): Boolean {
         val scope = accounts.projectionScope(session)
         return accounts.commitProjection(scope) {
-            val attemptSourceDraftId = accounts.local.momentAttempt(session, id)?.sourceDraftId
-            val effectiveSourceDraftId = synchronized(this) {
-                storedDraft(draftKey(session))?.id?.takeIf { it == id || it == attemptSourceDraftId }
-                    ?: sourceDraftId
-                    ?: attemptSourceDraftId
-            }
-            val settled = try {
-                accounts.local.settleSyncedMomentPublication(session, id, effectiveSourceDraftId)
-            } catch (error: SQLiteException) {
-                throw MomentConfirmationFailed(error)
-            }
-            if (settled) {
-                effectiveSourceDraftId?.let { clearConsumedDraft(session, it) }
-            }
-            settled
+            settleSyncedInProjection(session, id, sourceDraftId)
         }
     }
 
@@ -355,7 +586,7 @@ internal class MomentsRepository(
             persistedAttempt
         } else {
             val attachments = images.map { (key, open) ->
-                val assetId = UUID.nameUUIDFromBytes("$id:$key".toByteArray()).toString()
+                val assetId = momentAssetId(id, key)
                 media.upload(kind = "image", input = open(), id = assetId, uploader = session).id
             }
             MomentAttempt(
@@ -377,8 +608,7 @@ internal class MomentsRepository(
             }
         }
         onPostDispatched(attemptToSend)
-        var effectiveSourceDraftId = sourceDraftId
-        try {
+        suspend fun postAttempt() {
             accounts.projectionCommand(
                 scope = scope,
                 path = "/v1/moments",
@@ -391,7 +621,7 @@ internal class MomentsRepository(
             ) { receipt ->
                 // 恢复的编辑页可能先保存了本次发布的草稿，或仍保留改稿前的源草稿。
                 val attemptSourceDraftId = attemptToSend.sourceDraftId
-                effectiveSourceDraftId = synchronized(this) {
+                val effectiveSourceDraftId = synchronized(this) {
                     storedDraft(draftKey(session))?.id?.takeIf { it == id || it == attemptSourceDraftId }
                         ?: sourceDraftId
                         ?: attemptSourceDraftId
@@ -405,8 +635,9 @@ internal class MomentsRepository(
                 }
                 effectiveSourceDraftId?.let { clearConsumedDraft(session, it) }
             }
-        } catch (error: ApiException) {
-            // 服务器先查同 ID 的原帖，再校验受众；泛用错误和附件错误不能证明旧帖未提交。
+        }
+        suspend fun clearRejectedAttemptIfDefinitive(error: ApiException) {
+            // 服务器先查同 ID 的原帖，再校验附件和受众；泛用错误和单次附件错误不能证明旧帖未提交。
             val rejectedAfterLookup = error.status == 400 && error.message == "部分角色已不是有效好友"
             val rejectedFirstPost = !alreadyDispatched && error.status == 400 &&
                 (error.message == "请输入内容或添加图片" || error.message == "朋友圈附件需为图片")
@@ -424,7 +655,54 @@ internal class MomentsRepository(
                     Unit
                 }
             }
-            throw error
+        }
+        try {
+            postAttempt()
+        } catch (error: ApiException) {
+            if (!error.isMomentAssetUnavailable() || !hasStableMomentAssets(attemptToSend, images)) {
+                clearRejectedAttemptIfDefinitive(error)
+                throw error
+            }
+            requireProjection(scope)
+            val reuploadInputs = try {
+                resolveReuploadInputs(session, attemptToSend, images)
+            } catch (_: LocalMomentPhotoUnavailable) {
+                null
+            }
+            if (reuploadInputs == null) {
+                confirmUnavailableMomentPhoto(
+                    scope = scope,
+                    attempt = attemptToSend,
+                    sourceDraftId = sourceDraftId,
+                    postAttempt = { postAttempt() },
+                    clearRejected = { clearRejectedAttemptIfDefinitive(it) },
+                    onPostRejected = onPostRejected,
+                )
+                return
+            }
+            try {
+                for ((assetId, input) in reuploadInputs) {
+                    requireProjection(scope)
+                    media.upload(kind = "image", input = input, id = assetId, uploader = session)
+                }
+            } catch (_: LocalMomentPhotoUnavailable) {
+                confirmUnavailableMomentPhoto(
+                    scope = scope,
+                    attempt = attemptToSend,
+                    sourceDraftId = sourceDraftId,
+                    postAttempt = { postAttempt() },
+                    clearRejected = { clearRejectedAttemptIfDefinitive(it) },
+                    onPostRejected = onPostRejected,
+                )
+                return
+            }
+            requireProjection(scope)
+            try {
+                postAttempt()
+            } catch (retryError: ApiException) {
+                clearRejectedAttemptIfDefinitive(retryError)
+                throw retryError
+            }
         }
     }
 

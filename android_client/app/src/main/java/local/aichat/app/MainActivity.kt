@@ -16,18 +16,49 @@ import androidx.activity.viewModels
 import androidx.core.view.WindowCompat
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import coil3.gif.AnimatedImageDecoder
 import coil3.gif.GifDecoder
+import kotlinx.coroutines.flow.StateFlow
 import local.aichat.platform.MessageDestination
+
+private const val PENDING_NOTIFICATION_DESTINATION_KEY = "local.aichat.pending_notification_destination"
+
+/** 跨配置变更与进程恢复保存单份通知待跳转目标。 */
+internal class NotificationDestinationStore(savedState: SavedStateHandle) : ViewModel() {
+    private val stored = savedState.getMutableStateFlow<ArrayList<String>?>(
+        key = PENDING_NOTIFICATION_DESTINATION_KEY,
+        initialValue = null,
+    )
+
+    val state: StateFlow<ArrayList<String>?> = stored
+
+    fun destination(raw: ArrayList<String>? = stored.value): MessageDestination? =
+        if (raw != null && raw.size == 2) {
+            MessageDestination(identity = raw[0], conversationId = raw[1])
+        } else {
+            null
+        }
+
+    fun set(target: MessageDestination?) {
+        stored.value = target?.let { arrayListOf(it.identity, it.conversationId) }
+    }
+
+    fun clear(expected: MessageDestination?) {
+        if (expected != null && destination(stored.value) == expected) {
+            stored.value = null
+        }
+    }
+}
 
 /** Activity 只负责系统生命周期和页面入口。 */
 class MainActivity : ComponentActivity() {
     private val model: AppViewModel by viewModels()
-    private val destination = mutableStateOf<MessageDestination?>(null)
+    private val pendingDestination: NotificationDestinationStore by viewModels()
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
     private val preference by lazy { getSharedPreferences("notification_permission", MODE_PRIVATE) }
 
@@ -45,16 +76,18 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle =
                 SystemBarStyle.auto(lightScrim = Color.TRANSPARENT, darkScrim = Color.TRANSPARENT),
         )
-        if (savedInstanceState == null) destination.value = MessageDestination.from(intent)
+        if (savedInstanceState == null) pendingDestination.set(MessageDestination.from(intent))
         setContent {
             val state by model.state.collectAsStateWithLifecycle()
+            val rawDestination by pendingDestination.state.collectAsStateWithLifecycle()
+            val target = pendingDestination.destination(rawDestination)
             val media = PageMedia(account = state.accountScope, connected = state.connected)
             CompositionLocalProvider(LocalPageMedia provides media) {
                 AppNavigation(
                     state = state,
                     model = model,
-                    notificationDestination = destination.value,
-                    clearDestination = { destination.value = null },
+                    notificationDestination = target,
+                    clearDestination = { pendingDestination.clear(target) },
                     requestNotifications = { requestNotifications(automatic = true) },
                     notificationSettings = { requestNotifications(automatic = false) },
                 )
@@ -65,7 +98,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        destination.value = MessageDestination.from(intent)
+        pendingDestination.set(MessageDestination.from(intent))
     }
 
     private fun requestNotifications(automatic: Boolean) {

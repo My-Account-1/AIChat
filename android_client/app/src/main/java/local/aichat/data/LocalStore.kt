@@ -2,9 +2,12 @@ package local.aichat.data
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.SharedPreferences
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import java.io.IOException
 import java.util.UUID
+import java.util.WeakHashMap
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
@@ -14,21 +17,39 @@ private const val MomentPublicationKind = "local_moment_publication"
 private const val MomentAttemptKind = "local_moment_attempt"
 private const val ActiveMomentAttemptId = "active"
 
+/** 本机连接指针持久化未获确认时抛出，由上层保留原运行态并提示重试。 */
+internal class LocalPersistenceException(message: String) : IOException(message)
+
+private data class ConnectionPointer(
+    val address: String,
+    val activeServer: String?,
+    val activeAccount: String?,
+)
+
+private class ConnectionPointerState(initial: ConnectionPointer) {
+    @Volatile
+    var pointer: ConnectionPointer = initial
+}
+
 /** 缓存按服务器和账号分区，整页投影与游标原子提交。 */
 class LocalStore(context: Context, databaseName: String = "aichat.db") :
     SQLiteOpenHelper(context, databaseName, null, SchemaVersion) {
     private val preferences = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
+    private val pointerState = pointerStateFor(preferences)
 
     val deviceId: String =
         preferences.getString("device", null)
-            ?: UUID.randomUUID().toString().also {
-                preferences.edit().putString("device", it).commit()
+            ?: synchronized(pointerState) {
+                preferences.getString("device", null)
+                    ?: UUID.randomUUID().toString().also { id ->
+                        applyPointer(
+                            editor = preferences.edit().putString("device", id),
+                            next = pointerState.pointer,
+                        ).commit()
+                    }
             }
-    var address: String
-        get() = preferences.getString("address", "")!!
-        set(value) {
-            preferences.edit().putString("address", value).commit()
-        }
+    val address: String
+        get() = pointerState.pointer.address
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -83,6 +104,38 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         }
     }
 
+    private fun applyPointer(
+        editor: SharedPreferences.Editor,
+        next: ConnectionPointer,
+    ): SharedPreferences.Editor {
+        editor.putString("address", next.address)
+        if (next.activeServer != null && next.activeAccount != null) {
+            editor.putString("active_server", next.activeServer)
+            editor.putString("active_account", next.activeAccount)
+        } else {
+            editor.remove("active_server").remove("active_account")
+        }
+        return editor
+    }
+
+    private fun writePointer(next: ConnectionPointer): Boolean =
+        applyPointer(editor = preferences.edit(), next = next).commit()
+
+    /** 成组提交目标服务器地址及活动会话指针，未获确认时不更新已确认快照。 */
+    fun selectConnection(address: String, session: Session?) {
+        synchronized(pointerState) {
+            val next = ConnectionPointer(
+                address = session?.address ?: address,
+                activeServer = session?.serverId,
+                activeAccount = session?.accountId,
+            )
+            if (!writePointer(next)) {
+                throw LocalPersistenceException("未能确认保存，请重试")
+            }
+            pointerState.pointer = next
+        }
+    }
+
     fun saveSession(session: Session) {
         writableDatabase.insertWithOnConflict(
             "sessions",
@@ -97,21 +150,52 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             },
             SQLiteDatabase.CONFLICT_REPLACE,
         )
-        address = session.address
-        preferences.edit()
-            .putString("active_server", session.serverId)
-            .putString("active_account", session.accountId)
-            .commit()
+        synchronized(pointerState) {
+            val next = ConnectionPointer(
+                address = session.address,
+                activeServer = session.serverId,
+                activeAccount = session.accountId,
+            )
+            writePointer(next)
+            pointerState.pointer = next
+        }
     }
 
     fun activeSession(): Session? {
-        val server = preferences.getString("active_server", null) ?: return null
-        val account = preferences.getString("active_account", null) ?: return null
+        val current = pointerState.pointer
+        val server = current.activeServer ?: return null
+        val account = current.activeAccount ?: return null
         return session(server, account)
     }
 
     fun clearActive() {
-        preferences.edit().remove("active_server").remove("active_account").commit()
+        synchronized(pointerState) {
+            val next = pointerState.pointer.copy(activeServer = null, activeAccount = null)
+            writePointer(next)
+            pointerState.pointer = next
+        }
+    }
+
+    companion object {
+        private val pointerStates = WeakHashMap<SharedPreferences, ConnectionPointerState>()
+
+        private fun pointerStateFor(preferences: SharedPreferences): ConnectionPointerState =
+            synchronized(pointerStates) {
+                pointerStates.getOrPut(preferences) {
+                    ConnectionPointerState(readPointer(preferences))
+                }
+            }
+
+        private fun readPointer(preferences: SharedPreferences): ConnectionPointer {
+            val server = preferences.getString("active_server", null)
+            val account = preferences.getString("active_account", null)
+            val active = server != null && account != null
+            return ConnectionPointer(
+                address = preferences.getString("address", "") ?: "",
+                activeServer = if (active) server else null,
+                activeAccount = if (active) account else null,
+            )
+        }
     }
 
     /** 正式消息和待发送记录共享同一快照，发送确认前后各只显示一条。 */
@@ -621,8 +705,11 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                     put("membership_id", membershipId)
                 },
             )
-            if (originalDraft != null && draftVersion(session, conversationId) == originalDraft.updatedAt) {
-                writeDraft(session, conversationId, ChatDraft())
+            if (originalDraft != null) {
+                val storedVersion = draftVersion(session, conversationId)
+                if (storedVersion != null && storedVersion <= originalDraft.updatedAt) {
+                    writeDraft(session, conversationId, ChatDraft())
+                }
             }
             db.setTransactionSuccessful()
         } finally {
@@ -690,17 +777,21 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         )
     }
 
-    fun retryOutbox(session: Session, id: String, membershipId: String?) {
+    fun retryOutbox(
+        session: Session,
+        conversationId: String,
+        id: String,
+        membershipId: String?,
+    ): Boolean =
         writableDatabase.update(
             "outbox",
             ContentValues().apply {
                 put("status", "pending")
                 put("membership_id", membershipId)
             },
-            "server_id = ? AND account_id = ? AND id = ?",
-            arrayOf(session.serverId, session.accountId, id),
-        )
-    }
+            "server_id = ? AND account_id = ? AND conversation_id = ? AND id = ? AND status = 'failed'",
+            arrayOf(session.serverId, session.accountId, conversationId, id),
+        ) > 0
 
     internal fun confirmUpload(session: Session, id: String, links: MessageLinks) {
         writableDatabase.update(
@@ -711,7 +802,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         )
     }
 
-    private fun draftVersion(session: Session, conversationId: String): Long? =
+    internal fun draftVersion(session: Session, conversationId: String): Long? =
         readableDatabase.rawQuery(
             "SELECT links FROM drafts WHERE server_id = ? AND account_id = ? AND conversation_id = ?",
             arrayOf(session.serverId, session.accountId, conversationId),
@@ -723,12 +814,17 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         message: ChatMessage,
         expectedVersion: Long?,
         retained: Boolean = false,
+        revisionFloor: Long = expectedVersion ?: 0,
+        allowedHiddenVersions: Set<Long> = emptySet(),
     ): ChatDraft? {
-        val draft = checkNotNull(message.originalDraft).touched(after = expectedVersion ?: 0)
+        val draft = checkNotNull(message.originalDraft).touched(after = maxOf(expectedVersion ?: 0, revisionFloor))
         val db = writableDatabase
         db.beginTransaction()
         try {
-            if (draftVersion(session, message.conversationId) != expectedVersion) return null
+            val currentVersion = draftVersion(session, message.conversationId)
+            val matched = currentVersion == expectedVersion ||
+                (retained && expectedVersion == null && currentVersion != null && currentVersion in allowedHiddenVersions)
+            if (!matched) return null
             if (!retained && db.delete(
                 "outbox",
                 "server_id = ? AND account_id = ? AND id = ? AND status = 'failed'",

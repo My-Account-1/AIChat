@@ -1,5 +1,6 @@
 package local.aichat.data
 
+import android.database.sqlite.SQLiteException
 import org.json.JSONArray
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -111,8 +112,12 @@ internal class SharedGroupRepository(private val accounts: AccountRepository) {
 
     private fun url(id: String) = "/v1/shared-groups/$id"
 
-    private suspend fun update(path: String, body: JSONObject, method: String = "POST"): SharedGroup {
-        val session = checkNotNull(accounts.session)
+    private suspend fun update(
+        path: String,
+        body: JSONObject,
+        method: String = "POST",
+        session: Session = accounts.current(),
+    ): SharedGroup {
         val value = accounts.projectionCommand(
             scope = accounts.projectionScope(session), path = path, method = method, body = body,
         ) { accounts.local.saveRevisionedEntity(session, "shared_group", it) }
@@ -126,8 +131,8 @@ internal class SharedGroupRepository(private val accounts: AccountRepository) {
             .put("friend_ids", JSONArray(friends.toList())).put("role_ids", JSONArray(roles.toList())),
     )
 
-    suspend fun invite(group: SharedGroup, id: String, friends: Set<String>) = update(
-        path = url(group.id) + "/invitations",
+    internal suspend fun invite(group: SharedGroup, id: String, friends: Set<String>, session: Session) = update(
+        path = url(group.id) + "/invitations", session = session,
         body = JSONObject().put("id", id).put("friend_ids", JSONArray(friends.toList()))
             .put("membership_id", group.membershipId),
     )
@@ -157,11 +162,11 @@ internal class SharedGroupRepository(private val accounts: AccountRepository) {
             .put("actor_membership_id", group.membershipId),
     )
 
-    suspend fun confirmation(id: String) =
-        accounts.command(path = url(id) + "/dissolution-confirmation", method = "POST")
+    internal suspend fun confirmation(id: String, session: Session) =
+        accounts.command(session = session, path = url(id) + "/dissolution-confirmation", method = "POST")
 
-    suspend fun dissolve(id: String, token: String) = update(
-        path = url(id) + "/dissolve", body = JSONObject().put("confirmation_id", token),
+    internal suspend fun dissolve(id: String, token: String, session: Session) = update(
+        path = url(id) + "/dissolve", body = JSONObject().put("confirmation_id", token), session = session,
     )
 
     suspend fun avatar(session: Session, groupId: String, avatarId: String): String = avatarLocks[avatarId.hashCode() and 15].withLock {
@@ -172,7 +177,14 @@ internal class SharedGroupRepository(private val accounts: AccountRepository) {
             return@withLock cached.getString("avatar")
         }
         val value = accounts.command(session, url(groupId) + "/avatars/$avatarId", "GET")
-        accounts.commit(session) { accounts.local.saveEntity(session, "shared_avatar", avatarId, value) }
-        value.getString("avatar")
+        val avatar = value.getString("avatar")
+        accounts.commit(session) {
+            try {
+                accounts.local.saveEntity(session, "shared_avatar", avatarId, value)
+            } catch (error: SQLiteException) {
+                if (!error.isTransientCacheWriteFailure()) throw error
+            }
+        }
+        avatar
     }
 }
