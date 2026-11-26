@@ -169,7 +169,8 @@ def leave(*, session: Session, member: GroupMember, sequence: int) -> None:
     )
 
 
-def remove_revoked(*, session: Session, role: Role) -> None:
+def remove_revoked(*, session: Session, role: Role, chat: 'ChatStore') -> None:
+    """注销角色时更新它参与的个人群及受影响的会话摘要。"""
     for member in list(
         session.scalars(
             statement = select(GroupMember).join(
@@ -181,12 +182,15 @@ def remove_revoked(*, session: Session, role: Role) -> None:
         )
     ):
         room = session.get(entity = GroupRoom, ident = member.group_id)
+        had_failure = member.failed_task_id is not None
         leave(
             session = session,
             member = member,
             sequence = last_sequence(session = session, group_id = room.id),
         )
         emit_group(session = session, room = room, account_id = role.account_id)
+        if had_failure:
+            chat.emit_conversation(session = session, conversation_id = room.id)
 
 
 class Groups:
@@ -288,12 +292,17 @@ class Groups:
             active = {
                 member.role_id: member for member, _ in members(session = session, group_id = group_id)
             }
+            removed = [active[role_id] for role_id in active.keys() - role_ids]
+            cleared_failure = any(member.failed_task_id is not None for member in removed)
             with freeze_on_loss(session = session, account_id = account_id):
-                for role_id in active.keys() - role_ids:
-                    leave(session = session, member = active[role_id], sequence = sequence)
+                for member in removed:
+                    leave(session = session, member = member, sequence = sequence)
                 for role_id in sorted(role_ids - active.keys()):
                     enter(session = session, room = room, role_id = role_id, sequence = sequence)
-            return emit_group(session = session, room = room, account_id = account_id)
+            value = emit_group(session = session, room = room, account_id = account_id)
+            if cleared_failure:
+                self.chat.emit_conversation(session = session, conversation_id = group_id)
+            return value
 
     def nickname(self, *, account_id: str, group_id: str, role_id: str, nickname: str) -> dict:
         with self.database.session(write = True) as session:
@@ -336,10 +345,10 @@ class Groups:
                     raise AccountError(message = '请完成解散确认', status = 409)
                 with freeze_on_loss(session = session, account_id = account_id):
                     sequence = last_sequence(session = session, group_id = group_id)
+                    room.state = state
                     for member, _ in members(session = session, group_id = group_id):
                         leave(session = session, member = member, sequence = sequence)
                     pause_tasks(session = session, group_id = group_id)
-                    room.state = state
                     room.confirmation_id = room.confirmation_after = None
             elif state == 'inactive':
                 pause_tasks(session = session, group_id = group_id)
@@ -351,10 +360,11 @@ class Groups:
                         Message.conversation_id == group_id, Message.sender_kind == 'role',
                     )),
                 ).values(handled_by = 'closed'))
-            room.state = state
-            if state == 'active':
+                room.state = state
+            elif state == 'active':
                 from aichat.modules.groups.routing import ensure_group_task
 
+                room.state = state
                 for member, _ in members(session = session, group_id = group_id):
                     ensure_group_task(session = session, group_id = group_id, role_id = member.role_id)
             value = emit_group(session = session, room = room, account_id = account_id)

@@ -283,7 +283,7 @@ class Characters:
                 role.confirmation_after = None
                 self.chat.relationship_changed(session = session, role = role)
                 if state == 'revoked':
-                    remove_revoked(session = session, role = role)
+                    remove_revoked(session = session, role = role, chat = self.chat)
                     if self.shared:
                         self.shared.role_changed(session = session, role = role)
             return self._emit_role(session = session, role = role)

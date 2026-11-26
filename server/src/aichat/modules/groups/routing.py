@@ -17,12 +17,14 @@ from aichat.storage.groups import GroupInput, GroupMember, GroupRoom
 from aichat.storage.tables import OPEN_REPLY_STATES, Message, ReplyRound, ReplyTask, Role
 
 
-def ensure_group_task(*, session: Session, group_id: str, role_id: str) -> None:
+def ensure_group_task(
+    *, session: Session, group_id: str, role_id: str, reevaluate: bool = False,
+) -> None:
     session.flush()
     if session.scalar(statement = inbox(group_id = group_id, role_id = role_id).limit(1)) is None:
         return
     existing = session.scalar(
-        statement = select(ReplyTask.id).where(
+        statement = select(ReplyTask).where(
             ReplyTask.conversation_id == group_id,
             ReplyTask.role_id == role_id,
             ReplyTask.status.in_(OPEN_REPLY_STATES),
@@ -40,6 +42,8 @@ def ensure_group_task(*, session: Session, group_id: str, role_id: str) -> None:
                 status = 'queued',
             )
         )
+    elif reevaluate and existing.status == 'queued' and existing.config_snapshot is None:
+        existing.claim_after = 0
 
 
 @dataclass(frozen = True)
@@ -282,4 +286,9 @@ class GroupRouter:
                 assigned.add(role_id)
             room.routed_seq = batch[-1].seq
             for role_id in sorted(assigned):
-                ensure_group_task(session = session, group_id = group_id, role_id = role_id)
+                ensure_group_task(
+                    session = session,
+                    group_id = group_id,
+                    role_id = role_id,
+                    reevaluate = True,
+                )
