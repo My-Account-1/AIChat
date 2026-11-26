@@ -10,16 +10,13 @@ from aichat.contract import PROTOCOL_VERSION
 from aichat.api.dependencies import ApiServices, CurrentAccount, CurrentDevice
 from aichat.api.session_proof import CAPABILITY, load_device_key
 from aichat.config import SceneLimits
+from aichat.modules.accounts import AccountCredentials
 from aichat.modules.schemas import avatar_text
 
 
-
-
-class LoginRequest(BaseModel):
+class LoginRequest(AccountCredentials):
     """安装实例生成稳定设备标识，密码只用于本次登录。"""
 
-    username: str = Field(min_length = 1, max_length = 64)
-    password: str = Field(min_length = 1, max_length = 256)
     device_id: str = Field(min_length = 1, max_length = 128)
     public_key: str = Field(min_length = 1, max_length = 256)
     server_id: str = Field(max_length = 36)

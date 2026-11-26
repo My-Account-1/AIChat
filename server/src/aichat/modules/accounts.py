@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from threading import BoundedSemaphore
 from uuid import uuid4
 
+from pydantic import BaseModel, Field
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 
@@ -18,6 +19,13 @@ from aichat.contract import SyncKind
 from aichat.storage.database import Database
 from aichat.modules.sync import current_projection, emit
 from aichat.storage.tables import Account, DeviceSession, ReplyTask
+
+
+class AccountCredentials(BaseModel):
+    """管理员建号与设备登录共用的凭据输入。"""
+
+    username: str = Field(min_length = 1, max_length = 64)
+    password: str = Field(min_length = 1, max_length = 256)
 
 
 class AccountError(Exception):

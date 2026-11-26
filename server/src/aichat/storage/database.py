@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import sqlite_vec
 from sqlalchemy import create_engine, event, inspect
+from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session
 
 from aichat.storage.tables import Base, ServerIdentity
@@ -18,6 +19,7 @@ from aichat.storage import shared_groups  # noqa: F401
 
 SCHEMA_VERSION = 1
 DATABASE_FILENAME = 'aichat.db'
+KEYWORD_INDEX_TABLES = ('memory_fts', 'moment_fts')
 
 
 class Database:
@@ -28,7 +30,7 @@ class Database:
         self.path = directory / DATABASE_FILENAME
         self.on_sync_commit: Callable[[set[str]], None] | None = None
         self.engine = create_engine(
-            url = 'sqlite:///' + self.path.as_posix(),
+            url = URL.create(drivername = 'sqlite', database = self.path.as_posix()),
             connect_args = {'check_same_thread': False, 'timeout': 10},
         )
 
@@ -70,11 +72,18 @@ class Database:
             self.server_id = identity.value
 
     def _initialize_schema(self) -> None:
-        """在同一个写事务中建立完整结构并登记结构号。"""
+        """检查已有数据库的完整结构，或在同一写事务中建立新库。"""
         with self.engine.connect().execution_options(sqlite_write = True) as connection, connection.begin():
             stored_version = connection.exec_driver_sql('PRAGMA user_version').scalar_one()
             if stored_version == SCHEMA_VERSION:
                 schema = inspect(connection)
+                table_names = set(schema.get_table_names())
+                missing_indexes = [name for name in KEYWORD_INDEX_TABLES if name not in table_names]
+                if missing_indexes:
+                    raise RuntimeError(
+                        f'数据库缺少关键词索引表 {"、".join(missing_indexes)}。'
+                        '请恢复完整备份，或明确设置新的 data_dir。'
+                    )
                 if any(
                     not schema.has_table(table.name)
                     or set(table.columns.keys()) != {column['name'] for column in schema.get_columns(table.name)}
@@ -91,12 +100,10 @@ class Database:
                     '请选择匹配的数据库或新的 data_dir。'
                 )
             Base.metadata.create_all(bind = connection)
-            connection.exec_driver_sql(
-                'CREATE VIRTUAL TABLE memory_fts USING fts5(tokens, tokenize = "unicode61")'
-            )
-            connection.exec_driver_sql(
-                'CREATE VIRTUAL TABLE moment_fts USING fts5(tokens, tokenize = "unicode61")'
-            )
+            for name in KEYWORD_INDEX_TABLES:
+                connection.exec_driver_sql(
+                    f'CREATE VIRTUAL TABLE {name} USING fts5(tokens, tokenize = "unicode61")'
+                )
             connection.exec_driver_sql(f'PRAGMA user_version = {SCHEMA_VERSION}')
 
     @contextmanager

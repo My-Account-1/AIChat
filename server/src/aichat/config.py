@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from aichat.contract import CHAT_TEXT_LIMIT, MOMENT_TEXT_LIMIT
 
@@ -236,6 +236,8 @@ class MemoryOptions(BaseModel):
 class Settings(BaseModel):
     """从配置文件加载，数据目录相对于该配置文件解析。"""
 
+    model_config = ConfigDict(hide_input_in_errors = True)
+
     server: ServerOptions = ServerOptions()
     models: list[ModelService] = []
     chat: ChatOptions = ChatOptions()
@@ -245,6 +247,21 @@ class Settings(BaseModel):
     media: MediaOptions = MediaOptions()
     credentials: CredentialOptions = CredentialOptions()
     env_file: Path | None = None
+
+    @model_validator(mode = 'after')
+    def verify_service_ids(self) -> 'Settings':
+        """公开目录和实际调用按同一列表中的 ID 选择服务。"""
+        for section, services in (
+            ('models', self.models),
+            ('media.speech_to_text', self.media.speech_to_text),
+            ('media.text_to_speech', self.media.text_to_speech),
+        ):
+            seen: set[str] = set()
+            for service in services:
+                if service.id in seen:
+                    raise ValueError(f'{section} 中的服务 ID {service.id!r} 重复')
+                seen.add(service.id)
+        return self
 
     def sticker_model(self) -> ModelService | None:
         return next(

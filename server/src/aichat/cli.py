@@ -5,10 +5,11 @@ from getpass import getpass
 from pathlib import Path
 
 import uvicorn
+from pydantic import ValidationError
 
-from aichat.modules.accounts import Accounts
-from aichat.api.accounts import LoginRequest, ProfilePatch
+from aichat.api.accounts import ProfilePatch
 from aichat.config import Settings
+from aichat.modules.accounts import AccountCredentials, AccountError, Accounts
 from aichat.storage.database import DATABASE_FILENAME, Database
 
 
@@ -38,19 +39,33 @@ def main() -> None:
         except ValueError as error:
             parser.error(message = str(error))
     elif arguments.command == 'create-account':
+        username = arguments.username
+        if not username or username != username.strip():
+            parser.error(message = '--username 账号名不能为空，首尾须去掉空白')
         password = getpass(prompt = 'Password: ')
         if password != getpass(prompt = 'Confirm password: '):
             parser.error(message = 'Passwords do not match')
-        LoginRequest(username = arguments.username, password = password, device_id = 'administrator')
-        nickname = ProfilePatch(nickname = arguments.nickname).nickname
-        account_id = Accounts(
-            database = Database(directory = settings.server.data_dir),
-            options = settings.server,
-        ).create(
-            username = arguments.username,
-            password = password,
-            nickname = nickname,
-        )
+        try:
+            credentials = AccountCredentials(username = username, password = password)
+            nickname = ProfilePatch(nickname = arguments.nickname).nickname
+        except ValidationError as error:
+            field = error.errors(include_input = False, include_context = False, include_url = False)[0]['loc'][0]
+            parser.error(message = {
+                'username': '--username 账号名长度无效',
+                'password': '密码长度无效',
+                'nickname': '--nickname 昵称为空或长度无效',
+            }[field])
+        try:
+            account_id = Accounts(
+                database = Database(directory = settings.server.data_dir),
+                options = settings.server,
+            ).create(
+                username = credentials.username,
+                password = credentials.password,
+                nickname = nickname,
+            )
+        except AccountError as error:
+            parser.error(message = error.message)
         print(account_id)
     elif arguments.command == 'rebuild-memory':
         from aichat.modules.memory.index import MemoryIndex
