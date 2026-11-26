@@ -104,7 +104,17 @@ async def live(websocket: WebSocket):
         return
     account_id = device.account_id
     await websocket.accept()
-    try:
+
+    async def drain() -> None:
+        try:
+            while True:
+                message = await websocket.receive()
+                if message['type'] == 'websocket.disconnect':
+                    return
+        except WebSocketDisconnect:
+            return
+
+    async def push() -> None:
         with service.signals.subscribe(account_id = account_id) as signal:
             while True:
                 signal.clear()
@@ -122,8 +132,28 @@ async def live(websocket: WebSocket):
                     )
                 except TimeoutError:
                     pass
-    except AccountError:
-        with suppress(WebSocketDisconnect):
-            await websocket.close(code = 4401)
-    except WebSocketDisconnect:
-        pass
+
+    reader = asyncio.create_task(coro = drain())
+    writer = asyncio.create_task(coro = push())
+    try:
+        done, _ = await asyncio.wait(
+            fs = (reader, writer),
+            return_when = asyncio.FIRST_COMPLETED,
+        )
+    finally:
+        for task in (reader, writer):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(reader, writer, return_exceptions = True)
+    if writer in done and not writer.cancelled():
+        error = writer.exception()
+        if isinstance(error, AccountError):
+            if reader not in done:
+                with suppress(WebSocketDisconnect):
+                    await websocket.close(code = 4401)
+        elif error is not None and not isinstance(error, WebSocketDisconnect):
+            raise error
+    if reader in done and not reader.cancelled():
+        error = reader.exception()
+        if error is not None:
+            raise error

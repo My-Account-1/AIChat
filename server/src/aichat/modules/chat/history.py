@@ -15,7 +15,10 @@ def page(
     after: int | None, anchor_id: str | None,
 ) -> dict:
     scope = access.records()
-    latest = session.scalar(statement = scope.with_only_columns(func.max(Message.seq))) or 0
+    oldest, latest = session.execute(
+        statement = scope.with_only_columns(func.min(Message.seq), func.max(Message.seq)),
+    ).one()
+    latest = latest or 0
     if anchor_id is not None:
         anchor = session.scalar(statement = scope.where(Message.id == anchor_id))
         if anchor is None:
@@ -36,13 +39,19 @@ def page(
         rows = list(reversed(list(session.scalars(
             statement = query.order_by(Message.seq.desc()).limit(limit)
         ))))
-    first = rows[0].seq if rows else before
-    has_older = first is not None and session.scalar(statement = scope.with_only_columns(Message.seq)
-        .where(Message.seq < first).limit(1)) is not None
+    if oldest is None:
+        has_older = False
+        has_newer = False
+    elif rows:
+        has_older = oldest < rows[0].seq
+        has_newer = rows[-1].seq < latest
+    else:
+        has_older = after is not None and oldest <= after
+        has_newer = before is not None and latest >= before
     return {
         'messages': message_payloads(session = session, rows = rows, include_notes = access.exposes_media_notes),
         'has_older': has_older,
-        'has_newer': bool(rows and rows[-1].seq < latest),
+        'has_newer': has_newer,
         'latest_seq': latest,
     }
 

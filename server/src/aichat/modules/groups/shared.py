@@ -14,6 +14,7 @@ from aichat.modules.chat.access import (
     check_shared_generation, require_active_shared, require_shared_member, shared_roster,
 )
 from aichat.modules.chat.conversations import ChatStore, now_text
+from aichat.modules.groups.inputs import revoke_direct_inputs
 from aichat.modules.groups.relations import enter, last_sequence, leave, members
 from aichat.modules.memory.scope import invalidate_memory
 from aichat.modules.moments.access import freeze_on_loss
@@ -241,8 +242,15 @@ class SharedGroups:
                 if nickname is not None and row.nickname != nickname:
                     row.nickname = nickname
                     self._record_name(session = session, room = room, identity = role_id, nickname = nickname)
-                if allow_direct is not None:
+                if allow_direct is not None and row.allow_direct != allow_direct:
                     row.allow_direct = allow_direct
+                    if not allow_direct:
+                        revoke_direct_inputs(
+                            session = session,
+                            group_id = group_id,
+                            role_id = role_id,
+                            creator_id = role.account_id,
+                        )
                 if allow_personal_memory is not None:
                     if row.allow_personal_memory != allow_personal_memory:
                         invalidate_memory(session = session, role = role)

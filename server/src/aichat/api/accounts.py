@@ -69,12 +69,15 @@ def server_info(request: Request, response: Response, service: ApiServices):
 
 
 @router.post('/auth/login')
-def login(body: LoginRequest, service: ApiServices):
+async def login(body: LoginRequest, service: ApiServices):
     service.proof.check_target(server_id = body.server_id, instance = body.instance)
     load_device_key(encoded = body.public_key)
-    return service.accounts.login(
+    result = await run_in_threadpool(
+        service.accounts.login,
         **body.model_dump(exclude = {'server_id', 'instance'}),
-    ) | {'server_id': service.proof.server_id}
+    )
+    service.signals.notify(account_id = result['account']['id'])
+    return result | {'server_id': service.proof.server_id}
 
 
 @router.post('/auth/logout', status_code = 204)

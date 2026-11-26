@@ -10,7 +10,14 @@ from sqlalchemy.orm import Session
 
 from aichat.config import GroupOptions
 from aichat.modules.chat.messages import directed_targets, read_links
-from aichat.modules.groups.inputs import DIRECT, EXPLICIT_ONLY, inbox
+from aichat.modules.groups.inputs import (
+    ACTIVE_ROLE,
+    ACTIVE_USER,
+    DIRECT,
+    EXPLICIT_ONLY,
+    PERIPHERAL,
+    inbox,
+)
 from aichat.modules.groups.relations import members
 from aichat.storage.database import Database
 from aichat.storage.groups import GroupInput, GroupMember, GroupRoom
@@ -100,6 +107,7 @@ class GroupRouter:
         )
         eligible = []
         activity_after = session.get(entity = GroupRoom, ident = group_id).activity_after_seq
+        active_members = members(session = session, group_id = group_id)
         autonomous = set(session.scalars(statement = select(Message.id)
             .join(ReplyRound, and_(
                 ReplyRound.task_id == Message.task_id,
@@ -113,7 +121,15 @@ class GroupRouter:
             if row.sender_kind == 'user':
                 last_user = row.received_at
                 eligible.append(row)
-            elif row.seq > activity_after and (targets[row.id] or (row.task_id and (
+                continue
+            has_role_target = any(
+                row.seq > member.joined_after
+                and row.sender_id != role.id
+                and role.id in targets[row.id]
+                and member.allow_direct
+                for member, role in active_members
+            )
+            if row.seq > activity_after and (has_role_target or (row.task_id and (
                 row.id in autonomous or last_user is None
                 or row.received_at - last_user > self.options.participation_seconds
             ))):
@@ -255,7 +271,7 @@ class GroupRouter:
                         or member.waiting
                         or now - member.last_spoke <= self.options.participation_seconds
                     ):
-                        priority = 2 if any(row.sender_kind == 'user' for row in usable) else 1
+                        priority = ACTIVE_USER if any(row.sender_kind == 'user' for row in usable) else ACTIVE_ROLE
                     else:
                         peripherals.append((role.id, usable, explicit))
                         continue
@@ -265,7 +281,7 @@ class GroupRouter:
                 optional = sum(not explicit for _, _, explicit in peripherals)
                 chance = min(1, self.options.expected_extra / max(1, optional))
                 for role_id, usable, explicit in peripherals:
-                    priority = 3 if random.random() < chance else None
+                    priority = PERIPHERAL if random.random() < chance else None
                     if explicit or priority is not None:
                         participants.append((role_id, usable, explicit, priority))
             for role_id, ordinary, explicit, priority in participants:

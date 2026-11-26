@@ -9,13 +9,20 @@ from sqlalchemy.orm import Session
 
 from aichat.adapters.request_scope import ReplyScopeChanged
 from aichat.config import ChatOptions
-from aichat.modules.activity.schedule import ActivitySchedule, role_slot_available
+from aichat.modules.activity.schedule import ActivitySchedule, cancel_wakes, role_slot_available
 from aichat.modules.chat.conversations import (
     ChatStore,
     now_text,
 )
 from aichat.modules.chat.messages import Links, message_payloads, pending_messages
-from aichat.modules.groups.inputs import inbox, input_rank, reply_order
+from aichat.modules.groups.inputs import (
+    CONTINUATION,
+    DEFAULT_ACTIVITY,
+    USER_DIRECT,
+    inbox,
+    input_rank,
+    reply_order,
+)
 from aichat.modules.groups.relations import model_roster, shared_groups
 from aichat.modules.groups.routing import GroupRouter, ensure_group_task
 from aichat.modules.media.assets import resolve_asset
@@ -146,9 +153,9 @@ class ReplyStore:
                     )
                     .order_by(
                         case(
-                            (or_(private_input, priority == 0, direct_moment_input), 0),
-                            (continuation, 1),
-                            else_ = func.coalesce(priority, 4),
+                            (or_(private_input, priority == USER_DIRECT, direct_moment_input), USER_DIRECT),
+                            (continuation, CONTINUATION),
+                            else_ = func.coalesce(priority, DEFAULT_ACTIVITY),
                         ),
                         ReplyTask.created_at,
                     )
@@ -215,6 +222,8 @@ class ReplyStore:
     def claim(self, *, task_id: str, models: dict) -> bool:
         with self.database.session(write = True) as session:
             task = session.get(entity = ReplyTask, ident = task_id)
+            if task is None or task.status != 'queued':
+                return False
             role = session.get(entity = Role, ident = task.role_id)
             if not role_slot_available(session = session, task = task) or not self._eligible(
                 session = session, task = task,
@@ -472,8 +481,7 @@ class ReplyStore:
                         asset = candidate
                 except AccountError:
                     pass
-                if asset is None and not bubble.text:
-                    round_record = session.get(entity = ReplyRound, ident = (task_id, generation))
+                if asset is None and not bubble.text.strip():
                     round_record.published = max(round_record.published, index + 1)
                     return 'skipped'
             elif voice_id:
@@ -630,8 +638,10 @@ class ReplyStore:
             ) is not None
             self.activity.finish(session = session, task = task, decision = None, spoke = spoke, pending = False)
             if room is not None:
+                cancel_wakes(session = session, conversation_id = task.conversation_id, role_id = task.role_id)
                 member.failed_task_id = task.id
             else:
+                cancel_wakes(session = session, conversation_id = task.conversation_id)
                 conversation = session.get(entity = Conversation, ident = task.conversation_id)
                 conversation.failed_task_id = task.id
             self.chat.emit_conversation(session = session, conversation_id = task.conversation_id)

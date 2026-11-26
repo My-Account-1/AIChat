@@ -234,9 +234,13 @@ class Groups:
         with self.database.session(write = True) as session:
             conversation = session.get(entity = Conversation, ident = group_id)
             if conversation is not None:
-                if conversation.account_id != account_id or conversation.role_id is not None:
+                room = (
+                    session.get(entity = GroupRoom, ident = group_id)
+                    if conversation.account_id == account_id and conversation.kind == ConversationKind.GROUP
+                    else None
+                )
+                if room is None or room.state == 'dissolved':
                     raise AccountError(message = '群聊标识已使用', status = 409)
-                self._room(session = session, account_id = account_id, group_id = group_id)
                 return current_projection(
                     session = session, account_id = account_id, kind = SyncKind.GROUP, entity_id = group_id,
                 )

@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from aichat.config import ActivityOptions
 from aichat.modules.activity.billing import ActivityBilling
 from aichat.modules.chat.messages import pending_messages
-from aichat.modules.groups.inputs import DIRECT, inbox, revoke_direct_inputs
+from aichat.modules.groups.inputs import DIRECT, inbox
 from aichat.modules.moments.access import records
 from aichat.storage.database import Database
 from aichat.storage.groups import GroupInput, GroupMember, GroupRoom
@@ -187,6 +187,12 @@ class ActivitySchedule:
         if role.state != 'active' or not role.config.get('proactive_private'):
             return
         conversation_id = role.conversation_id
+        conversation = session.get(entity = Conversation, ident = conversation_id)
+        if (
+            conversation.failed_task_id is not None
+            or session.scalar(statement = pending_messages(conversation_id = conversation_id).limit(1)) is not None
+        ):
+            return
         existing = session.scalar(statement = select(Appointment).where(
             Appointment.conversation_id == conversation_id,
             Appointment.status == 'scheduled',
@@ -315,13 +321,21 @@ class ActivitySchedule:
             Appointment.conversation_id == Conversation.id,
             Appointment.status.in_(('scheduled', 'waiting')),
         )
+        pending_user = select(Message.id).where(
+            Message.conversation_id == Conversation.id,
+            Message.sender_kind == 'user',
+            Message.handled_by.is_(None),
+        ).correlate(Conversation)
         roles = session.scalars(
             statement = select(Role)
             .join(Conversation, Conversation.id == Role.conversation_id)
             .where(
-                Role.state == 'active', Role.config['proactive_private'].as_boolean().is_(True),
+                Role.state == 'active',
+                Role.config['proactive_private'].as_boolean().is_(True),
+                Conversation.failed_task_id.is_(None),
                 ~positions.exists(),
                 ~work.exists(),
+                ~pending_user.exists(),
             ),
         )
         for role in roles:
@@ -339,8 +353,10 @@ class ActivitySchedule:
                 ~positions.where(Appointment.role_id.is_(None)).exists(),
                 ~work.where(self._blocks_group_default(now = now, unavailable = unavailable)).exists(),
                 select(GroupMember.role_id).where(
-                    GroupMember.group_id == GroupRoom.id, GroupMember.active.is_(True),
+                    GroupMember.group_id == GroupRoom.id,
+                    GroupMember.active.is_(True),
                     GroupMember.allow_autonomy.is_(True),
+                    GroupMember.failed_task_id.is_(None),
                 ).exists(),
             ),
         )
@@ -425,8 +441,10 @@ class ActivitySchedule:
             roles = [
                 role_id for role_id, owner in session.execute(statement = select(Role.id, Role.account_id)
                 .join(GroupMember, GroupMember.role_id == Role.id).where(
-                    GroupMember.group_id == room.id, GroupMember.active.is_(True),
+                    GroupMember.group_id == room.id,
+                    GroupMember.active.is_(True),
                     GroupMember.allow_autonomy.is_(True),
+                    GroupMember.failed_task_id.is_(None),
                 ).order_by(Role.id))
                 if self.billing.limits(session = session, account_id = owner).group
             ]
@@ -436,7 +454,7 @@ class ActivitySchedule:
         while candidates:
             member = session.get(entity = GroupMember, ident = (room.id, candidates[0]))
             pending = session.scalar(statement = active.where(ReplyTask.role_id == member.role_id).limit(1))
-            if member.active and member.allow_autonomy and not pending:
+            if member.active and member.allow_autonomy and member.failed_task_id is None and not pending:
                 if member.role_id not in unavailable:
                     wake.decision = wake.decision | {'after': seq, 'candidates': candidates + busy}
                     return member.role_id
@@ -483,10 +501,6 @@ class ActivitySchedule:
         member = None
         if room:
             member = session.get(entity = GroupMember, ident = (room.id, role.id))
-            if room.shared and not member.allow_direct and task.config_snapshot is None:
-                revoke_direct_inputs(
-                    session = session, group_id = room.id, role_id = role.id, creator_id = role.account_id,
-                )
             inputs = list(session.execute(
                 statement = select(Message.sender_kind, GroupInput.priority)
                 .join(GroupInput, GroupInput.message_id == Message.id)

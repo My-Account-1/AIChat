@@ -1,15 +1,21 @@
 """群输入保留独立的普通参与资格和明确触发资格。"""
 
-from sqlalchemy import case, select
+from sqlalchemy import case, select, update
 from sqlalchemy.orm import Session
 
 from aichat.storage.groups import GroupInput
-from aichat.storage.tables import Message
+from aichat.storage.tables import Message, ReplyTask
 
+# 数值越小调度优先级越高，DIRECT 作为明确触发偏移叠加在普通参与优先级之上。
 DIRECT = 10
-EXPLICIT_ONLY = 4
 USER_DIRECT = 0
 ROLE_DIRECT = 1
+CONTINUATION = 1
+ACTIVE_USER = 2
+ACTIVE_ROLE = 3
+PERIPHERAL = 4
+DEFAULT_ACTIVITY = 5
+EXPLICIT_ONLY = DEFAULT_ACTIVITY
 
 
 def inbox(*, group_id: str, role_id: str):
@@ -39,7 +45,7 @@ def reply_order(*, priority_after: int | None):
 
 
 def revoke_direct_inputs(*, session: Session, group_id: str, role_id: str, creator_id: str) -> None:
-    """他人明确指向撤销后，保留独立取得的普通输入和创建者输入。"""
+    """他人明确指向撤销后，保留独立取得的普通输入和创建者输入，并收口无输入的空队列任务。"""
     rows = session.scalars(
         statement = select(GroupInput).join(Message, Message.id == GroupInput.message_id).where(
             GroupInput.group_id == group_id,
@@ -56,3 +62,15 @@ def revoke_direct_inputs(*, session: Session, group_id: str, role_id: str, creat
         else:
             row.priority = ordinary
     session.flush()
+    if session.scalar(statement = inbox(group_id = group_id, role_id = role_id).limit(1)) is None:
+        published = select(Message.id).where(Message.task_id == ReplyTask.id).correlate(ReplyTask)
+        session.execute(
+            statement = update(ReplyTask).where(
+                ReplyTask.conversation_id == group_id,
+                ReplyTask.role_id == role_id,
+                ReplyTask.status == 'queued',
+                ReplyTask.wake_id.is_(None),
+                ReplyTask.trigger.is_(None),
+                ~published.exists(),
+            ).values(status = 'paused'),
+        )
