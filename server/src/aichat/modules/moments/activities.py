@@ -273,7 +273,15 @@ class MomentActivity:
                     seen = select(MomentSeen.record_id).where(
                         MomentSeen.record_id == MomentRecord.id, MomentSeen.role_id == role.id,
                     ).correlate(MomentRecord).exists()
-                    query = current.where(~seen, MomentRecord.author_id != role.id)
+                    pending_events = select(MomentEvent.comment_id).where(
+                        MomentEvent.role_id == role.id,
+                        MomentEvent.handled.is_(False),
+                    )
+                    query = current.where(
+                        ~seen,
+                        MomentRecord.author_id != role.id,
+                        MomentRecord.id.not_in(pending_events),
+                    )
             for row in session.scalars(statement = query.order_by(*order).limit(self.options.moment_batch)):
                 post_id = row.post_id or row.id
                 focus.append(record_payload(row = row) | {'text': body(row)})
@@ -371,6 +379,20 @@ class MomentActivity:
                 direct_only = True,
             )
 
+    @staticmethod
+    def _settle_events(*, session: Session, task: ReplyTask, comment_ids: set[str]) -> None:
+        """完成与重试耗尽时，结算本轮选中的同类评论触发。"""
+        session.execute(
+            statement = update(MomentEvent)
+            .where(
+                MomentEvent.role_id == task.role_id,
+                MomentEvent.comment_id.in_(comment_ids),
+                MomentEvent.user_input.is_(not task.autonomous),
+                MomentEvent.handled.is_(False),
+            )
+            .values(handled = True)
+        )
+
     def _finish(
         self,
         *,
@@ -435,15 +457,15 @@ class MomentActivity:
                         self.schedule.private_from_moment(session = session, task = task, role = role, intent = action.text)
                 except AccountError:
                     continue
-            ids = {item['id'] for item in context.focus}
-            if kind != 'publish':
-                session.execute(statement = update(MomentEvent).where(
-                    MomentEvent.role_id == role.id, MomentEvent.comment_id.in_(ids),
-                ).values(handled = True))
-                if error is None:
-                    viewed = ids | {record['id'] for thread in context.threads.values() for record in thread}
-                    for ident in viewed:
-                        session.merge(instance = MomentSeen(role_id = role.id, record_id = ident))
+            if kind == 'event' and context.focus:
+                self._settle_events(
+                    session = session,
+                    task = task,
+                    comment_ids = {item['id'] for item in context.focus},
+                )
+            if kind != 'publish' and error is None:
+                for ident in context.records:
+                    session.merge(instance = MomentSeen(role_id = role.id, record_id = ident))
             clock_kind = 'browse' if kind == 'event' else kind
             clock = self._clock(session = session, role = role, kind = clock_kind, now = now)
             self._plan_next(
@@ -540,13 +562,10 @@ class MomentActivity:
                             )
                         )
                     if settled_ids:
-                        session.execute(
-                            statement = update(MomentEvent)
-                            .where(
-                                MomentEvent.role_id == role.id,
-                                MomentEvent.comment_id.in_(settled_ids),
-                            )
-                            .values(handled = True)
+                        self._settle_events(
+                            session = session,
+                            task = task,
+                            comment_ids = settled_ids,
                         )
                 task.status = 'failed'
                 task.error = '内部执行失败'
