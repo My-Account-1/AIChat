@@ -95,7 +95,7 @@ class ReplyWorker:
             await asyncio.sleep(delay = min(delay, self.settings.chat.poll_seconds))
 
     async def execute(self, *, task_id: str) -> None:
-        while self.store.permitted(task_id = task_id):
+        while True:
             try:
                 await self._execute(task_id = task_id)
                 return
@@ -103,13 +103,17 @@ class ReplyWorker:
                 continue
 
     async def _execute(self, *, task_id: str) -> None:
-        task = self.store.task(task_id = task_id)
-        group = self.store.is_group(conversation_id = task.conversation_id)
+        task = None
+        claimed_generation = None
         generation = None
         priority_after = None
 
         try:
             while self.store.permitted(task_id = task_id):
+                if task is None:
+                    task = self.store.task(task_id = task_id)
+                    claimed_generation = task.generation
+                    group = self.store.is_group(conversation_id = task.conversation_id)
                 context = self.store.context(task_id = task_id, priority_after = priority_after)
                 interrupt_after = context['routed_until']
                 billing_context = context
@@ -236,9 +240,14 @@ class ReplyWorker:
         except ReplyScopeChanged:
             raise
         except Exception:
-            self.store.fail(task_id = task_id)
+            expected = generation if generation is not None else claimed_generation
+            try:
+                self.store.fail(task_id = task_id, expected_generation = expected)
+            except Exception:
+                logger.exception('回复任务异常后未能标记失败 %s', task_id)
             raise
         finally:
-            self.signals.set_typing(
-                account_id = task.account_id, conversation_id = task.conversation_id, active = False
-            )
+            if task is not None:
+                self.signals.set_typing(
+                    account_id = task.account_id, conversation_id = task.conversation_id, active = False,
+                )

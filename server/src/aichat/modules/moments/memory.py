@@ -98,9 +98,19 @@ class MomentMemory:
                 'semantic_status': 'keyword_only' if self.semantic is None else None,
             }
 
-    def expand(self, *, scope: MemoryScope, message_id: str, before: int = 5, after: int = 5) -> dict:
+    def expand(
+        self,
+        *,
+        scope: MemoryScope,
+        message_id: str,
+        before: int = 5,
+        after: int = 5,
+        validate: Callable[[Session], None] | None = None,
+    ) -> dict:
         """邻近范围始终限定在命中的动态及当时可读的评论。"""
         with self.database.session() as session:
+            if validate is not None:
+                validate(session)
             base = self._scope(session = session, scope = scope)
             anchor = session.scalar(statement = base.where(MomentRecord.id == message_id))
             if anchor is None:
@@ -206,7 +216,12 @@ class MomentMemory:
         hits = []
         for row in rows[:request.limit]:
             nearby = await asyncio.to_thread(
-                self.expand, scope = scope, message_id = row['id'], before = self.options.neighbors, after = self.options.neighbors,
+                self.expand,
+                scope = scope,
+                message_id = row['id'],
+                before = self.options.neighbors,
+                after = self.options.neighbors,
+                validate = validate,
             )
             for item in nearby['records']:
                 item['match'] = item['id'] == row['id']

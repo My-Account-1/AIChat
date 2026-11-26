@@ -352,7 +352,15 @@ class ChatStore:
                 is None
             ):
                 raise AccountError(message = '引用的消息不在此会话')
-            asset = resolve_asset(session = session, asset_id = asset_id, account_id = account_id) if asset_id else None
+            asset = None
+            if asset_id:
+                asset = resolve_asset(
+                    session = session,
+                    database = self.database,
+                    asset_id = asset_id,
+                    account_id = account_id,
+                    unavailable_code = 'message_asset_unavailable',
+                )
             message = Message(
                 id = message_id,
                 account_id = account_id,

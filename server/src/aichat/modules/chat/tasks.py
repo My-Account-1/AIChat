@@ -4,7 +4,7 @@ import math
 import time
 from uuid import UUID, uuid5
 
-from sqlalchemy import case, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from aichat.adapters.request_scope import ReplyScopeChanged
@@ -117,6 +117,8 @@ class ReplyStore:
             MomentEvent.user_input.is_(True),
             MomentEvent.handled.is_(False),
         ).correlate(ReplyTask).exists()
+        unfrozen_moment_input = and_(ReplyTask.config_snapshot.is_(None), moment_input)
+        direct_moment_input = and_(ReplyTask.autonomous.is_not(True), moment_input)
         continuation = select(Appointment.id).where(
             Appointment.id == ReplyTask.wake_id,
             Appointment.status == 'scheduled',
@@ -126,15 +128,25 @@ class ReplyStore:
             return list(
                 session.scalars(
                     statement = select(ReplyTask)
-                    .where(ReplyTask.status == 'queued',
-                        or_(ReplyTask.scene.is_(None), ReplyTask.scene != 'moments', ReplyTask.activity_after <= now),
+                    .where(
+                        ReplyTask.status == 'queued',
                         or_(
-                        ReplyTask.claim_after <= now, ReplyTask.manual_retry.is_(True),
-                        private_input, group_input, moment_input,
-                    ))
+                            ReplyTask.scene.is_(None),
+                            ReplyTask.scene != 'moments',
+                            ReplyTask.activity_after <= now,
+                            unfrozen_moment_input,
+                        ),
+                        or_(
+                            ReplyTask.claim_after <= now,
+                            ReplyTask.manual_retry.is_(True),
+                            private_input,
+                            group_input,
+                            unfrozen_moment_input,
+                        ),
+                    )
                     .order_by(
                         case(
-                            (or_(private_input, priority == 0, moment_input), 0),
+                            (or_(private_input, priority == 0, direct_moment_input), 0),
                             (continuation, 1),
                             else_ = func.coalesce(priority, 4),
                         ),
@@ -450,7 +462,12 @@ class ReplyStore:
                 from aichat.modules.accounts import AccountError
 
                 try:
-                    candidate = resolve_asset(session = session, account_id = task.account_id, asset_id = str(bubble.sticker_id))
+                    candidate = resolve_asset(
+                        session = session,
+                        database = self.database,
+                        account_id = task.account_id,
+                        asset_id = str(bubble.sticker_id),
+                    )
                     if candidate.kind == 'sticker':
                         asset = candidate
                 except AccountError:
@@ -460,7 +477,12 @@ class ReplyStore:
                     round_record.published = max(round_record.published, index + 1)
                     return 'skipped'
             elif voice_id:
-                asset = resolve_asset(session = session, account_id = task.account_id, asset_id = voice_id)
+                asset = resolve_asset(
+                    session = session,
+                    database = self.database,
+                    account_id = task.account_id,
+                    asset_id = voice_id,
+                )
             text = bubble.text if bubble else text
             nickname = task.config_snapshot['role']['nickname']
             if room:
@@ -582,14 +604,23 @@ class ReplyStore:
                     conversation = session.get(entity = Conversation, ident = task.conversation_id),
                 )
 
-    def fail(self, *, task_id: str, generation: int | None = None, message: str = '回复暂未完成，请重试') -> None:
+    def fail(
+        self,
+        *,
+        task_id: str,
+        generation: int | None = None,
+        expected_generation: int | None = None,
+        message: str = '回复暂未完成，请重试',
+    ) -> None:
         """记录任务失败，向会话同步可以展示的错误。"""
         with self.database.session(write = True) as session:
             task = session.get(entity = ReplyTask, ident = task_id)
-            if task.status not in OPEN_REPLY_STATES:
+            if task is None or task.status not in RUNNING_REPLY_STATES:
                 return
             if generation is not None:
                 self._require_round(session = session, task = task, generation = generation)
+            elif expected_generation is not None and task.generation != expected_generation:
+                return
             task.status = 'failed'
             member = session.get(entity = GroupMember, ident = (task.conversation_id, task.role_id))
             room = session.get(entity = GroupRoom, ident = task.conversation_id)

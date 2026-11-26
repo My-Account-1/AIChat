@@ -14,9 +14,11 @@ from sqlalchemy.orm import Session
 from aichat.config import ActivityOptions
 from aichat.modules.activity.billing import ActivityBilling
 from aichat.modules.chat.messages import pending_messages
-from aichat.modules.groups.inputs import ROLE_DIRECT, inbox, input_rank, revoke_direct_inputs
+from aichat.modules.groups.inputs import DIRECT, inbox, revoke_direct_inputs
+from aichat.modules.moments.access import records
 from aichat.storage.database import Database
 from aichat.storage.groups import GroupInput, GroupMember, GroupRoom
+from aichat.storage.moments import MomentEvent, MomentRecord
 from aichat.storage.tables import (
     OPEN_REPLY_STATES, RUNNING_REPLY_STATES, Account, Appointment, Conversation, Message, ReplyRound, ReplyTask, Role,
 )
@@ -37,21 +39,52 @@ def cancel_wakes(
     session.execute(statement = change.values(status = 'cancelled'))
 
 
+def _offset_transition(*, zone: ZoneInfo, before: int, after: int) -> int:
+    """在同一墙上时间的两种映射之间定位实际拨钟秒。"""
+    offset = datetime.fromtimestamp(before, tz = zone).utcoffset()
+    while after - before > 1:
+        middle = (before + after) // 2
+        if datetime.fromtimestamp(middle, tz = zone).utcoffset() == offset:
+            before = middle
+        else:
+            after = middle
+    return after
+
+
 def quiet_until(*, config: dict, timezone: str, now: float) -> float:
-    """跨午夜的静默持续到本地次日的结束时间。"""
+    """返回当前静默段在实际时间线上首次结束的时刻。"""
     hours = config.get('quiet_hours')
     if hours is None:
         return 0
     start, end = hours['start'], hours['end']
     zone = ZoneInfo(key = timezone)
     local = datetime.fromtimestamp(now, tz = zone)
-    minute = local.hour * 60 + local.minute
-    active = start <= minute < end if start < end else minute >= start or minute < end
-    if not active:
+
+    def is_quiet(value: datetime) -> bool:
+        minute = value.hour * 60 + value.minute
+        return start <= minute < end if start < end else minute >= start or minute < end
+
+    if not is_quiet(local):
         return 0
-    day = local.date() + timedelta(days = int(start > end and minute >= start))
-    ending = datetime.combine(day, day_time(end // 60, end % 60), tzinfo = zone)
-    return ending.replace(fold = local.fold if day == local.date() else 0).timestamp()
+
+    candidates = set()
+    # 拨钟可能跨越日期，也可能跳过整个本地日期。
+    for days in range(-1, 3):
+        day = local.date() + timedelta(days = days)
+        for minute in (start, end):
+            boundary = datetime.combine(day, day_time(hour = minute // 60, minute = minute % 60), tzinfo = zone)
+            first = int(boundary.replace(fold = 0).timestamp())
+            second = int(boundary.replace(fold = 1).timestamp())
+            for instant in {first, second}:
+                if datetime.fromtimestamp(instant, tz = zone) == boundary:
+                    candidates.add(instant)
+            if first != second:
+                candidates.add(_offset_transition(zone = zone, before = min(first, second), after = max(first, second)))
+
+    return float(next(
+        instant for instant in sorted(candidates)
+        if instant > now and not is_quiet(datetime.fromtimestamp(instant, tz = zone))
+    ))
 
 
 def role_slot_available(*, session: Session, task: ReplyTask) -> bool:
@@ -196,6 +229,25 @@ class ActivitySchedule:
                 ReplyTask.status == 'queued',
             ),
         ):
+            if task.scene == 'moments':
+                # 已冻结的直接用户评论任务保留原恢复或失败重试时刻，不叠加自主启动分散延迟。
+                if task.config_snapshot is not None and task.activity_kind == 'event' and task.autonomous is False:
+                    continue
+                if task.config_snapshot is None and session.scalar(
+                    statement = records(
+                        session = session,
+                        account_id = task.account_id,
+                        viewer_id = task.role_id,
+                        history = False,
+                    ).join(MomentEvent, MomentEvent.comment_id == MomentRecord.id).where(
+                        MomentEvent.role_id == task.role_id,
+                        MomentEvent.handled.is_(False),
+                        MomentEvent.user_input.is_(True),
+                    ).limit(1),
+                ) is not None:
+                    continue
+                task.activity_after = max(task.activity_after, now + self.spread(key = task.id))
+                continue
             if task.autonomous:
                 published_round = session.scalar(statement = select(ReplyRound)
                     .join(Message, and_(Message.task_id == ReplyRound.task_id, Message.generation == ReplyRound.generation))
@@ -222,7 +274,8 @@ class ActivitySchedule:
         if scene == 'group':
             self._reset_group(wake = wake, now = now)
         else:
-            wake.due_at = now + self.interval(scene = scene)
+            unanswered = self._unanswered(session = session, conversation_id = wake.conversation_id)
+            wake.due_at = now + self.interval(scene = scene, unanswered = unanswered)
             wake.deferred_until = 0
 
     def _active(self, *, conversation_id: str, role_id: str | None = None):
@@ -272,10 +325,11 @@ class ActivitySchedule:
             ),
         )
         for role in roles:
+            unanswered = self._unanswered(session = session, conversation_id = role.conversation_id)
             self._new_wake(
                 session = session, conversation_id = role.conversation_id, account_id = role.account_id,
                 role_id = role.id, decision = {'kind': 'private_default'},
-                when = now + self.interval(scene = 'private') + self.spread(key = role.id),
+                when = now + self.interval(scene = 'private', unanswered = unanswered) + self.spread(key = role.id),
             )
         rooms = session.execute(
             statement = select(GroupRoom, Conversation.account_id)
@@ -434,7 +488,7 @@ class ActivitySchedule:
                     session = session, group_id = room.id, role_id = role.id, creator_id = role.account_id,
                 )
             inputs = list(session.execute(
-                statement = select(Message.sender_kind, input_rank())
+                statement = select(Message.sender_kind, GroupInput.priority)
                 .join(GroupInput, GroupInput.message_id == Message.id)
                 .where(
                     GroupInput.group_id == room.id, GroupInput.role_id == role.id,
@@ -492,17 +546,25 @@ class ActivitySchedule:
                     wake.status = 'cancelled'
                 task.status = 'paused'
                 return False
-        due = max(task.activity_after, (wake.due_at or 0) if wake else 0, wake.deferred_until if wake else 0)
+        due = (
+            task.activity_after
+            if inputs and kind == 'group_default'
+            else max(task.activity_after, (wake.due_at or 0) if wake else 0, wake.deferred_until if wake else 0)
+        )
         if due > now:
             if kind == 'group_default':
                 self._advance_probe(wake = wake, now = now, spoke = False, asked = False, deferred = due)
-                task.status = 'paused'
+                task.wake_id = None
+                if inputs:
+                    task.claim_after = due
+                else:
+                    task.status = 'paused'
             else:
                 task.claim_after = due
             return False
         continued = (
             kind in ('continue', 'wait')
-            or any(priority == ROLE_DIRECT for _, priority in inputs)
+            or any(sender == 'role' and priority >= DIRECT for sender, priority in inputs)
         )
         task.scene = scene
         eligible_at = self.eligibility_at(
@@ -512,7 +574,11 @@ class ActivitySchedule:
         if eligible_at > now:
             if kind == 'group_default':
                 self._advance_probe(wake = wake, now = now, spoke = False, asked = False, deferred = eligible_at)
-                task.status = 'paused'
+                task.wake_id = None
+                if inputs:
+                    task.claim_after = eligible_at if math.isfinite(eligible_at) else None
+                else:
+                    task.status = 'paused'
             else:
                 task.claim_after = eligible_at if math.isfinite(eligible_at) else None
             return False

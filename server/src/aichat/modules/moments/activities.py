@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,6 +24,7 @@ from aichat.modules.activity.schedule import ActivitySchedule, role_slot_availab
 from aichat.modules.chat.recall import Recall
 from aichat.modules.media.processing import MediaProcessor, frames, text_block
 from aichat.modules.memory.search import Memory, MemoryScope, SearchRequest
+from aichat.modules.model_selection import RoleModelMissing, select_role_model
 from aichat.modules.moments.access import records
 from aichat.modules.moments.memory import SOURCE, body
 from aichat.modules.moments.store import Moments, record_payload
@@ -30,6 +32,7 @@ from aichat.modules.schemas import NextAction
 from aichat.storage.moments import MomentClock, MomentEvent, MomentRecord, MomentSeen
 from aichat.storage.tables import OPEN_REPLY_STATES, Account, ReplyTask, Role
 
+logger = logging.getLogger(__name__)
 CLOCK_SETTINGS = {'browse': 'browse_moments', 'publish': 'publish_moments'}
 
 
@@ -184,47 +187,63 @@ class MomentActivity:
         with self.database.session(write = True) as session:
             task = session.get(entity = ReplyTask, ident = task_id)
             role = session.get(entity = Role, ident = task.role_id)
-            if role.state == 'revoked' or task.activity_after > now or not role_slot_available(
+            if role.state == 'revoked' or not role_slot_available(
                 session = session, task = task,
             ):
                 return False
-            if task.config_snapshot is None:
-                kind = task.activity_kind
-                pending = self._pending(session = session, role = role)
-                has_event = session.scalar(statement = pending.limit(1)) is not None
-                if has_event:
-                    task.activity_kind = kind = 'event'
-                clock = None if kind == 'event' else session.get(entity = MomentClock, ident = (role.id, kind))
-                if kind == 'event':
-                    if not has_event:
-                        task.status = 'paused'
-                        return False
-                    direct = session.scalar(statement = pending.where(MomentEvent.user_input.is_(True)).limit(1)) is not None
-                else:
-                    if (
-                        not role.config.get(CLOCK_SETTINGS[kind]) or clock is None
-                        or clock.due_at is None or clock.due_at > now
-                    ):
-                        task.status = 'paused'
-                        return False
-                    direct = False
-                if not direct:
-                    eligible_at = self.schedule.eligibility_at(
-                        session = session, task = task, role_config = role.config,
-                        preferred_at = now, continuing = kind == 'event' or bool(clock and clock.explicit), now = now,
-                    )
-                    if eligible_at > now:
-                        task.claim_after = eligible_at if isfinite(eligible_at) else None
-                        return False
-                user = session.get(entity = Account, ident = task.account_id)
-                task.autonomous = not direct
-                task.config_snapshot = {
-                    'role': role.config, 'models': models,
-                    'user': {'id': user.id, 'nickname': user.nickname, 'timezone': user.timezone},
-                    'intent': clock.intent if clock is not None else '',
-                    'intent_revision': clock.intent_revision if clock is not None else None,
-                    'focus_ids': clock.focus_ids if clock is not None else [],
-                }
+            if task.config_snapshot is not None:
+                if task.activity_after > now:
+                    return False
+                task.status = 'preparing'
+                task.claim_after = 0
+                return True
+            kind = task.activity_kind
+            pending = self._pending(session = session, role = role)
+            # 同一认领事务内清理已不可见的未处理评论，避免旧不可见事件绕过分散延迟。
+            eligible_ids = pending.with_only_columns(MomentRecord.id)
+            session.execute(statement = update(MomentEvent).where(
+                MomentEvent.role_id == role.id,
+                MomentEvent.handled.is_(False),
+                MomentEvent.comment_id.not_in(eligible_ids),
+            ).values(handled = True))
+            has_event = session.scalar(statement = pending.limit(1)) is not None
+            if has_event:
+                task.activity_kind = kind = 'event'
+            clock = None if kind == 'event' else session.get(entity = MomentClock, ident = (role.id, kind))
+            if kind == 'event':
+                if not has_event:
+                    task.status = 'paused'
+                    return False
+                direct = session.scalar(statement = pending.where(MomentEvent.user_input.is_(True)).limit(1)) is not None
+            else:
+                if (
+                    not role.config.get(CLOCK_SETTINGS[kind]) or clock is None
+                    or clock.due_at is None or clock.due_at > now
+                ):
+                    task.status = 'paused'
+                    return False
+                direct = False
+            if direct:
+                task.activity_after = 0
+            else:
+                if task.activity_after > now:
+                    return False
+                eligible_at = self.schedule.eligibility_at(
+                    session = session, task = task, role_config = role.config,
+                    preferred_at = now, continuing = kind == 'event' or bool(clock and clock.explicit), now = now,
+                )
+                if eligible_at > now:
+                    task.claim_after = eligible_at if isfinite(eligible_at) else None
+                    return False
+            user = session.get(entity = Account, ident = task.account_id)
+            task.autonomous = not direct
+            task.config_snapshot = {
+                'role': role.config, 'models': models,
+                'user': {'id': user.id, 'nickname': user.nickname, 'timezone': user.timezone},
+                'intent': clock.intent if clock is not None else '',
+                'intent_revision': clock.intent_revision if clock is not None else None,
+                'focus_ids': clock.focus_ids if clock is not None else [],
+            }
             task.status = 'preparing'
             task.claim_after = 0
             return True
@@ -442,12 +461,63 @@ class MomentActivity:
         else:
             clock.due_at = now + self.schedule.interval(scene = clock.kind)
 
+    def _fail_unprepared(self, *, task_id: str, expected_generation: int | None = None) -> None:
+        """前置读取失败时释放当前运行占位，不将未读取的事件标为已处理。"""
+        now = time.time()
+        with self.database.session(write = True) as session:
+            task = session.get(entity = ReplyTask, ident = task_id)
+            if (
+                task is None
+                or task.status != 'preparing'
+                or task.scene != SOURCE
+                or (expected_generation is not None and task.generation != expected_generation)
+            ):
+                return
+            kind = task.activity_kind
+            if kind == 'event':
+                task.status = 'queued'
+                task.error = '内部执行失败'
+                task.activity_after = max(task.activity_after, now + self.options.moment_event_retry_seconds)
+                return
+            role = session.get(entity = Role, ident = task.role_id)
+            if role is not None and kind in CLOCK_SETTINGS:
+                clock = self._clock(session = session, role = role, kind = kind, now = now)
+                self._plan_next(
+                    clock = clock,
+                    kind = kind,
+                    decision = None,
+                    focus_ids = [],
+                    memory_revision = role.memory_revision,
+                    now = now,
+                )
+            task.status = 'failed'
+            task.error = '内部执行失败'
+
     async def execute(self, *, task_id: str) -> None:
         """准备阶段整理资料，回复阶段只决定角色实际采取的行动。"""
-        while self._running(task_id = task_id):
-            with self.database.session() as session:
-                task = session.get(entity = ReplyTask, ident = task_id)
-            context = self._context(task = task)
+        while True:
+            task = None
+            try:
+                if not self._running(task_id = task_id):
+                    return
+                with self.database.session() as session:
+                    task = session.get(entity = ReplyTask, ident = task_id)
+                if task is None or task.status != 'preparing':
+                    return
+                context = self._context(task = task)
+            except asyncio.CancelledError:
+                raise
+            except ReplyScopeChanged:
+                continue
+            except Exception:
+                try:
+                    self._fail_unprepared(
+                        task_id = task_id,
+                        expected_generation = task.generation if task is not None else None,
+                    )
+                except Exception:
+                    logger.exception('朋友圈任务前置读取失败后未能释放占位 %s', task_id)
+                raise
             with guard_requests(
                 task_id = task_id,
                 check = lambda session: self._check_request(session = session, task_id = task_id, context = context),
@@ -467,6 +537,8 @@ class MomentActivity:
                 return
             snapshot = task.config_snapshot
             profile = snapshot['role']
+            prepare_model = select_role_model(snapshot = snapshot, stage = 'prepare')
+            reply_model = select_role_model(snapshot = snapshot, stage = 'reply')
             scope = MemoryScope(
                 account_id = task.account_id,
                 role_id = task.role_id,
@@ -495,8 +567,6 @@ class MomentActivity:
                 '相关回忆': json.loads(recall.evidence()),
                 '当前时间': datetime.now(tz = ZoneInfo(key = snapshot['user']['timezone'])).isoformat(),
             }, ensure_ascii = False)
-            models = snapshot['models']
-            prepare_model = ModelService.model_validate(models[profile['prepare_model']])
             prepare_input = await self._model_input(data = data, context = context, model = prepare_model)
             if not self._running(task_id = task.id):
                 return
@@ -516,18 +586,20 @@ class MomentActivity:
                 'next_action 的 kind 为 end（默认周期）、continue（预约秒数和意图）或 wait（等待事件，可设置超时）。'
                 '仅输出 JSON：' + json.dumps(obj = MomentDecision.model_json_schema(), ensure_ascii = False)
             )
-            model = ModelService.model_validate(models[profile['reply_model']])
             reply_input = data + '\n准备资料：' + (preparation.get('content') or '')
             messages = [
                 {'role': 'system', 'content': instruction},
-                {'role': 'user', 'content': await self._model_input(data = reply_input, context = context, model = model)},
+                {
+                    'role': 'user',
+                    'content': await self._model_input(data = reply_input, context = context, model = reply_model),
+                },
             ]
             for _ in range(2):
                 if not self._running(task_id = task.id):
                     return
                 answer = await self.gateway.complete(
                     task_id = task.id, account_id = task.account_id, stage = 'moment_reply',
-                    model = model, messages = messages, json_mode = True,
+                    model = reply_model, messages = messages, json_mode = True,
                 )
                 try:
                     decision = MomentDecision.model_validate_json(json_data = answer.get('content') or '')
@@ -539,11 +611,25 @@ class MomentActivity:
             raise ModelFailure('模型未提供完整的朋友圈决定')
         except ReplyScopeChanged:
             raise
+        except RoleModelMissing as error:
+            model_name = '准备模型' if error.stage == 'prepare' else '回复模型'
+            self._finish(
+                task_id = task.id, context = context, decision = None,
+                error = f'当前角色的{model_name}已从服务目录移除，请修改好友设置',
+            )
         except CredentialFailure as error:
             self._finish(task_id = task.id, context = context, decision = None, error = str(error))
         except ModelFailure as error:
             if not self._retry_direct_event(task_id = task.id, error = str(error)):
                 self._finish(task_id = task.id, context = context, decision = None, error = str(error))
         except Exception:
-            self._finish(task_id = task.id, context = context, decision = None, error = '内部执行失败')
+            try:
+                self._finish(task_id = task.id, context = context, decision = None, error = '内部执行失败')
+            except ReplyScopeChanged:
+                try:
+                    self._fail_unprepared(task_id = task.id, expected_generation = task.generation)
+                except Exception:
+                    logger.exception('朋友圈任务异常后未能释放占位 %s', task.id)
+            except Exception:
+                logger.exception('朋友圈任务异常后未能完成失败清理 %s', task.id)
             raise

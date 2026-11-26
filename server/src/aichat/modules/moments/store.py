@@ -158,12 +158,7 @@ class Moments:
         graph = reach(session = session, account_id = account_id)
         if actor_id not in graph:
             raise AccountError(message = '该角色已注销', status = 410)
-        if not text and not images:
-            raise AccountError(message = '请输入内容或添加图片')
-        for ident in images:
-            asset = resolve_asset(session = session, account_id = account_id, asset_id = ident)
-            if asset.kind != 'image':
-                raise AccountError(message = '朋友圈附件需为图片')
+        # 同一写事务里先处理已提交同 ID 回执，再校验未提交帖子的附件。
         duplicate = session.scalar(statement = select(MomentRecord).where(MomentRecord.id == post_id))
         if duplicate is not None:
             if (duplicate.account_id, duplicate.author_id, duplicate.post_id, duplicate.text, duplicate.images, duplicate.audience) != (
@@ -171,6 +166,18 @@ class Moments:
             ):
                 raise AccountError(message = '发布重试内容不一致', status = 409)
             return duplicate
+        if not text and not images:
+            raise AccountError(message = '请输入内容或添加图片')
+        for ident in images:
+            asset = resolve_asset(
+                session = session,
+                database = self.database,
+                account_id = account_id,
+                asset_id = ident,
+                unavailable_code = 'moment_asset_unavailable',
+            )
+            if asset.kind != 'image':
+                raise AccountError(message = '朋友圈附件需为图片')
         if audience is not None and (actor_id != account_id or set(audience) - (graph[account_id] - {account_id})):
             raise AccountError(message = '部分角色已不是有效好友')
         profile = session.get(entity = Account, ident = account_id)
@@ -221,16 +228,19 @@ class Moments:
     ) -> MomentRecord:
         """回复绑定具体评论，触发候选必须能访问原动态。"""
         account_id = post.account_id
+        duplicate = session.scalar(statement = select(MomentRecord).where(MomentRecord.id == comment_id))
+        if duplicate is not None and (
+            duplicate.account_id, duplicate.author_id, duplicate.post_id, duplicate.text,
+            duplicate.reply_to_comment_id, duplicate.mentions,
+        ) == (account_id, actor_id, post.id, text, reply_to, mentions):
+            return duplicate
         graph = reach(session = session, account_id = account_id)
         if set(mentions) - (graph.keys() - {account_id}):
             raise AccountError(message = '提及的角色不存在')
-        duplicate = session.scalar(statement = select(MomentRecord).where(MomentRecord.id == comment_id))
         if duplicate is not None:
-            if (duplicate.account_id, duplicate.author_id, duplicate.post_id, duplicate.text,
-                duplicate.reply_to_comment_id, duplicate.mentions) != (account_id, actor_id, post.id, text, reply_to, mentions):
-                raise AccountError(message = '评论重试内容不一致', status = 409)
-            return duplicate
-        targets = {post.author_id, *mentions}
+            raise AccountError(message = '评论重试内容不一致', status = 409)
+        explicit = set(mentions) & graph[account_id] if actor_id == account_id else set(mentions)
+        targets = {post.author_id, *explicit}
         if reply_to:
             hidden = self._hidden(session = session, account_id = account_id) if actor_id == account_id else set()
             matched = next((row for row in _comments(session = session, account_id = account_id, post_id = post.id, hidden = hidden)

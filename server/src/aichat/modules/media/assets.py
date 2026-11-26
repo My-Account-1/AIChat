@@ -4,12 +4,15 @@ import asyncio
 import hashlib
 import logging
 import mimetypes
+import os
 import re
+import stat
+import threading
 import wave
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import BinaryIO
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from PIL import Image, UnidentifiedImageError
 from sqlalchemy import func, or_, select
@@ -26,6 +29,39 @@ from aichat.storage.tables import Conversation, Message
 
 IMAGE_TYPES = {'JPEG': 'image/jpeg', 'PNG': 'image/png', 'WEBP': 'image/webp', 'GIF': 'image/gif'}
 logger = logging.getLogger(__name__)
+_ACTIVE_PARTS_LOCK = threading.Lock()
+_ACTIVE_PARTS: set[tuple[Path, str]] = set()
+
+
+def assets_directory(*, database: Database) -> Path:
+    """附件字节专用目录，随主库位于同一数据根下。"""
+    return database.path.parent / 'assets'
+
+
+def asset_path(*, database: Database, asset_id: str) -> Path:
+    return assets_directory(database = database) / asset_id
+
+
+def _is_regular_file(*, path: Path) -> bool:
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
+def _is_canonical_uuid(*, name: str) -> bool:
+    try:
+        return str(UUID(name)) == name
+    except ValueError:
+        return False
+
+
+def _is_upload_part(*, name: str) -> bool:
+    return (
+        name.startswith('.')
+        and name.endswith('.part')
+        and _is_canonical_uuid(name = name[1:-5])
+    )
 
 
 def asset_payload(asset: Asset) -> dict:
@@ -46,10 +82,21 @@ def asset_payload(asset: Asset) -> dict:
     } | {'public': asset.owner_id is None}
 
 
-def resolve_asset(*, session: Session, account_id: str, asset_id: str) -> Asset:
+def resolve_asset(
+    *,
+    session: Session,
+    database: Database,
+    account_id: str,
+    asset_id: str,
+    unavailable_code: str | None = None,
+) -> Asset:
+    """统一查找本人附件和公开素材，并核验磁盘字节存在。"""
     asset = session.get(entity = Asset, ident = asset_id)
     if asset is None or asset.owner_id not in (account_id, None):
-        raise AccountError(message = '附件不存在', status = 404)
+        raise AccountError(message = '附件不存在', status = 404, code = unavailable_code)
+    if not _is_regular_file(path = asset_path(database = database, asset_id = asset.id)):
+        logger.warning('附件文件缺失 %s', asset.id)
+        raise AccountError(message = '附件不存在', status = 404, code = unavailable_code)
     return asset
 
 
@@ -161,7 +208,7 @@ class Assets:
 
     def __init__(self, *, database: Database, options: MediaOptions, annotate: bool):
         self.database = database
-        self.directory = database.path.parent / 'assets'
+        self.directory = assets_directory(database = database)
         self.directory.mkdir(exist_ok = True)
         self.options = options
         self.annotate = annotate
@@ -191,9 +238,13 @@ class Assets:
         if not name or len(name) > 240:
             raise AccountError(message = '文件名需在 1 至 240 字符之间')
         limit = self.limit(kind = kind)
-        temp = self.directory / f'.{uuid4()}.part'
+        temp_name = f'.{uuid4()}.part'
+        temp = self.directory / temp_name
+        part_key = (self.directory.resolve(), temp_name)
         digest = hashlib.sha256()
         size = 0
+        with _ACTIVE_PARTS_LOCK:
+            _ACTIVE_PARTS.add(part_key)
         try:
             with temp.open(mode = 'wb') as output:
                 while chunk := stream.read(1024 * 256):
@@ -217,6 +268,16 @@ class Assets:
                         name,
                     ):
                         raise AccountError(message = '附件重试内容不一致', status = 409)
+                    target = self.path(asset_id = existing.id)
+                    try:
+                        info = target.lstat()
+                    except FileNotFoundError:
+                        # 旧异常留下的无字节记录在全部校验匹配时原子补回字节，不重复发事件。
+                        temp.replace(target = target)
+                    else:
+                        if not stat.S_ISREG(info.st_mode):
+                            logger.warning('附件路径不是普通文件 %s', existing.id)
+                            raise AccountError(message = '附件不可用', status = 409)
                     return asset_payload(existing)
                 asset = Asset(
                     id = asset_id,
@@ -244,24 +305,34 @@ class Assets:
                     sticker_event(session = session, asset = asset)
                 return asset_payload(asset)
         finally:
-            temp.unlink(missing_ok = True)
+            try:
+                temp.unlink(missing_ok = True)
+            finally:
+                with _ACTIVE_PARTS_LOCK:
+                    _ACTIVE_PARTS.discard(part_key)
 
     def get(self, *, account_id: str, asset_id: str) -> Asset:
         with self.database.session() as session:
             asset = session.get(entity = Asset, ident = asset_id)
+            permitted = False
             if asset is not None:
                 if asset.owner_id in (account_id, None):
-                    return asset
-                shared = session.scalar(statement = select(MessageAsset.message_id)
-                    .join(Message, Message.id == MessageAsset.message_id)
-                    .join(Conversation, Conversation.id == Message.conversation_id)
-                    .where(
-                        MessageAsset.asset_id == asset_id,
-                        visible_records(account_id = account_id, message_seq = Message.seq),
-                    ).limit(1))
-                if shared is not None:
-                    return asset
+                    permitted = True
+                else:
+                    shared = session.scalar(statement = select(MessageAsset.message_id)
+                        .join(Message, Message.id == MessageAsset.message_id)
+                        .join(Conversation, Conversation.id == Message.conversation_id)
+                        .where(
+                            MessageAsset.asset_id == asset_id,
+                            visible_records(account_id = account_id, message_seq = Message.seq),
+                        ).limit(1))
+                    permitted = shared is not None
+        if not permitted:
             raise AccountError(message = '附件不存在', status = 404)
+        if not _is_regular_file(path = self.path(asset_id = asset.id)):
+            logger.warning('附件文件缺失 %s', asset.id)
+            raise AccountError(message = '附件不存在', status = 404)
+        return asset
 
     def _unpublished(self):
         images = func.json_each(MomentRecord.images).table_valued('value', joins_implicitly = True)
@@ -278,7 +349,8 @@ class Assets:
         )
 
     def discard_unpublished(self, *, asset_id: str, before: str | None = None) -> None:
-        """在写事务内核实身份与引用，避免和发布或同 ID 上传交错。"""
+        """先提交删除未引用记录，再在独立写锁下核实同 ID 无新记录后删除字节。"""
+        deleted = False
         with self.database.session(write = True) as session:
             query = self._unpublished().where(Asset.id == asset_id)
             if before is not None:
@@ -286,12 +358,153 @@ class Assets:
             asset = session.scalar(statement = query)
             if asset is not None:
                 session.delete(instance = asset)
-                session.flush()
-                self.path(asset_id = asset_id).unlink(missing_ok = True)
+                deleted = True
+        if not deleted:
+            return
+        path = self.path(asset_id = asset_id)
+        with self.database.session(write = True) as session:
+            if session.get(entity = Asset, ident = asset_id) is not None:
+                return
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                return
+            if not stat.S_ISREG(info.st_mode):
+                logger.warning('未发布附件路径不是普通文件，跳过删除 %s', asset_id)
+                return
+            path.unlink(missing_ok = True)
+
+    def _prune_orphan_files(self, *, cutoff_ts: float) -> None:
+        """只扫描专用附件目录直层，回收超龄且无库记录的孤儿 UUID 普通文件。"""
+        candidates: list[str] = []
+        try:
+            with os.scandir(path = self.directory) as entries:
+                for entry in entries:
+                    if not _is_canonical_uuid(name = entry.name):
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks = False)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        logger.exception('无法读取附件文件状态 %s', entry.name)
+                        continue
+                    if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff_ts:
+                        candidates.append(entry.name)
+        except OSError:
+            logger.exception('无法扫描附件目录 %s', self.directory)
+            return
+        if not candidates:
+            return
+        candidates.sort()
+        existing: set[str] = set()
+        with self.database.session() as session:
+            for start in range(0, len(candidates), 500):
+                batch = candidates[start : start + 500]
+                existing.update(
+                    session.scalars(statement = select(Asset.id).where(Asset.id.in_(batch)))
+                )
+        for asset_id in candidates:
+            if asset_id in existing:
+                continue
+            try:
+                self._discard_orphan_file(asset_id = asset_id, cutoff_ts = cutoff_ts)
+            except OSError:
+                logger.exception('无法清理孤儿附件文件 %s', asset_id)
+
+    def _discard_orphan_file(self, *, asset_id: str, cutoff_ts: float) -> None:
+        """在写锁内复核无记录且仍为超龄普通文件后再删除。"""
+        path = self.path(asset_id = asset_id)
+        with self.database.session(write = True) as session:
+            if session.get(entity = Asset, ident = asset_id) is not None:
+                return
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                return
+            if not stat.S_ISREG(info.st_mode) or info.st_mtime >= cutoff_ts:
+                return
+            path.unlink(missing_ok = True)
+
+    def _prune_stale_parts(self, *, cutoff_ts: float) -> None:
+        """只扫描专用附件目录直层，回收超龄且非本进程在途写入的上传临时文件。"""
+        directory_key = self.directory.resolve()
+        candidates: list[tuple[str, int, int, int, int]] = []
+        try:
+            with os.scandir(path = self.directory) as entries:
+                for entry in entries:
+                    if not _is_upload_part(name = entry.name):
+                        continue
+                    try:
+                        info = (self.directory / entry.name).lstat()
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        logger.exception('无法读取上传临时文件状态 %s', entry.name)
+                        continue
+                    if (
+                        stat.S_ISREG(info.st_mode)
+                        and info.st_mtime < cutoff_ts
+                        and info.st_dev != 0
+                        and info.st_ino != 0
+                    ):
+                        candidates.append((entry.name, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size))
+        except OSError:
+            logger.exception('无法扫描附件目录 %s', self.directory)
+            return
+        if not candidates:
+            return
+        candidates.sort(key = lambda item: item[0])
+        for name, device, inode, mtime_ns, size in candidates:
+            try:
+                self._discard_stale_part(
+                    directory_key = directory_key,
+                    name = name,
+                    device = device,
+                    inode = inode,
+                    mtime_ns = mtime_ns,
+                    size = size,
+                    cutoff_ts = cutoff_ts,
+                )
+            except OSError:
+                logger.exception('无法清理上传临时文件 %s', name)
+
+    def _discard_stale_part(
+        self,
+        *,
+        directory_key: Path,
+        name: str,
+        device: int,
+        inode: int,
+        mtime_ns: int,
+        size: int,
+        cutoff_ts: float,
+    ) -> None:
+        """在活跃写入锁内复核普通文件身份、年龄与字节未变化后再删除。"""
+        path = self.directory / name
+        with _ACTIVE_PARTS_LOCK:
+            if (directory_key, name) in _ACTIVE_PARTS:
+                return
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                return
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_mtime >= cutoff_ts
+                or info.st_dev == 0
+                or info.st_ino == 0
+                or (info.st_dev, info.st_ino) != (device, inode)
+                or info.st_mtime_ns != mtime_ns
+                or info.st_size != size
+            ):
+                return
+            path.unlink(missing_ok = True)
 
     def prune_unpublished(self, *, now: datetime) -> None:
-        """按年龄回收上传后未发布的素材，已发布记录和表情不占用此保留窗口。"""
-        before = (now - timedelta(days = self.options.unpublished_retention_days)).isoformat()
+        """按年龄回收上传后未发布的素材、遗留孤儿文件与过期上传临时文件，已发布记录和表情不占用此保留窗口。"""
+        cutoff = now - timedelta(days = self.options.unpublished_retention_days)
+        before = cutoff.isoformat()
         with self.database.session() as session:
             ids = list(session.scalars(statement = self._unpublished()
                 .with_only_columns(Asset.id)
@@ -302,6 +515,9 @@ class Assets:
                 self.discard_unpublished(asset_id = asset_id, before = before)
             except OSError:
                 logger.exception('无法清理未发布附件 %s', asset_id)
+        cutoff_ts = cutoff.timestamp()
+        self._prune_orphan_files(cutoff_ts = cutoff_ts)
+        self._prune_stale_parts(cutoff_ts = cutoff_ts)
 
     async def serve(self) -> None:
         """启动时及运行期间定期扫描到期的上传。"""

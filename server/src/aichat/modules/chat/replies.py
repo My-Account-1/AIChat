@@ -3,6 +3,7 @@
 import json
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
@@ -12,6 +13,7 @@ from aichat.config import ModelService, Settings
 from aichat.modules.chat.recall import MEMORY_TOOLS, Recall
 from aichat.modules.media.processing import MediaProcessor, text_block
 from aichat.modules.memory.search import Memory, MemoryScope
+from aichat.modules.model_selection import select_role_model
 from aichat.modules.schemas import DirectedBubble, NextAction, ReplyMessages, ReplyResult
 
 PREPARE_PROMPT = '''你负责交流前的准备。梳理已知事实、来源、未知之处、需要核实的信息和关系背景。
@@ -115,12 +117,8 @@ class ReplyEngine:
         self.memory = memory
         self.media = media
 
-    def model(self, *, context: dict, stage: str) -> ModelService:
-        role = context['snapshot']['role']
-        stored = context['snapshot']['models'].get(role[f'{stage}_model'])
-        if stored is None:
-            raise ModelFailure('当前角色的模型已从服务目录移除，请修改好友设置')
-        return ModelService.model_validate(obj = stored)
+    def model(self, *, context: dict, stage: Literal['prepare', 'reply']) -> ModelService:
+        return select_role_model(snapshot = context['snapshot'], stage = stage)
 
     def reply_context(self, *, prepared: dict, latest: dict) -> dict:
         """准备阶段之后新增的待解析输入留在队列，文本可直接合入回复。"""
@@ -156,6 +154,7 @@ class ReplyEngine:
         self, *, task_id: str, account_id: str, context: dict, previous: Preparation | None = None
     ) -> Preparation:
         model = self.model(context = context, stage = 'prepare')
+        self.model(context = context, stage = 'reply')
         async with self.media.history(
             task_id = task_id, account_id = account_id, context = context, model = model,
             preparing = True, previous = previous.transcripts if previous else None,
@@ -469,7 +468,9 @@ class ReplyEngine:
                 )
                 messages.append(repair)
                 try:
-                    payload = json.loads(s = repair.get('content') or '')
+                    repaired = json.loads(s = repair.get('content') or '')
                 except ValueError:
                     payload = {}
+                else:
+                    payload = repaired if isinstance(repaired, dict) else {}
         raise ModelFailure('下一步决策未能通过校验')
