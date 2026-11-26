@@ -4,6 +4,7 @@ import asyncio
 from contextlib import suppress
 from typing import Annotated, Literal
 
+from anyio import CancelScope
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, JsonValue
@@ -144,7 +145,9 @@ async def live(websocket: WebSocket):
         for task in (reader, writer):
             if not task.done():
                 task.cancel()
-        await asyncio.gather(reader, writer, return_exceptions = True)
+        # 让已取消的读写任务完成退订，再处理连接的外层取消。
+        with CancelScope(shield = True):
+            await asyncio.gather(reader, writer, return_exceptions = True)
     if writer in done and not writer.cancelled():
         error = writer.exception()
         if isinstance(error, AccountError):
