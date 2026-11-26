@@ -54,7 +54,9 @@ async def search(
     role_id: str, body: SearchRequest, account_id: CurrentAccount, service: ApiServices
 ):
     return await service.memory.search(
-        scope = MemoryScope(account_id = account_id, role_id = role_id), request = body
+        scope = MemoryScope(account_id = account_id, role_id = role_id),
+        request = body,
+        keyword_page_fallback = True,
     )
 
 

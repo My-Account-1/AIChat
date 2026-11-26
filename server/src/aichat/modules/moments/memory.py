@@ -95,7 +95,6 @@ class MomentMemory:
             return {
                 'records': values,
                 'next_before': rows[request.limit - 1].seq if len(rows) > request.limit else None,
-                'semantic_status': 'keyword_only' if self.semantic is None else None,
             }
 
     def expand(
@@ -126,11 +125,10 @@ class MomentMemory:
                 rows.insert(0, session.scalar(statement = base.where(MomentRecord.id == root)))
             return {'anchor_id': anchor.id, 'records': self._payloads(session = session, rows = rows)}
 
-    def available(self, *, scope: MemoryScope, excluded = None) -> bool:
+    def available(self, *, scope: MemoryScope, request: 'SearchRequest', excluded: set[str] | None) -> bool:
         with self.database.session() as session:
-            query = self._scope(session = session, scope = scope).join(MomentIndex, MomentIndex.seq == MomentRecord.seq)
-            if excluded:
-                query = query.where(MomentRecord.id.not_in(excluded))
+            query = self._filtered(session = session, scope = scope, request = request, excluded = excluded)
+            query = query.join(MomentIndex, MomentIndex.seq == MomentRecord.seq)
             return session.scalar(statement = query.limit(1)) is not None
 
     def resolve_name(self, *, scope: MemoryScope, name: str) -> list[dict]:
@@ -194,22 +192,12 @@ class MomentMemory:
             top = sorted(found.values(), key = lambda row: (fused[row.id], row.seq), reverse = True)
             return self._payloads(session = session, rows = top[:self.options.rerank_candidates]), lexical_ids
 
-    async def search(
-        self, *, scope: MemoryScope, request: 'SearchRequest', query: str, excluded: set[str] | None,
-        task_id: str | None, validate: Callable[[Session], None] | None,
+    async def search_hits(
+        self, *, scope: MemoryScope, request: 'SearchRequest', query: str, vector: bytes | None,
+        excluded: set[str] | None, task_id: str | None, validate: Callable[[Session], None] | None,
+        query_error: str | None,
     ) -> dict:
-        if not await asyncio.to_thread(self.available, scope = scope, excluded = excluded):
-            return {'hits': [], 'keyword_fallback': self.semantic is None}
-        vector = None
-        query_error = None
-        if self.semantic is not None:
-            try:
-                (vector,) = await self.semantic.embed(
-                    texts = [query], kind = 'query', account_id = scope.account_id, task_id = task_id,
-                    validate = validate,
-                )
-            except (CredentialFailure, RetrievalUnavailable) as error:
-                query_error = str(error)
+        """沿用本次的查询向量，按动态组织命中与附近评论。"""
         rows, lexical = await asyncio.to_thread(
             self._candidates, scope = scope, request = request, query = query, vector = vector, excluded = excluded,
         )

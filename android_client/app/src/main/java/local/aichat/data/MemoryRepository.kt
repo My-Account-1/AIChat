@@ -72,7 +72,6 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
                         .put("end", end?.toString() ?: JSONObject.NULL)
                         .put("limit", if (normalized.isEmpty() || keyword) 30 else 8),
             )
-        // 按响应结构分发，服务端将空查询或折叠空白查询转交分页时直接解析 records。
         val pageRecords = result.optJSONArray("records")
         if (pageRecords != null) {
             return MemoryPageData(
@@ -80,20 +79,7 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
                 nextBefore = if (result.isNull("next_before")) null else result.getLong("next_before"),
                 semanticStatus = result.optionalString("semantic_status"),
                 queryError = result.optionalString("query_error"),
-            )
-        }
-        if (result.optBoolean("keyword_fallback") || result.optionalString("semantic_status") == "keyword_only") {
-            return page(
-                scope = scope,
-                query = normalized,
-                keyword = true,
-                before = before,
-                conversationId = conversationId,
-                start = start,
-                end = end,
-            ).copy(
-                keywordFallback = true,
-                queryError = result.optionalString("query_error"),
+                keywordFallback = result.optBoolean("keyword_fallback"),
             )
         }
         val hits = result.getJSONArray("hits")

@@ -82,7 +82,7 @@ class SearchFilters(BaseModel):
 
 
 class SearchRequest(SearchFilters):
-    """有查询时按相关性返回，无查询时按时间翻页。"""
+    """语义查询按相关性找命中，关键词和空查询按记录序号翻页。"""
 
     query: str = Field(default = '', max_length = 1500)
     mode: Literal['semantic', 'keyword'] = 'semantic'
@@ -183,9 +183,10 @@ class Memory:
                 invalidate_memory(session = session, role = session.get(entity = Role, ident = scope.role_id))
             return source | {'cross_allowed': allowed}
 
-    def _shared_semantic(self, *, scope: MemoryScope) -> str | None:
+    def _semantic_status(self, *, scope: MemoryScope) -> str | None:
+        """报告语义服务可用性及共享群的向量索引覆盖。"""
         if scope.conversation_id == SOURCE:
-            return None
+            return 'keyword_only' if self.semantic is None else None
         with self.database.session() as session:
             allowed = access(session = session, scope = scope)
             if self.semantic is None:
@@ -232,9 +233,16 @@ class Memory:
         self, *, scope: MemoryScope, request: SearchRequest, excluded: set[str] | None = None
     ) -> dict:
         """浏览本角色正式记录，索引进度独立返回。"""
+        status = self._semantic_status(scope = scope)
+        return self._source_page(scope = scope, request = request, excluded = excluded) | {
+            'semantic_status': status,
+        }
+
+    def _source_page(
+        self, *, scope: MemoryScope, request: SearchRequest, excluded: set[str] | None
+    ) -> dict:
         if scope.conversation_id == SOURCE:
             return self.moments.page(scope = scope, request = request, excluded = excluded)
-        status = self._shared_semantic(scope = scope)
         with self.database.session() as session:
             allowed = access(session = session, scope = scope)
             statement = allowed.messages().where(*request.predicates())
@@ -277,7 +285,6 @@ class Memory:
                     if progress and allowed.cutoff is not None
                     else progress.last_seq if progress else 0
                 ),
-                'semantic_status': status,
             }
 
     def expand(
@@ -509,9 +516,9 @@ class Memory:
 
     async def search(
         self, *, scope: MemoryScope, request: SearchRequest, excluded: set[str] | None = None,
-        task_id: str | None = None,
+        task_id: str | None = None, keyword_page_fallback: bool = False,
     ) -> dict:
-        """融合词项、向量和重排，以原消息 ID 还原和去重。"""
+        """有语义向量时返回带上下文的命中，手动搜索可直接取得降级后的关键词页。"""
         if request.conversation_id is not None:
             scope = replace(scope, conversation_id = request.conversation_id)
         query = normalize(request.query)
@@ -525,7 +532,7 @@ class Memory:
                 validate = query_validator(session = session, scope = scope)
         result = await self._semantic_search(
             scope = scope, request = request, query = query, excluded = excluded,
-            task_id = task_id, validate = validate,
+            task_id = task_id, validate = validate, keyword_page_fallback = keyword_page_fallback,
         )
         if validate is not None:
             with self.database.session() as session:
@@ -534,21 +541,17 @@ class Memory:
 
     async def _semantic_search(
         self, *, scope: MemoryScope, request: SearchRequest, query: str, excluded: set[str] | None,
-        task_id: str | None, validate: Callable[[Session], None] | None,
+        task_id: str | None, validate: Callable[[Session], None] | None, keyword_page_fallback: bool,
     ) -> dict:
-        if scope.conversation_id == SOURCE:
-            return await self.moments.search(
-                scope = scope, request = request, query = query, excluded = excluded,
-                task_id = task_id, validate = validate,
-            )
-        status = await asyncio.to_thread(self._shared_semantic, scope = scope)
-        keyword_only = self.semantic is None or status in ('keyword_only', 'pending')
-        if not await asyncio.to_thread(self.available, scope = scope, excluded = excluded, request = request):
-            return {'hits': [], 'semantic_status': status, 'keyword_fallback': keyword_only}
-        query_terms = set(await asyncio.to_thread(terms, query))
+        status = await asyncio.to_thread(self._semantic_status, scope = scope)
+        can_embed = self.semantic is not None and status not in ('keyword_only', 'pending')
+        if (can_embed or not keyword_page_fallback) and not await asyncio.to_thread(
+            self.available, scope = scope, excluded = excluded, request = request,
+        ):
+            return {'hits': [], 'semantic_status': status, 'keyword_fallback': not can_embed}
         vector = None
         query_error = None
-        if not keyword_only:
+        if can_embed:
             try:
                 (vector,) = await self.semantic.embed(
                     texts = [query], kind = 'query', account_id = scope.account_id, task_id = task_id,
@@ -556,6 +559,31 @@ class Memory:
                 )
             except (CredentialFailure, RetrievalUnavailable) as error:
                 query_error = str(error)
+        if keyword_page_fallback and vector is None:
+            page = await asyncio.to_thread(
+                self._source_page,
+                scope = scope,
+                request = request.model_copy(update = {'mode': 'keyword'}),
+                excluded = excluded,
+            )
+            return page | {
+                'semantic_status': status,
+                'query_error': query_error,
+                'keyword_fallback': True,
+            }
+        if scope.conversation_id == SOURCE:
+            result = await self.moments.search_hits(
+                scope = scope,
+                request = request,
+                query = query,
+                vector = vector,
+                excluded = excluded,
+                task_id = task_id,
+                validate = validate,
+                query_error = query_error,
+            )
+            return result | {'semantic_status': status}
+        query_terms = set(await asyncio.to_thread(terms, query))
         candidates = await asyncio.to_thread(
             self._candidates,
             scope = scope,
@@ -600,12 +628,13 @@ class Memory:
         self, *, scope: MemoryScope, excluded: set[str] | None = None, request: SearchRequest | None = None,
     ) -> bool:
         """只有可检索的片段才需要发起外部查询。"""
+        request = request or SearchRequest()
         if scope.conversation_id == SOURCE:
-            return self.moments.available(scope = scope, excluded = excluded)
+            return self.moments.available(scope = scope, request = request, excluded = excluded)
         with self.database.session() as session:
             allowed = access(session = session, scope = scope)
             conditions = chunk_conditions(
-                allowed = allowed, request = request or SearchRequest(), excluded = excluded or set(),
+                allowed = allowed, request = request, excluded = excluded or set(),
             )
             query = eligible_chunks(allowed = allowed, conditions = conditions)
             return session.scalar(statement = query.limit(1)) is not None
