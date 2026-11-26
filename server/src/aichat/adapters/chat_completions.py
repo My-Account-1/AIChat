@@ -1,22 +1,17 @@
 """Chat Completions 协议与供应商用量记录。"""
 
-import asyncio
-import logging
 from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import uuid4
 
 import httpx
-from sqlalchemy import update
 
-from aichat.adapters.credentials import CredentialFailure, Credentials, check_response
+from aichat.adapters.credentials import Credentials, check_response
+from aichat.adapters.request_scope import is_non_negative_int, track_call
 from aichat.config import ModelService
-from aichat.adapters.request_scope import admit_call
 from aichat.storage.database import Database
 from aichat.storage.media import MediaCall
 from aichat.storage.tables import ModelCall
-
-logger = logging.getLogger(__name__)
 
 
 class ModelFailure(Exception):
@@ -44,7 +39,7 @@ def preparation_tools(
 
 
 def _counter(value: object) -> int:
-    if type(value) is not int or value < 0:
+    if not is_non_negative_int(value):
         raise ValueError('供应商计数必须为非负整数')
     return value
 
@@ -61,18 +56,18 @@ def estimate_cost(*, model: ModelService, usage: dict) -> Decimal:
     hit = usage.get('prompt_cache_hit_tokens')
     nested_cached = details.get('cached_tokens')
     cached = _optional_counter(hit if hit is not None else nested_cached)
+    prompt_tokens = usage.get('prompt_tokens')
     miss = usage.get('prompt_cache_miss_tokens')
     if miss is not None:
-        if hit is None and nested_cached is None and 'prompt_tokens' not in usage:
+        if hit is None and nested_cached is None and prompt_tokens is None:
             raise ValueError('供应商未返回完整输入用量')
         missed = _counter(miss)
-        if 'prompt_tokens' in usage and _counter(usage['prompt_tokens']) != missed + cached:
+        if prompt_tokens is not None and _counter(prompt_tokens) != missed + cached:
             raise ValueError('供应商输入用量不一致')
     else:
-        missed = _counter(_counter(usage['prompt_tokens']) - cached)
+        missed = _counter(_counter(prompt_tokens) - cached)
     output = _counter(usage['completion_tokens'])
-    if 'total_tokens' in usage:
-        _counter(usage['total_tokens'])
+    _optional_counter(usage.get('total_tokens'))
     tools = usage.get('server_tool_use')
     if tools is None:
         tools = {}
@@ -123,7 +118,9 @@ def _message(payload: dict) -> dict:
         for call in calls
     ):
         raise ModelFailure('模型返回的工具调用格式无效')
-    return message | {'tool_calls': calls or []}
+    if calls:
+        return message | {'tool_calls': calls}
+    return {key: value for key, value in message.items() if key != 'tool_calls'}
 
 
 class CompletionGateway:
@@ -163,10 +160,14 @@ class CompletionGateway:
         created = datetime.now(tz = UTC).isoformat()
         if task_id is None:
             record = MediaCall(
-                id = call_id, account_id = account_id, asset_id = asset_id,
-                operation = stage, service_id = model.id,
+                id = call_id,
+                account_id = account_id,
+                asset_id = asset_id,
+                operation = stage,
+                service_id = model.id,
                 price = model.price.model_dump(mode = 'json') | {'credential': key.attribution()},
-                status = 'calling', created_at = created,
+                status = 'calling',
+                created_at = created,
             )
         else:
             # 请求审计保存消息结构，原图字节由附件目录承担。
@@ -179,59 +180,36 @@ class CompletionGateway:
                 for message in messages
             ]
             record = ModelCall(
-                id = call_id, account_id = account_id, task_id = task_id,
-                stage = stage, model_id = model.id,
+                id = call_id,
+                account_id = account_id,
+                task_id = task_id,
+                stage = stage,
+                model_id = model.id,
                 model_snapshot = model.model_dump(mode = 'json') | {'credential': key.attribution()},
-                request = request | {'messages': recorded_messages}, status = 'calling', created_at = created,
+                request = request | {'messages': recorded_messages},
+                status = 'calling',
+                created_at = created,
             )
-        with self.database.session(write = True) as session:
-            admit_call(session = session, record = record)
         try:
-            response = await self.client.post(
-                url = model.base_url.rstrip('/') + '/chat/completions',
-                headers = key.headers(),
-                json = request,
-            )
-            await check_response(response = response)
-            payload = response.json()
-            if not isinstance(payload, dict):
-                raise ValueError('模型响应需要 JSON 对象')
-        except asyncio.CancelledError:
-            table = type(record)
-            try:
-                with self.database.session(write = True) as session:
-                    session.execute(
-                        statement = update(table)
-                        .where(table.id == call_id, table.status == 'calling')
-                        .values(status = 'uncertain'),
-                    )
-            except Exception:
-                logger.exception('取消模型调用后未能更新调用账本 %s', call_id)
-            raise
-        except (httpx.HTTPError, ValueError, CredentialFailure) as error:
-            with self.database.session(write = True) as session:
-                call = session.get(entity = type(record), ident = call_id)
-                call.status = 'uncertain' if isinstance(error, httpx.TransportError) else 'failed'
-                call.error = error.reason if isinstance(error, CredentialFailure) else type(error).__name__
-            if isinstance(error, CredentialFailure):
-                raise
+            with track_call(database = self.database, record = record) as settlement:
+                response = await self.client.post(
+                    url = model.base_url.rstrip('/') + '/chat/completions',
+                    headers = key.headers(),
+                    json = request,
+                )
+                await check_response(response = response)
+                payload = response.json()
+                if not isinstance(payload, dict):
+                    raise ValueError('模型响应需要 JSON 对象')
+                if isinstance(record, ModelCall):
+                    settlement.response = payload
+                raw_usage = payload.get('usage')
+                settlement.usage = raw_usage if isinstance(raw_usage, dict) else None
+                settlement.estimated_cost = _cost(model, settlement.usage)
+                try:
+                    return _message(payload)
+                except ModelFailure:
+                    settlement.error = 'invalid_response'
+                    raise
+        except (httpx.HTTPError, ValueError) as error:
             raise ModelFailure('模型服务暂未完成请求') from error
-        error = None
-        try:
-            message = _message(payload)
-        except ModelFailure as failure:
-            error = failure
-        raw_usage = payload.get('usage')
-        usage = raw_usage if isinstance(raw_usage, dict) else None
-        cost = _cost(model, usage)
-        with self.database.session(write = True) as session:
-            call = session.get(entity = type(record), ident = call_id)
-            if isinstance(call, ModelCall):
-                call.response = payload
-            call.usage = usage
-            call.status = 'failed' if error else 'completed'
-            call.error = 'invalid_response' if error else None
-            call.estimated_cost = cost
-        if error:
-            raise error
-        return message

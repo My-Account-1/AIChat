@@ -6,7 +6,8 @@ import json
 import logging
 import math
 import time
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import Iterator
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 from io import BytesIO
@@ -21,7 +22,13 @@ from sqlalchemy import select, update
 from aichat.adapters.chat_completions import CompletionGateway, ModelFailure
 from aichat.adapters.credentials import BoundKey, CredentialFailure, Credentials
 from aichat.adapters.media import MediaFailure, MediaGateway
-from aichat.adapters.request_scope import ReplyScopeChanged, admit_call, check_reply_scope
+from aichat.adapters.request_scope import (
+    CallSettlement,
+    ReplyScopeChanged,
+    check_reply_scope,
+    is_non_negative_int,
+    track_call,
+)
 from aichat.config import PLAIN_FORMATS, ModelService, Settings
 from aichat.modules.accounts import AccountError
 from aichat.modules.chat.access import message_delivery
@@ -86,8 +93,8 @@ class MediaProcessor:
         self.locks = [asyncio.Lock() for _ in range(32)]
         self._document_locks: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
 
-    @asynccontextmanager
-    async def usage(
+    @contextmanager
+    def usage(
         self,
         *,
         account_id: str,
@@ -97,47 +104,20 @@ class MediaProcessor:
         supplier: str,
         price: dict,
         key: BoundKey,
-    ):
-        call_id = str(uuid4())
-        with self.database.session(write = True) as session:
-            admit_call(
-                session = session,
-                record = MediaCall(
-                    id = call_id,
-                    account_id = account_id,
-                    task_id = task_id,
-                    asset_id = asset_id,
-                    operation = operation,
-                    service_id = supplier,
-                    price = price | {'credential': key.attribution()},
-                    status = 'calling',
-                    created_at = datetime.now(tz = UTC).isoformat(),
-                )
-            )
-        result = {'usage': None, 'cost': None}
-        try:
-            yield result
-        except asyncio.CancelledError:
-            try:
-                with self.database.session(write = True) as session:
-                    session.execute(statement = update(MediaCall)
-                        .where(MediaCall.id == call_id, MediaCall.status == 'calling')
-                        .values(status = 'uncertain'))
-            except Exception:
-                logger.exception('取消媒体调用后未能更新调用账本 %s', call_id)
-            raise
-        except PROVIDER_ERRORS as error:
-            with self.database.session(write = True) as session:
-                call = session.get(entity = MediaCall, ident = call_id)
-                call.status = 'uncertain' if isinstance(error, httpx.TransportError) else 'failed'
-                call.error = error.reason if isinstance(error, CredentialFailure) else type(error).__name__
-            raise
-        else:
-            with self.database.session(write = True) as session:
-                call = session.get(entity = MediaCall, ident = call_id)
-                call.status = 'completed'
-                call.usage = result['usage']
-                call.estimated_cost = str(result['cost']) if result['cost'] is not None else None
+    ) -> Iterator[CallSettlement]:
+        record = MediaCall(
+            id = str(uuid4()),
+            account_id = account_id,
+            task_id = task_id,
+            asset_id = asset_id,
+            operation = operation,
+            service_id = supplier,
+            price = price | {'credential': key.attribution()},
+            status = 'calling',
+            created_at = datetime.now(tz = UTC).isoformat(),
+        )
+        with track_call(database = self.database, record = record) as settlement:
+            yield settlement
 
     def _changed(self, *, session, asset_id: str, index: bool) -> None:
         rows = list(
@@ -226,28 +206,36 @@ class MediaProcessor:
                 self._changed(session = session, asset_id = asset_id, index = False)
 
     async def transcript(
-        self, *, task_id: str, account_id: str, asset: dict, service_id: str, requested: bool
-    ) -> str:
+        self,
+        *,
+        task_id: str,
+        account_id: str,
+        asset: dict,
+        service_id: str,
+        requested: bool,
+    ) -> tuple[str, bool]:
+        """返回语音展示文本及该结果是否可在本轮缓存复用。"""
         source = 'stt:' + service_id
         async with self.locks[hash((asset['id'], service_id)) % len(self.locks)]:
             with self.database.session() as session:
                 prior = session.get(entity = MediaNote, ident = (asset['id'], source))
                 if prior is not None and prior.status == 'ready':
-                    return '[语音转写] ' + prior.text if prior.text else '[语音：未识别到文字]'
+                    return ('[语音转写] ' + prior.text if prior.text else '[语音：未识别到文字]', True)
                 if not requested:
                     return (
                         '[语音：识别失败]'
                         if prior is not None and prior.status == 'failed'
-                        else '[语音]'
+                        else '[语音]',
+                        False,
                     )
             service = self.stt.get(service_id)
             if service is None:
-                return '[语音：识别服务不可用]'
+                return ('[语音：识别服务不可用]', True)
             key = self.credentials.bind(account_id = account_id, group = service.api_key_env)
             self.note(asset_id = asset['id'], source = source, status = 'processing')
             try:
                 try:
-                    async with self.usage(
+                    with self.usage(
                         account_id = account_id,
                         task_id = task_id,
                         asset_id = asset['id'],
@@ -261,21 +249,23 @@ class MediaProcessor:
                         },
                     ) as call:
                         value = await self.gateway.transcribe(
-                            service = service, path = self.assets.path(asset_id = asset['id']), key = key,
+                            service = service,
+                            path = self.assets.path(asset_id = asset['id']),
+                            key = key,
                         )
                         duration = value.get('duration_ms', asset['duration_ms'])
-                        call['usage'] = {'duration_ms': duration, 'request_id': value.get('request_id')}
-                        call['cost'] = (
+                        call.usage = {'duration_ms': duration, 'request_id': value.get('request_id')}
+                        call.estimated_cost = (
                             Decimal(max(1, math.ceil(duration / 1000))) / 3600 * service.per_hour
                         )
                     transcript = value['text'].strip()
                     self.note(asset_id = asset['id'], source = source, status = 'ready', text = transcript)
-                    return '[语音转写] ' + transcript if transcript else '[语音：未识别到文字]'
+                    return ('[语音转写] ' + transcript if transcript else '[语音：未识别到文字]', True)
                 except PROVIDER_ERRORS as error:
                     self.note(asset_id = asset['id'], source = source, status = 'failed')
                     if isinstance(error, CredentialFailure):
                         raise
-                    return '[语音：识别失败]'
+                    return ('[语音：识别失败]', True)
             except (ReplyScopeChanged, asyncio.CancelledError):
                 try:
                     self._finish_abandoned_transcript(asset_id = asset['id'], source = source)
@@ -332,7 +322,7 @@ class MediaProcessor:
             record('processing')
             try:
                 try:
-                    async with self.usage(
+                    with self.usage(
                         account_id = account_id,
                         task_id = task_id,
                         asset_id = asset_id,
@@ -355,17 +345,17 @@ class MediaProcessor:
                         )
                         stack.push_async_callback(self.release, model = model, file_id = data['id'], key = key)
                         pages = data.get('page_count')
-                        call['usage'] = {
+                        call.usage = {
                             'bytes': asset['size'],
                             'pages': pages,
                             'purpose': purpose,
                             'file_id': data['id'],
                         }
-                        call['cost'] = (
+                        call.estimated_cost = (
                             Decimal(0)
                             if purpose == 'user_data'
                             else price * pages
-                            if price is not None and isinstance(pages, int)
+                            if price is not None and is_non_negative_int(pages)
                             else None
                         )
                     record('ready')
@@ -400,6 +390,14 @@ class MediaProcessor:
         inputs = set(context['input_ids'])
         readable = inputs | {
             message['reference_id'] for message in context['messages'] if message['id'] in inputs
+        }
+        requested_voices = {
+            message['asset']['id']
+            for message in context['messages']
+            if message['id'] in readable
+            and message['sender_kind'] == 'user'
+            and message['asset'] is not None
+            and message['asset']['kind'] == 'voice'
         }
         async with AsyncExitStack() as stack:
             for message in reversed(context['messages']):
@@ -453,14 +451,14 @@ class MediaProcessor:
                     if message['sender_kind'] == 'user' and role.get('stt_service'):
                         value = transcripts.get(asset['id'])
                         if value is None:
-                            value = await self.transcript(
+                            value, resolved = await self.transcript(
                                 task_id = task_id,
                                 account_id = account_id,
                                 asset = asset,
                                 service_id = role['stt_service'],
-                                requested = message['id'] in readable,
+                                requested = asset['id'] in requested_voices,
                             )
-                            if value != '[语音]':
+                            if resolved:
                                 transcripts[asset['id']] = value
                     extra = [text_block(value)]
                 else:
@@ -521,7 +519,7 @@ class MediaProcessor:
             return None
         key = self.credentials.bind(account_id = account_id, group = service.api_key_env)
         try:
-            async with self.usage(
+            with self.usage(
                 account_id = account_id,
                 task_id = task_id,
                 asset_id = None,
@@ -535,14 +533,17 @@ class MediaProcessor:
                 },
             ) as call:
                 audio = await self.gateway.synthesize(
-                    service = service, voice = voice, text = text, limit = self.options.voice_bytes,
+                    service = service,
+                    voice = voice,
+                    text = text,
+                    limit = self.options.voice_bytes,
                     key = key,
                 )
                 characters = len(text) + (
                     len(HAN.findall(text)) if service.protocol == 'deepseek' else 0
                 )
-                call['usage'] = {'characters': characters, 'voice': voice, 'bytes': len(audio)}
-                call['cost'] = Decimal(characters) / 1000000 * service.per_million_characters
+                call.usage = {'characters': characters, 'voice': voice, 'bytes': len(audio)}
+                call.estimated_cost = Decimal(characters) / 1000000 * service.per_million_characters
             return await asyncio.to_thread(
                 self.assets.save,
                 stream = BytesIO(audio),
@@ -617,11 +618,17 @@ class MediaProcessor:
                 ],
             )
             value = json.loads(s = response['content'])
-            description = value['description'].strip()[:320]
+            if not isinstance(value, dict):
+                raise ValueError('表情标注响应需要 JSON 对象')
+            raw_description = value.get('description')
+            raw_tags = value.get('tags')
+            if not isinstance(raw_description, str) or not isinstance(raw_tags, list):
+                raise ValueError('表情标注响应字段格式无效')
+            description = raw_description.strip()[:320]
             tags = list(
                 dict.fromkeys(
                     tag.strip()[:32]
-                    for tag in value['tags']
+                    for tag in raw_tags
                     if isinstance(tag, str) and tag.strip()
                 )
             )[:12]
