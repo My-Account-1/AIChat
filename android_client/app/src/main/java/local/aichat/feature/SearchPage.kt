@@ -1,5 +1,6 @@
 package local.aichat.feature
 
+import android.database.sqlite.SQLiteException
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -33,8 +34,11 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import java.io.IOException
 import java.text.BreakIterator
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.data.ChatData
@@ -124,6 +128,15 @@ internal class ChatSearchResults {
     var remoteEpoch = -1L
 }
 
+private data class RemoteRefreshTarget(
+    val query: ChatSearchQuery,
+    val enabled: Boolean,
+    val connected: Boolean,
+    val epoch: Long,
+)
+
+internal enum class SearchFailure { Network, Storage }
+
 internal class SearchResultPages {
     var rows by mutableStateOf(emptyList<ChatMessage>())
         private set
@@ -133,19 +146,36 @@ internal class SearchResultPages {
         private set
     var loading by mutableStateOf(false)
         private set
-    var failed by mutableStateOf(false)
+    var failure by mutableStateOf<SearchFailure?>(null)
         private set
+    val failed: Boolean
+        get() = failure != null
     var failedBefore by mutableStateOf<Long?>(null)
         private set
     private var paged = false
+    private val gate = Mutex()
 
     /** 首屏刷新与已翻页结果重叠时保留后面的页。 */
-    suspend fun load(before: Long?, fetch: suspend (Long?) -> MessageSearch): Boolean {
-        if (loading) return false
-        loading = true
-        failed = false
+    suspend fun load(
+        before: Long?,
+        waitForIdle: Boolean = false,
+        canStart: () -> Boolean = { true },
+        canCommit: () -> Boolean = { true },
+        fetch: suspend (Long?) -> MessageSearch,
+    ): Boolean {
+        if (waitForIdle) {
+            gate.lock()
+        } else if (!gate.tryLock()) {
+            return false
+        }
         try {
+            currentCoroutineContext().ensureActive()
+            if (!canStart()) return false
+            loading = true
+            failure = null
             val page = fetch(before)
+            currentCoroutineContext().ensureActive()
+            if (!canCommit()) return false
             val oldHead = rows.firstOrNull()
             val newTail = page.messages.lastOrNull()
             val hasOverlap = before == null && paged && page.nextBefore != null &&
@@ -160,11 +190,20 @@ internal class SearchResultPages {
             loaded = true
             return true
         } catch (_: IOException) {
+            currentCoroutineContext().ensureActive()
+            if (!canCommit()) return false
             failedBefore = before
-            failed = true
+            failure = SearchFailure.Network
+            return false
+        } catch (_: SQLiteException) {
+            currentCoroutineContext().ensureActive()
+            if (!canCommit()) return false
+            failedBefore = before
+            failure = SearchFailure.Storage
             return false
         } finally {
             loading = false
+            gate.unlock()
         }
     }
 }
@@ -209,14 +248,49 @@ internal fun SearchPage(
     val jobs = key(searchKey) { rememberCoroutineScope() }
     val list = key(searchKey) { rememberLazyListState() }
     val epoch = state.connection.httpEpoch
+    val refreshTarget = RemoteRefreshTarget(
+        query = searchKey,
+        enabled = remoteSearch,
+        connected = state.connected,
+        epoch = epoch,
+    )
+    val latestRefreshTarget by rememberUpdatedState(refreshTarget)
+    val latestSearchKey by rememberUpdatedState(searchKey)
+    fun isCurrentSearch(): Boolean =
+        model.isCurrentAccount(account) && latestSearchKey == searchKey && query.trim() == term
     suspend fun fetch(position: Long?) {
-        val loaded = remote.load(position) { model.searchMessages(readScope, conversationId, term, it) }
-        if (position == null && loaded) result.remoteEpoch = epoch
+        val loaded = remote.load(
+            before = position,
+            canStart = ::isCurrentSearch,
+            canCommit = ::isCurrentSearch,
+            fetch = { model.searchMessages(readScope, conversationId, term, it) },
+        )
+        if (position == null && loaded && isCurrentSearch()) result.remoteEpoch = epoch
+    }
+    suspend fun refreshHead(target: RemoteRefreshTarget) {
+        val valid = {
+            model.isCurrentAccount(target.query.scope.account) &&
+                latestRefreshTarget == target &&
+                query.trim() == target.query.text &&
+                result.remoteEpoch != target.epoch
+        }
+        val loaded = remote.load(
+            before = null,
+            waitForIdle = true,
+            canStart = valid,
+            canCommit = valid,
+            fetch = { model.searchMessages(readScope, conversationId, term, it) },
+        )
+        if (loaded && model.isCurrentAccount(target.query.scope.account) &&
+            latestRefreshTarget == target && query.trim() == target.query.text
+        ) {
+            result.remoteEpoch = target.epoch
+        }
     }
     LaunchedEffect(searchKey, remoteSearch, state.connected, epoch) {
         if (remoteSearch && state.connected && result.remoteEpoch != epoch) {
             delay(250)
-            fetch(null)
+            refreshHead(refreshTarget)
         }
     }
     val friends = remember(index, term, conversationId) {
@@ -236,7 +310,12 @@ internal fun SearchPage(
         else index.humanChats.values.filter { (it.active || !contactsOnly) && it.matchesName(term) }.sortedBy(HumanContact::displayName)
     }
     suspend fun fetchCached(position: Long?) {
-        cached.load(position) { model.cachedSearchMessages(readScope, conversationId, term, it) }
+        cached.load(
+            before = position,
+            canStart = ::isCurrentSearch,
+            canCommit = ::isCurrentSearch,
+            fetch = { model.cachedSearchMessages(readScope, conversationId, term, it) },
+        )
     }
     LaunchedEffect(searchKey, remoteSearch) {
         if (remoteSearch && !cached.loaded) {
@@ -353,15 +432,29 @@ internal fun SearchPage(
         if (remoteSearch && !remote.loading && !state.connected) item {
             SearchHeading(if (state.connection.httpEpoch == 0L) "显示本机记录" else "离线 · 显示本机记录")
         } else if (remoteSearch && !remote.loading && remote.failed) item {
-            SettingRow("服务器结果加载失败", value = "重试", click = { jobs.launch { fetch(remote.failedBefore) } })
+            val remoteFailureLabel =
+                if (remote.failure == SearchFailure.Storage) "本机存储读取失败"
+                else "服务器结果加载失败"
+            SettingRow(remoteFailureLabel, value = "重试", click = { jobs.launch { fetch(remote.failedBefore) } })
         } else if (remoteSearch && !remote.loading && remote.nextBefore != null) item {
             SettingRow("更早结果", click = { jobs.launch { fetch(remote.nextBefore) } })
         }
-        if (remoteSearch && (!state.connected || remote.failed) && cached.nextBefore != null) item {
-            SettingRow(
-                title = "更早缓存",
-                click = if (cached.loading) null else ({ jobs.launch { fetchCached(cached.nextBefore) }; Unit }),
-            )
+        if (remoteSearch && (!state.connected || remote.failed) && !cached.loading) {
+            if (cached.failed) item {
+                val cachedFailureLabel =
+                    if (cached.failure == SearchFailure.Storage) "本机记录读取失败"
+                    else "本机记录加载失败"
+                SettingRow(
+                    title = cachedFailureLabel,
+                    value = "重试",
+                    click = { jobs.launch { fetchCached(cached.failedBefore) } },
+                )
+            } else if (cached.nextBefore != null) item {
+                SettingRow(
+                    title = "更早缓存",
+                    click = { jobs.launch { fetchCached(cached.nextBefore) } },
+                )
+            }
         }
         if (term.isNotEmpty() && friends.isEmpty() && people.isEmpty() && groups.isEmpty() &&
             sharedGroups.isEmpty() && visibleMatches.isEmpty() && cachedReady && remote.nextBefore == null &&

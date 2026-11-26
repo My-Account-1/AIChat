@@ -33,9 +33,7 @@ data class HumanContact(
     internal val historyAccess get() = HistoryAccess(state, generation = friendshipId).takeIf { visible }
 
     fun matchesName(term: String): Boolean =
-        displayName.contains(term, ignoreCase = true) ||
-            peer.nickname.contains(term, ignoreCase = true) ||
-            peer.username.contains(term, ignoreCase = true)
+        matchesSearchName(term, displayName, peer.nickname, peer.username)
 
     companion object {
         fun from(value: JSONObject) = HumanContact(

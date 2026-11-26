@@ -19,9 +19,7 @@ data class Friend(
         get() = remark.ifBlank { nickname }
 
     fun matchesName(term: String, groupName: String = ""): Boolean =
-        displayName.contains(term, ignoreCase = true) ||
-            nickname.contains(term, ignoreCase = true) ||
-            groupName.contains(term, ignoreCase = true)
+        matchesSearchName(term, displayName, nickname, groupName)
 
     val avatar: String?
         get() = if (config.isNull("avatar")) null else config.getString("avatar")
@@ -198,7 +196,7 @@ data class ReferencePreview(val senderId: String, val senderName: String, val te
 
         fun from(message: ChatMessage) = ReferencePreview(
             message.senderId, message.senderName,
-            message.text.ifBlank { message.links.asset?.preview.orEmpty() }.take(160),
+            message.text.ifBlank { message.links.asset?.preview.orEmpty() }.limitText(160),
         )
     }
 }

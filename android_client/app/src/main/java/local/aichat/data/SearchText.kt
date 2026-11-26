@@ -9,6 +9,11 @@ import java.text.Normalizer
 internal fun String.searchFold(): String =
     UCharacter.foldCase(Normalizer.normalize(this, Normalizer.Form.NFKC), true)
 
+internal fun matchesSearchName(query: String, vararg names: String): Boolean {
+    val term = query.searchFold()
+    return names.any { term in it.searchFold() }
+}
+
 internal fun ChatMessage.matchesText(term: String): Boolean =
     term in text.searchFold() || links.asset?.name?.searchFold()?.contains(term) == true
 

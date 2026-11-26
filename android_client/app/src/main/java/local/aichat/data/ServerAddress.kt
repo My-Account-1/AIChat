@@ -11,13 +11,15 @@ internal fun serverAddress(input: String): String {
     } catch (error: URISyntaxException) {
         throw IllegalArgumentException("请输入完整的服务器地址", error)
     }
+    val scheme = uri.scheme?.lowercase()
     val host = uri.host
     require(
-        uri.scheme in listOf("http", "https") && host != null &&
-            uri.userInfo == null && uri.query == null && uri.fragment == null,
+        (scheme == "http" || scheme == "https") && host != null &&
+            uri.userInfo == null && uri.query == null && uri.fragment == null &&
+            (uri.port == -1 || uri.port in 1..65535),
     ) { "请输入完整的服务器地址" }
-    require(uri.scheme == "https" || localAddress(host)) { "公网连接请使用 HTTPS" }
-    return address
+    require(scheme == "https" || localAddress(host)) { "公网连接请使用 HTTPS" }
+    return scheme + address.substring(address.indexOf(':'))
 }
 
 private fun localAddress(host: String): Boolean {
