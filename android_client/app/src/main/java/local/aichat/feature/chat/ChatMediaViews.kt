@@ -3,6 +3,7 @@ package local.aichat.feature.chat
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.media.MediaPlayer
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -37,8 +38,13 @@ import local.aichat.app.LocalPageMedia
 import local.aichat.app.imageAssets
 import local.aichat.data.AccountScope
 import local.aichat.data.ApiException
+import local.aichat.data.DeviceCredentialLost
 import local.aichat.data.MediaAsset
+import local.aichat.data.SessionChanged
 import local.aichat.ui.AssetImage
+
+private fun IOException.isRootSessionFailure(): Boolean =
+    this is SessionChanged || this is DeviceCredentialLost || (this is ApiException && status == 401)
 
 /** 每个会话只保留一条正在播放的录音。 */
 internal class VoicePlayback(private val scope: CoroutineScope) {
@@ -47,48 +53,100 @@ internal class VoicePlayback(private val scope: CoroutineScope) {
 
     private var player: MediaPlayer? = null
     private var download: Job? = null
+    private var token: Long = 0L
 
-    fun toggle(id: String, load: suspend () -> File, failed: () -> Unit) {
+    fun toggle(
+        id: String,
+        load: suspend () -> File,
+        canPlay: () -> Boolean = { true },
+        failed: () -> Unit,
+    ) {
         val wasActive = active == id
         stop()
-        if (wasActive) return
+        if (wasActive || !canPlay()) return
+        val requestToken = ++token
         active = id
         download = scope.launch {
             try {
-                open(load(), failed)
-            } catch (_: IOException) {
+                val file = load()
                 currentCoroutineContext().ensureActive()
+                if (token != requestToken || !canPlay()) {
+                    if (token == requestToken) stop()
+                    return@launch
+                }
+                open(file = file, requestToken = requestToken, canPlay = canPlay, failed = failed)
+            } catch (error: IOException) {
+                currentCoroutineContext().ensureActive()
+                if (token != requestToken) return@launch
                 stop()
-                failed()
+                if (canPlay() && !error.isRootSessionFailure()) failed()
             }
         }
     }
 
-    private fun open(file: File, failed: () -> Unit) {
+    private fun open(
+        file: File,
+        requestToken: Long,
+        canPlay: () -> Boolean,
+        failed: () -> Unit,
+    ) {
+        if (token != requestToken || !canPlay()) {
+            if (token == requestToken) stop()
+            return
+        }
         val next = MediaPlayer()
         player = next
         try {
             next.setDataSource(file.path)
-            next.setOnPreparedListener { if (player === it) it.start() }
-            next.setOnCompletionListener { if (player === it) stop() }
-            next.setOnErrorListener { source, _, _ ->
-                if (player === source) {
+            next.setOnPreparedListener { source ->
+                if (player !== source || token != requestToken) return@setOnPreparedListener
+                if (!canPlay()) {
                     stop()
-                    failed()
+                    return@setOnPreparedListener
+                }
+                try {
+                    source.start()
+                } catch (_: IllegalStateException) {
+                    if (player === source && token == requestToken) {
+                        stop()
+                        if (canPlay()) failed()
+                    }
+                }
+            }
+            next.setOnCompletionListener { source ->
+                if (player === source && token == requestToken) stop()
+            }
+            next.setOnErrorListener { source, _, _ ->
+                if (player === source && token == requestToken) {
+                    stop()
+                    if (canPlay()) failed()
                 }
                 true
             }
             next.prepareAsync()
         } catch (_: IOException) {
-            stop()
-            failed()
+            if (player === next && token == requestToken) {
+                stop()
+                if (canPlay()) failed()
+            }
+        } catch (_: IllegalStateException) {
+            if (player === next && token == requestToken) {
+                stop()
+                if (canPlay()) failed()
+            }
         }
     }
 
     fun stop() {
+        token++
         download?.cancel()
         download = null
-        player?.release()
+        player?.let { current ->
+            current.setOnPreparedListener(null)
+            current.setOnCompletionListener(null)
+            current.setOnErrorListener(null)
+            current.release()
+        }
         player = null
         active = null
     }
@@ -98,7 +156,11 @@ internal class VoicePlayback(private val scope: CoroutineScope) {
 internal fun rememberVoicePlayback(): VoicePlayback {
     val scope = rememberCoroutineScope()
     val playback = remember(scope) { VoicePlayback(scope) }
+    val account = LocalPageMedia.current.account
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(account, playback) {
+        onDispose { playback.stop() }
+    }
     DisposableEffect(lifecycle, playback) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) playback.stop()
@@ -134,10 +196,20 @@ internal fun ChatAttachment(
         }
         "file" -> FileMessage(asset, model, account)
         "voice" -> {
+            val lifecycle = LocalLifecycleOwner.current.lifecycle
+            val latestAccount by rememberUpdatedState(account)
             val playing = playback.active == messageId
             Row(
                 Modifier.widthIn(min = (72 + (asset.durationMs / 1000).coerceIn(0L, 26L) * 4).toInt().dp).heightIn(min = 40.dp).clickable {
-                    playback.toggle(messageId, load = { model.assetFile(account = account, asset = asset) }) {
+                    playback.toggle(
+                        id = messageId,
+                        load = { model.assetFile(account = account, asset = asset) },
+                        canPlay = {
+                            latestAccount === account &&
+                                model.isCurrentAccount(account) &&
+                                lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                        },
+                    ) {
                         model.showError("无法播放语音")
                     }
                 },
@@ -165,11 +237,34 @@ internal fun ChatAttachment(
     }
 }
 
+/** 使用明确的服务端类型，通用类型交由 FileProvider 根据实际文件判断。 */
+internal fun attachmentViewIntent(uri: Uri, mime: String): Intent {
+    val explicitType = mime.trim().takeUnless {
+        it.isEmpty() || '*' in it || it.equals("application/octet-stream", ignoreCase = true)
+    }
+    return Intent(Intent.ACTION_VIEW)
+        .setDataAndType(uri, explicitType)
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+}
+
 @Composable
 private fun FileMessage(asset: MediaAsset, model: AppViewModel, account: AccountScope) {
     val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
-    var opening by remember(asset.id) { mutableStateOf(false) }
+    val latestAccount by rememberUpdatedState(account)
+    val latestAssetId by rememberUpdatedState(asset.id)
+    var opening by remember { mutableStateOf(false) }
+    var requestToken by remember { mutableLongStateOf(0L) }
+    var openingJob by remember { mutableStateOf<Job?>(null) }
+    DisposableEffect(account, asset.id) {
+        onDispose {
+            requestToken++
+            openingJob?.cancel()
+            openingJob = null
+            opening = false
+        }
+    }
     val fileType = when (asset.name.substringAfterLast('.', "").lowercase()) {
         "doc", "docx" -> "DOC"
         "xls", "xlsx", "csv" -> "表格"
@@ -181,27 +276,39 @@ private fun FileMessage(asset: MediaAsset, model: AppViewModel, account: Account
     }
     Row(
         Modifier.widthIn(max = 236.dp).heightIn(min = 52.dp).clickable(enabled = !opening) {
+            val token = ++requestToken
             opening = true
-            scope.launch {
+            fun isCurrentRequest(): Boolean =
+                token == requestToken &&
+                    latestAccount === account &&
+                    latestAssetId == asset.id &&
+                    model.isCurrentAccount(account) &&
+                    lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            openingJob = scope.launch {
                 try {
                     val file = model.assetFile(account = account, asset = asset)
+                    currentCoroutineContext().ensureActive()
+                    if (!isCurrentRequest()) return@launch
                     val uri = FileProvider.getUriForFile(
                         context,
                         "${context.packageName}.attachments",
                         file,
                         asset.name,
                     )
-                    context.startActivity(
-                        Intent(Intent.ACTION_VIEW)
-                            .setDataAndType(uri, asset.mime)
-                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    )
+                    if (!isCurrentRequest()) return@launch
+                    context.startActivity(attachmentViewIntent(uri = uri, mime = asset.mime))
                 } catch (_: ActivityNotFoundException) {
-                    model.showError("没有可打开此文件的应用")
-                } catch (_: IOException) {
-                    model.showError("文件加载失败")
+                    if (isCurrentRequest()) model.showError("没有可打开此文件的应用")
+                } catch (error: IOException) {
+                    currentCoroutineContext().ensureActive()
+                    if (isCurrentRequest() && !error.isRootSessionFailure()) {
+                        model.showError("文件加载失败")
+                    }
                 } finally {
-                    opening = false
+                    if (token == requestToken) {
+                        openingJob = null
+                        opening = false
+                    }
                 }
             }
         },

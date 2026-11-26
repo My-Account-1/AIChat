@@ -1,5 +1,6 @@
 package local.aichat.ui
 
+import android.database.sqlite.SQLiteException
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
@@ -21,6 +22,8 @@ internal fun sharedAvatarData(
                     value = model.sharedAvatar(account = account, groupId = groupId, avatarId = avatarId)
                 } catch (_: IOException) {
                     // 保留空头像，重连后重新加载。
+                } catch (_: SQLiteException) {
+                    // 本地缓存存储异常时仅该头像保留占位图。
                 }
             }
         }.value

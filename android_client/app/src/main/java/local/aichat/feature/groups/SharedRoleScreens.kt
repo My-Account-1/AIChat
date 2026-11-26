@@ -144,10 +144,14 @@ internal fun SharedRolePage(
         title = { Text("群昵称") },
         text = { Field(nickname, { nickname = it.take(64) }, "群昵称", enabled = !state.busy) },
         confirmButton = {
-            TextButton(onClick = {
-                editNickname = false
-                model.editSharedRole(group, member, "nickname", nickname.trim())
-            }) { Text("保存") }
+            TextButton(
+                enabled = !state.busy,
+                onClick = {
+                    if (model.state.value.busy) return@TextButton
+                    editNickname = false
+                    model.editSharedRole(group, member, "nickname", nickname.trim())
+                },
+            ) { Text("保存") }
         },
         dismissButton = { TextButton(onClick = { editNickname = false }) { Text("取消") } },
     )
@@ -156,10 +160,14 @@ internal fun SharedRolePage(
         title = { Text("移出群聊") },
         text = { Text("将${display}移出群聊？") },
         confirmButton = {
-            TextButton(onClick = {
-                confirm = false
-                model.editSharedRole(group, member, "remove", true)
-            }) { Text("移出", color = MaterialTheme.colorScheme.error) }
+            TextButton(
+                enabled = !state.busy,
+                onClick = {
+                    if (model.state.value.busy) return@TextButton
+                    confirm = false
+                    model.editSharedRole(group, member, "remove", true)
+                },
+            ) { Text("移出", color = MaterialTheme.colorScheme.error) }
         },
         dismissButton = { TextButton(onClick = { confirm = false }) { Text("取消") } },
     )
