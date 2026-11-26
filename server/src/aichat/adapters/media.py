@@ -3,6 +3,7 @@
 import struct
 from pathlib import Path
 from sys import float_info
+from typing import BinaryIO
 
 import httpx
 
@@ -12,6 +13,14 @@ from aichat.config import ModelService, SpeechService
 
 class MediaFailure(Exception):
     """供应商未返回可用的媒体结果。"""
+
+
+def _open_media(*, path: Path, message: str) -> BinaryIO:
+    """将本地媒体打开失败转为 MediaFailure，沿用现有失败结算。"""
+    try:
+        return path.open(mode = 'rb')
+    except OSError as error:
+        raise MediaFailure(message) from error
 
 
 def normalize_wav(*, wav: bytes) -> bytes:
@@ -39,7 +48,7 @@ class MediaGateway:
 
     async def transcribe(self, *, service: SpeechService, path: Path, key: BoundKey) -> dict:
         deepseek = service.protocol == 'deepseek'
-        with path.open(mode = 'rb') as audio:
+        with _open_media(path = path, message = '无法读取本地语音文件') as audio:
             response = await self.client.post(
                 url = service.base_url.rstrip('/')
                 + ('/v1/tools/asr' if deepseek else '/audio/transcriptions'),
@@ -82,7 +91,7 @@ class MediaGateway:
     async def upload_document(
         self, *, model: ModelService, path: Path, name: str, mime: str, purpose: str, key: BoundKey
     ) -> dict:
-        with path.open(mode = 'rb') as document:
+        with _open_media(path = path, message = '无法读取本地文件') as document:
             response = await self.client.post(
                 url = model.base_url.rstrip('/') + '/files',
                 headers = key.headers(),

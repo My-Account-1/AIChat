@@ -12,6 +12,7 @@ from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import httpx
 from PIL import Image, ImageOps
@@ -24,7 +25,7 @@ from aichat.adapters.request_scope import ReplyScopeChanged, admit_call, check_r
 from aichat.config import PLAIN_FORMATS, ModelService, Settings
 from aichat.modules.accounts import AccountError
 from aichat.modules.chat.access import message_delivery
-from aichat.modules.media.assets import Assets, sticker_event
+from aichat.modules.media.assets import Assets, attached, sticker_event
 from aichat.modules.memory.text import HAN, terms
 from aichat.modules.sync import emit
 from aichat.storage.media import Asset, IndexDirty, MediaCall, MediaNote, MessageAsset
@@ -83,6 +84,7 @@ class MediaProcessor:
         self.stt = {service.id: service for service in self.options.speech_to_text}
         self.tts = {service.id: service for service in self.options.text_to_speech}
         self.locks = [asyncio.Lock() for _ in range(32)]
+        self._document_locks: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
 
     @asynccontextmanager
     async def usage(
@@ -116,14 +118,13 @@ class MediaProcessor:
         try:
             yield result
         except asyncio.CancelledError:
-            if operation == 'tts':
-                try:
-                    with self.database.session(write = True) as session:
-                        session.execute(statement = update(MediaCall)
-                            .where(MediaCall.id == call_id, MediaCall.status == 'calling')
-                            .values(status = 'uncertain'))
-                except Exception:
-                    logger.exception('取消合成后未能更新调用账本 %s', call_id)
+            try:
+                with self.database.session(write = True) as session:
+                    session.execute(statement = update(MediaCall)
+                        .where(MediaCall.id == call_id, MediaCall.status == 'calling')
+                        .values(status = 'uncertain'))
+            except Exception:
+                logger.exception('取消媒体调用后未能更新调用账本 %s', call_id)
             raise
         except PROVIDER_ERRORS as error:
             with self.database.session(write = True) as session:
@@ -177,11 +178,21 @@ class MediaProcessor:
                     entity_id = row.id, payload = {},
                 )
 
-    def note(self, *, asset_id: str, source: str, status: str, text: str = '') -> None:
+    def note(
+        self,
+        *,
+        asset_id: str,
+        source: str,
+        status: str,
+        text: str = '',
+        preserve_ready: bool = False,
+    ) -> None:
         with self.database.session(write = True) as session:
             check_reply_scope(session = session)
             existing = session.get(entity = MediaNote, ident = (asset_id, source))
-            if existing is not None and (existing.status, existing.text) == (status, text):
+            if existing is not None and (
+                (preserve_ready and existing.status == 'ready') or (existing.status, existing.text) == (status, text)
+            ):
                 return
             session.merge(
                 instance = MediaNote(
@@ -265,11 +276,11 @@ class MediaProcessor:
                     if isinstance(error, CredentialFailure):
                         raise
                     return '[语音：识别失败]'
-            except ReplyScopeChanged:
+            except (ReplyScopeChanged, asyncio.CancelledError):
                 try:
                     self._finish_abandoned_transcript(asset_id = asset['id'], source = source)
                 except Exception:
-                    logger.exception('转写回合失效后未能更新附件状态 %s', asset['id'])
+                    logger.exception('转写中断后未能更新附件状态 %s', asset['id'])
                 raise
 
     async def release(self, *, model: ModelService, file_id: str, key: BoundKey) -> None:
@@ -277,6 +288,21 @@ class MediaProcessor:
             await self.gateway.release_document(model = model, file_id = file_id, key = key)
         except PROVIDER_ERRORS:
             logger.warning('供应商文件回收未完成 %s', file_id)
+
+    def _finish_abandoned_document(self, *, asset_id: str, source: str) -> None:
+        """在同来源的上传锁内结束本次处理，并同步实际展示的状态。"""
+        with self.database.session(write = True) as session:
+            note = session.get(entity = MediaNote, ident = (asset_id, source))
+            if note is None or note.status != 'processing':
+                return
+            message_id = session.scalar(statement = select(MessageAsset.message_id)
+                .where(MessageAsset.asset_id == asset_id).limit(1))
+            visible = message_id is not None and attached(
+                session = session, message_ids = [message_id],
+            )[message_id].get('media_source') == source
+            note.status = 'failed'
+            if visible:
+                self._changed(session = session, asset_id = asset_id, index = False)
 
     async def document(
         self,
@@ -287,6 +313,7 @@ class MediaProcessor:
         model: ModelService,
         stack: AsyncExitStack,
     ) -> list[dict]:
+        """同来源串行提交解析状态，文件引用的后续使用由准备回合管理。"""
         purpose = (
             'user_data'
             if Path(asset['name']).suffix.casefold() in PLAIN_FORMATS
@@ -294,52 +321,66 @@ class MediaProcessor:
         )
         price = self.options.document_price_per_page
         source = 'files:' + model.id
-        key = self.credentials.bind(account_id = account_id, group = model.api_key_env)
-        self.note(asset_id = asset['id'], source = source, status = 'processing')
-        try:
-            async with self.usage(
-                account_id = account_id,
-                task_id = task_id,
-                asset_id = asset['id'],
-                operation = 'file',
-                supplier = model.id,
-                key = key,
-                price = {
-                    'currency': model.price.currency,
-                    'version': model.price.version,
-                    'per_page': None if price is None else str(price),
-                },
-            ) as call:
-                data = await self.gateway.upload_document(
-                    model = model,
-                    path = self.assets.path(asset_id = asset['id']),
-                    name = asset['name'],
-                    mime = asset['mime'],
-                    purpose = purpose,
-                    key = key,
-                )
-                stack.push_async_callback(self.release, model = model, file_id = data['id'], key = key)
-                pages = data.get('page_count')
-                call['usage'] = {
-                    'bytes': asset['size'],
-                    'pages': pages,
-                    'purpose': purpose,
-                    'file_id': data['id'],
-                }
-                call['cost'] = (
-                    Decimal(0)
-                    if purpose == 'user_data'
-                    else price * pages
-                    if price is not None and isinstance(pages, int)
-                    else None
-                )
-            self.note(asset_id = asset['id'], source = source, status = 'ready')
-            return [{'type': 'file', 'file_id': data['id']}]
-        except PROVIDER_ERRORS as error:
-            self.note(asset_id = asset['id'], source = source, status = 'failed')
-            if isinstance(error, CredentialFailure):
+        asset_id = asset['id']
+
+        def record(status: str) -> None:
+            self.note(asset_id = asset_id, source = source, status = status, preserve_ready = True)
+
+        lock = self._document_locks.setdefault((asset_id, source), asyncio.Lock())
+        async with lock:
+            key = self.credentials.bind(account_id = account_id, group = model.api_key_env)
+            record('processing')
+            try:
+                try:
+                    async with self.usage(
+                        account_id = account_id,
+                        task_id = task_id,
+                        asset_id = asset_id,
+                        operation = 'file',
+                        supplier = model.id,
+                        key = key,
+                        price = {
+                            'currency': model.price.currency,
+                            'version': model.price.version,
+                            'per_page': None if price is None else str(price),
+                        },
+                    ) as call:
+                        data = await self.gateway.upload_document(
+                            model = model,
+                            path = self.assets.path(asset_id = asset_id),
+                            name = asset['name'],
+                            mime = asset['mime'],
+                            purpose = purpose,
+                            key = key,
+                        )
+                        stack.push_async_callback(self.release, model = model, file_id = data['id'], key = key)
+                        pages = data.get('page_count')
+                        call['usage'] = {
+                            'bytes': asset['size'],
+                            'pages': pages,
+                            'purpose': purpose,
+                            'file_id': data['id'],
+                        }
+                        call['cost'] = (
+                            Decimal(0)
+                            if purpose == 'user_data'
+                            else price * pages
+                            if price is not None and isinstance(pages, int)
+                            else None
+                        )
+                    record('ready')
+                    return [{'type': 'file', 'file_id': data['id']}]
+                except PROVIDER_ERRORS as error:
+                    record('failed')
+                    if isinstance(error, CredentialFailure):
+                        raise
+                    return [text_block(f'[文件：{asset["name"]}，解析失败]')]
+            except (ReplyScopeChanged, asyncio.CancelledError):
+                try:
+                    self._finish_abandoned_document(asset_id = asset_id, source = source)
+                except Exception:
+                    logger.exception('文件解析中断后未能更新附件状态 %s', asset_id)
                 raise
-            return [text_block(f'[文件：{asset["name"]}，解析失败]')]
 
     @asynccontextmanager
     async def history(

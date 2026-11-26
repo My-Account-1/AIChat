@@ -1,10 +1,13 @@
 """Chat Completions 协议与供应商用量记录。"""
 
+import asyncio
+import logging
 from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import uuid4
 
 import httpx
+from sqlalchemy import update
 
 from aichat.adapters.credentials import CredentialFailure, Credentials, check_response
 from aichat.config import ModelService
@@ -12,6 +15,8 @@ from aichat.adapters.request_scope import admit_call
 from aichat.storage.database import Database
 from aichat.storage.media import MediaCall
 from aichat.storage.tables import ModelCall
+
+logger = logging.getLogger(__name__)
 
 
 class ModelFailure(Exception):
@@ -44,16 +49,23 @@ def _counter(value: object) -> int:
     return value
 
 
+def _optional_counter(value: object) -> int:
+    return 0 if value is None else _counter(value)
+
+
 def estimate_cost(*, model: ModelService, usage: dict) -> Decimal:
     """使用计费次数，不把搜索结果块数当作搜索费用。"""
     details = usage.get('prompt_tokens_details')
     if details is None:
         details = {}
-    cached = _counter(usage.get('prompt_cache_hit_tokens', details.get('cached_tokens', 0)))
-    if 'prompt_cache_miss_tokens' in usage:
-        if 'prompt_cache_hit_tokens' not in usage and 'cached_tokens' not in details and 'prompt_tokens' not in usage:
+    hit = usage.get('prompt_cache_hit_tokens')
+    nested_cached = details.get('cached_tokens')
+    cached = _optional_counter(hit if hit is not None else nested_cached)
+    miss = usage.get('prompt_cache_miss_tokens')
+    if miss is not None:
+        if hit is None and nested_cached is None and 'prompt_tokens' not in usage:
             raise ValueError('供应商未返回完整输入用量')
-        missed = _counter(usage['prompt_cache_miss_tokens'])
+        missed = _counter(miss)
         if 'prompt_tokens' in usage and _counter(usage['prompt_tokens']) != missed + cached:
             raise ValueError('供应商输入用量不一致')
     else:
@@ -68,9 +80,12 @@ def estimate_cost(*, model: ModelService, usage: dict) -> Decimal:
         Decimal(missed) * model.price.input_per_million / 1000000
         + Decimal(cached) * model.price.cached_input_per_million / 1000000
         + Decimal(output) * model.price.output_per_million / 1000000
-        + Decimal(_counter(tools.get('tool_search', 0)) + _counter(tools.get('tool_image_search', 0)))
+        + Decimal(
+            _optional_counter(tools.get('tool_search'))
+            + _optional_counter(tools.get('tool_image_search'))
+        )
         * model.price.search_per_request
-        + Decimal(_counter(tools.get('tool_fetch', 0))) * model.price.fetch_per_request
+        + Decimal(_optional_counter(tools.get('tool_fetch'))) * model.price.fetch_per_request
     )
 
 
@@ -181,6 +196,18 @@ class CompletionGateway:
             payload = response.json()
             if not isinstance(payload, dict):
                 raise ValueError('模型响应需要 JSON 对象')
+        except asyncio.CancelledError:
+            table = type(record)
+            try:
+                with self.database.session(write = True) as session:
+                    session.execute(
+                        statement = update(table)
+                        .where(table.id == call_id, table.status == 'calling')
+                        .values(status = 'uncertain'),
+                    )
+            except Exception:
+                logger.exception('取消模型调用后未能更新调用账本 %s', call_id)
+            raise
         except (httpx.HTTPError, ValueError, CredentialFailure) as error:
             with self.database.session(write = True) as session:
                 call = session.get(entity = type(record), ident = call_id)
