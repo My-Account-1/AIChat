@@ -32,19 +32,14 @@ _SIGNATURE_VERSION = 'conversation-v1'
 
 
 def _signature_parts(signature: str) -> tuple[list[int], list[str | int] | None] | None:
-    """解出当前索引和开发候选 v5 共有的切分与编码配置。"""
+    """读取当前签名的切分与编码配置，供启动时决定索引重建范围。"""
     try:
         value = json.loads(s = signature)
     except (ValueError, RecursionError):
         return None
-    if not isinstance(value, list):
+    if not isinstance(value, list) or len(value) != 3 or value[0] != _SIGNATURE_VERSION:
         return None
-    if len(value) == 3 and value[0] == _SIGNATURE_VERSION:
-        _, lexical, embedding = value
-    elif len(value) == 5 and value[0] == 'conversation-v5':
-        lexical, embedding = value[1:4], value[4]
-    else:
-        return None
+    _, lexical, embedding = value
     if not isinstance(lexical, list) or len(lexical) != 3 or any(type(part) is not int for part in lexical):
         return None
     if embedding is not None and (

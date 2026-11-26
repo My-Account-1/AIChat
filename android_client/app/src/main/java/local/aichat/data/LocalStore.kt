@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.SharedPreferences
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteException
 import android.database.sqlite.SQLiteOpenHelper
 import java.io.IOException
 import java.util.UUID
@@ -14,6 +15,7 @@ import org.json.JSONObject
 
 private const val SchemaVersion = 1
 private const val MomentPublicationKind = "local_moment_publication"
+private const val LatestMomentPublicationId = "latest"
 private const val MomentAttemptKind = "local_moment_attempt"
 private const val ActiveMomentAttemptId = "active"
 
@@ -83,10 +85,9 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        for (table in listOf("sessions", "accounts", "entities", "drafts", "outbox")) db
-            .execSQL("DROP TABLE IF EXISTS $table")
-        onCreate(db)
-        clearActive()
+        throw SQLiteException(
+            "本机数据库结构号为 $oldVersion，当前版本要求 $newVersion。请清除应用数据后重新登录",
+        )
     }
 
     fun session(serverId: String, accountId: String? = null): Session? {
@@ -182,10 +183,6 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         val server = current.activeServer ?: return null
         val account = current.activeAccount ?: return null
         return session(server, account)
-    }
-
-    fun clearActive() {
-        updatePointer { it.copy(activeServer = null, activeAccount = null) }
     }
 
     companion object {
@@ -355,19 +352,23 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         ).use { row -> if (row.moveToFirst()) row.getString(0)?.let(::JSONObject) else null }
 
     internal fun momentPublication(session: Session, postId: String? = null): MomentPublication? =
-        entity(session, MomentPublicationKind, postId ?: "latest")?.let { value ->
+        entity(session, MomentPublicationKind, postId ?: LatestMomentPublicationId)?.let { value ->
             MomentPublication(value.getString("post_id"), value.optionalString("draft_id"))
         }
 
     internal fun isMomentPublished(session: Session, postId: String): Boolean =
-        entity(session, MomentPublicationKind, postId) != null ||
-            momentPublication(session)?.postId == postId
+        entity(session, MomentPublicationKind, postId) != null
 
     internal fun isMomentDraftConsumed(session: Session, draftId: String): Boolean =
         readableDatabase.rawQuery(
             """SELECT payload FROM entities
-               WHERE server_id = ? AND account_id = ? AND kind = ?""",
-            arrayOf(session.serverId, session.accountId, MomentPublicationKind),
+               WHERE server_id = ? AND account_id = ? AND kind = ? AND id != ?""",
+            arrayOf(
+                session.serverId,
+                session.accountId,
+                MomentPublicationKind,
+                LatestMomentPublicationId,
+            ),
         ).use { rows ->
             while (rows.moveToNext()) {
                 val payload = rows.getString(0)?.let(::JSONObject) ?: continue
@@ -476,7 +477,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         }
     }
 
-    /** 回执与草稿消费一同落盘，并随本机编辑状态跨越快照重建。 */
+    /** 按帖子记录回执与草稿消费，最近确认供编辑器恢复使用。 */
     internal fun confirmMomentPublication(
         session: Session,
         receipt: JSONObject,
@@ -485,9 +486,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
     ) {
         readProjection {
             val postId = receipt.getString("id")
-            val draftId = sourceDraftId
-                ?: momentPublication(session, postId)?.consumedDraftId
-                ?: momentPublication(session)?.takeIf { it.postId == postId }?.consumedDraftId
+            val draftId = sourceDraftId ?: momentPublication(session, postId)?.consumedDraftId
             val marker = JSONObject()
                 .put("post_id", postId)
                 .put("draft_id", draftId ?: JSONObject.NULL)
@@ -495,7 +494,12 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             saveEntity(session = session, kind = MomentPublicationKind, id = postId, value = marker)
             val latest = momentPublication(session)
             if (advanceLatest || latest == null || latest.postId == postId) {
-                saveEntity(session = session, kind = MomentPublicationKind, id = "latest", value = marker)
+                saveEntity(
+                    session = session,
+                    kind = MomentPublicationKind,
+                    id = LatestMomentPublicationId,
+                    value = marker,
+                )
             }
             deleteEntity(session = session, kind = MomentAttemptKind, id = postId)
             deleteActiveAttemptIfMatches(session = session, postId = postId)
@@ -516,15 +520,18 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                 return false
             }
             val latest = momentPublication(session)
-            val draftId = sourceDraftId
-                ?: momentPublication(session, postId)?.consumedDraftId
-                ?: latest?.takeIf { it.postId == postId }?.consumedDraftId
+            val draftId = sourceDraftId ?: momentPublication(session, postId)?.consumedDraftId
             val marker = JSONObject()
                 .put("post_id", postId)
                 .put("draft_id", draftId ?: JSONObject.NULL)
             saveEntity(session = session, kind = MomentPublicationKind, id = postId, value = marker)
             if (latest == null || latest.postId == postId) {
-                saveEntity(session = session, kind = MomentPublicationKind, id = "latest", value = marker)
+                saveEntity(
+                    session = session,
+                    kind = MomentPublicationKind,
+                    id = LatestMomentPublicationId,
+                    value = marker,
+                )
             }
             deleteEntity(session = session, kind = MomentAttemptKind, id = postId)
             deleteActiveAttemptIfMatches(session = session, postId = postId)
