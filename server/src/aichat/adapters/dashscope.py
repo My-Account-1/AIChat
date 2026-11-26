@@ -41,7 +41,7 @@ class DashScope:
     @property
     def vector_space(self) -> str:
         """同一编码空间由地址、模型及返回维度共同确定。"""
-        return f'{self.config.base_url}:{self.config.embedding_model}:{self.config.dimension}'
+        return self.config.vector_space
 
     async def _request[T](
         self,

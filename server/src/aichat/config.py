@@ -1,5 +1,6 @@
 """部署路径与可公开服务目录。"""
 
+import json
 import os
 import tomllib
 from decimal import Decimal
@@ -212,6 +213,20 @@ class SemanticSearch(BaseModel):
     price_version: str = 'configured'
     embedding_per_million: Decimal = Field(default = Decimal('0'), ge = 0)
     rerank_per_million: Decimal = Field(default = Decimal('0'), ge = 0)
+
+    @property
+    def embedding_signature(self) -> list[str | int]:
+        """编码地址、模型与维度共同定义向量空间。"""
+        return [self.base_url, self.embedding_model, self.dimension]
+
+    @property
+    def vector_space(self) -> str:
+        """向量空间采用无歧义 JSON 序列标识。"""
+        return json.dumps(
+            obj = self.embedding_signature,
+            ensure_ascii = False,
+            separators = (',', ':'),
+        )
 
 
 class MemoryOptions(BaseModel):

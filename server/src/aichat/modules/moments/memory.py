@@ -169,11 +169,21 @@ class MomentMemory:
                     .limit(self.options.candidates)))
             semantic = []
             if vector is not None:
-                distance = func.vec_distance_cosine(MomentIndex.vector, bindparam('vector', value = vector))
-                semantic = list(session.scalars(statement = base.where(
-                    MomentIndex.vector_space == self.semantic.vector_space,
-                    distance <= 1 - self.options.semantic_min_similarity,
-                ).order_by(distance, MomentRecord.seq.desc()).limit(self.options.candidates)))
+                distance = func.vec_distance_cosine(
+                    MomentIndex.vector,
+                    bindparam('vector', value = vector),
+                )
+                semantic = list(
+                    session.scalars(
+                        statement = base.where(
+                            MomentIndex.vector.is_not(None),
+                            MomentIndex.vector_space == self.semantic.vector_space,
+                            distance <= 1 - self.options.semantic_min_similarity,
+                        )
+                        .order_by(distance, MomentRecord.seq.desc())
+                        .limit(self.options.candidates)
+                    )
+                )
             fused = {}
             found = {}
             lexical_ids = {row.id for row in lexical}
@@ -247,20 +257,39 @@ class MomentMemory:
                     params = {'id': row.seq, 'tokens': ' '.join(terms(value))})
             return bool(rows)
 
-    def _unencoded(self, *, limit: int, deferred: tuple[str, ...]):
+    def _unencoded(self, *, limit: int, deferred: tuple[str, ...]) -> list[tuple[int, str, str]]:
         with self.database.session() as session:
-            return list(session.execute(statement = select(MomentIndex.seq, MomentIndex.body, MomentRecord.account_id)
-                .join(MomentRecord, MomentRecord.seq == MomentIndex.seq)
-                .where(
-                    or_(MomentIndex.vector_space.is_(None), MomentIndex.vector_space != self.semantic.vector_space),
-                    MomentRecord.account_id.not_in(deferred),
+            return list(
+                session.execute(
+                    statement = select(MomentIndex.seq, MomentIndex.body, MomentRecord.account_id)
+                    .join(MomentRecord, MomentRecord.seq == MomentIndex.seq)
+                    .where(
+                        or_(
+                            MomentIndex.vector.is_(None),
+                            MomentIndex.vector_space.is_distinct_from(self.semantic.vector_space),
+                        ),
+                        MomentRecord.account_id.not_in(deferred),
+                    )
+                    .order_by(MomentIndex.seq)
+                    .limit(limit)
                 )
-                .order_by(MomentIndex.seq).limit(limit)))
+            )
 
-    def _save_vectors(self, *, batch, vectors):
+    def _batch_current(self, *, session: Session, batch: list[tuple[int, str]]) -> bool:
+        keys = [seq for seq, _ in batch]
+        current = dict(
+            session.execute(
+                statement = select(MomentIndex.seq, MomentIndex.body).where(MomentIndex.seq.in_(keys))
+            ).tuples().all()
+        )
+        return current == dict(batch)
+
+    def _save_vectors(self, *, batch: list[tuple[int, str]], vectors: list[bytes]) -> None:
         with self.database.session(write = True) as session:
-            for item, vector in zip(batch, vectors, strict = True):
-                row = session.get(entity = MomentIndex, ident = item[0])
+            for (seq, text_body), vector in zip(batch, vectors, strict = True):
+                row = session.get(entity = MomentIndex, ident = seq)
+                if row is None or row.body != text_body:
+                    continue
                 row.vector = vector
                 row.vector_space = self.semantic.vector_space
 
@@ -268,14 +297,19 @@ class MomentMemory:
         if self.semantic is None:
             return False
         entries = await asyncio.to_thread(
-            self._unencoded, limit = self.semantic.config.batch_size, deferred = self.encoding.deferred(),
+            self._unencoded,
+            limit = self.semantic.config.batch_size,
+            deferred = self.encoding.deferred(),
         )
         if not entries:
             return False
         account_id = entries[0][2]
-        batch = [item for item in entries if item[2] == account_id]
+        batch = [(item[0], item[1]) for item in entries if item[2] == account_id]
         vectors = await self.encoding.encode(
-            semantic = self.semantic, account_id = account_id, texts = [item[1] for item in batch],
+            semantic = self.semantic,
+            account_id = account_id,
+            texts = [text_body for _, text_body in batch],
+            current = lambda session: self._batch_current(session = session, batch = batch),
         )
         if vectors is not None:
             await asyncio.to_thread(self._save_vectors, batch = batch, vectors = vectors)

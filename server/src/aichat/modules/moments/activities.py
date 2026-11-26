@@ -34,6 +34,7 @@ from aichat.storage.tables import OPEN_REPLY_STATES, Account, ReplyTask, Role
 
 logger = logging.getLogger(__name__)
 CLOCK_SETTINGS = {'browse': 'browse_moments', 'publish': 'publish_moments'}
+MAX_EVENT_RETRIES = 1
 
 
 class MomentAction(BaseModel):
@@ -333,17 +334,42 @@ class MomentActivity:
         task = session.get(entity = ReplyTask, ident = task_id)
         self._check_context(session = session, task = task, context = context)
 
+    def _requeue_event(
+        self,
+        *,
+        task: ReplyTask,
+        error: str,
+        now: float,
+        direct_only: bool,
+    ) -> bool:
+        """事件任务在重试上限内延迟重领，保留未处理的评论事件。"""
+        if (
+            task.status != 'preparing'
+            or task.activity_kind != 'event'
+            or task.generation >= MAX_EVENT_RETRIES
+            or (direct_only and task.autonomous)
+        ):
+            return False
+        task.generation += 1
+        task.activity_after = max(
+            task.activity_after,
+            now + self.options.moment_event_retry_seconds,
+        )
+        task.status = 'queued'
+        task.error = error
+        return True
+
     def _retry_direct_event(self, *, task_id: str, error: str) -> bool:
         """用户评论遇到供应商失败时保留待处理记录，稍后再领一次。"""
+        now = time.time()
         with self.database.session(write = True) as session:
             task = session.get(entity = ReplyTask, ident = task_id)
-            if task.status != 'preparing' or task.activity_kind != 'event' or task.autonomous or task.generation:
-                return False
-            task.generation += 1
-            task.activity_after = time.time() + self.options.moment_event_retry_seconds
-            task.status = 'queued'
-            task.error = error
-            return True
+            return self._requeue_event(
+                task = task,
+                error = error,
+                now = now,
+                direct_only = True,
+            )
 
     def _finish(
         self,
@@ -461,8 +487,14 @@ class MomentActivity:
         else:
             clock.due_at = now + self.schedule.interval(scene = clock.kind)
 
-    def _fail_unprepared(self, *, task_id: str, expected_generation: int | None = None) -> None:
-        """前置读取失败时释放当前运行占位，不将未读取的事件标为已处理。"""
+    def _fail_unprepared(
+        self,
+        *,
+        task_id: str,
+        expected_generation: int | None = None,
+        focus_ids: set[str] | None = None,
+    ) -> None:
+        """前置读取或异常清理遇范围变化时，事件任务按统一上限重试并在耗尽后结算本批事件。"""
         now = time.time()
         with self.database.session(write = True) as session:
             task = session.get(entity = ReplyTask, ident = task_id)
@@ -474,12 +506,51 @@ class MomentActivity:
             ):
                 return
             kind = task.activity_kind
-            if kind == 'event':
-                task.status = 'queued'
-                task.error = '内部执行失败'
-                task.activity_after = max(task.activity_after, now + self.options.moment_event_retry_seconds)
-                return
             role = session.get(entity = Role, ident = task.role_id)
+            if kind == 'event':
+                if self._requeue_event(
+                    task = task,
+                    error = '内部执行失败',
+                    now = now,
+                    direct_only = False,
+                ):
+                    return
+                if role is not None:
+                    if focus_ids is not None:
+                        settled_ids = focus_ids
+                    else:
+                        pending = self._pending(session = session, role = role)
+                        eligible_ids = pending.with_only_columns(MomentRecord.id)
+                        session.execute(
+                            statement = update(MomentEvent)
+                            .where(
+                                MomentEvent.role_id == role.id,
+                                MomentEvent.handled.is_(False),
+                                MomentEvent.comment_id.not_in(eligible_ids),
+                            )
+                            .values(handled = True)
+                        )
+                        settled_ids = set(
+                            session.scalars(
+                                statement = pending
+                                .where(MomentEvent.user_input.is_(not task.autonomous))
+                                .with_only_columns(MomentRecord.id)
+                                .order_by(MomentRecord.seq)
+                                .limit(self.options.moment_batch)
+                            )
+                        )
+                    if settled_ids:
+                        session.execute(
+                            statement = update(MomentEvent)
+                            .where(
+                                MomentEvent.role_id == role.id,
+                                MomentEvent.comment_id.in_(settled_ids),
+                            )
+                            .values(handled = True)
+                        )
+                task.status = 'failed'
+                task.error = '内部执行失败'
+                return
             if role is not None and kind in CLOCK_SETTINGS:
                 clock = self._clock(session = session, role = role, kind = kind, now = now)
                 self._plan_next(
@@ -594,17 +665,26 @@ class MomentActivity:
                     'content': await self._model_input(data = reply_input, context = context, model = reply_model),
                 },
             ]
-            for _ in range(2):
+            for attempt in range(2):
                 if not self._running(task_id = task.id):
                     return
                 answer = await self.gateway.complete(
-                    task_id = task.id, account_id = task.account_id, stage = 'moment_reply',
-                    model = reply_model, messages = messages, json_mode = True,
+                    task_id = task.id,
+                    account_id = task.account_id,
+                    stage = 'moment_reply',
+                    model = reply_model,
+                    messages = messages,
+                    json_mode = True,
                 )
+                messages.append(answer)
                 try:
                     decision = MomentDecision.model_validate_json(json_data = answer.get('content') or '')
                 except ValidationError:
-                    messages.append({'role': 'user', 'content': '请重新决定动作并提供有效的 JSON 和下一步。'})
+                    if attempt == 0:
+                        messages.append({
+                            'role': 'user',
+                            'content': '请重新决定动作并提供有效的 JSON 和下一步。',
+                        })
                 else:
                     self._finish(task_id = task.id, context = context, decision = decision)
                     return
@@ -627,7 +707,11 @@ class MomentActivity:
                 self._finish(task_id = task.id, context = context, decision = None, error = '内部执行失败')
             except ReplyScopeChanged:
                 try:
-                    self._fail_unprepared(task_id = task.id, expected_generation = task.generation)
+                    self._fail_unprepared(
+                        task_id = task.id,
+                        expected_generation = task.generation,
+                        focus_ids = {item['id'] for item in context.focus},
+                    )
                 except Exception:
                     logger.exception('朋友圈任务异常后未能释放占位 %s', task.id)
             except Exception:

@@ -24,6 +24,7 @@ from aichat.storage.database import Database
 from aichat.storage.groups import GroupBoundary, GroupMember
 from aichat.storage.media import IndexDirty
 from aichat.storage.memory import ChunkSource, IndexProgress, IndexVersion, MemoryText, SearchChunk
+from aichat.storage.moments import MomentIndex
 from aichat.storage.tables import Conversation, ConversationKind, Message, Role
 
 
@@ -65,27 +66,34 @@ class MemoryIndex:
         self.encoding = IndexEncoding(retry_seconds = options.retry_seconds)
 
     def initialize(self, *, rebuild: bool = False) -> None:
-        """切分变化时重建索引，编码配置变化时保留词法索引。"""
+        """切分变化时重建聊天索引，编码配置变化时失效聊天与朋友圈旧向量并保留词法索引。"""
         semantic = self.options.semantic
         lexical = [self.options.chunk_tokens, self.options.overlap_messages, self.options.gap_seconds]
-        embedding = (
-            [semantic.base_url, semantic.embedding_model, semantic.dimension] if semantic else None
-        )
+        embedding = semantic.embedding_signature if semantic else None
         signature = json.dumps(obj = [_SIGNATURE_VERSION, lexical, embedding])
         with self.database.session(write = True) as session:
             current = session.get(entity = IndexVersion, ident = 1)
             if not rebuild and current and current.signature == signature:
                 return
             previous = _signature_parts(current.signature) if current and not rebuild else None
-            if previous is None or previous[0] != lexical:
+            chat_rebuilt = previous is None or previous[0] != lexical
+            embedding_changed = previous is None or previous[1] != embedding
+            if chat_rebuilt:
                 session.execute(statement = text('DELETE FROM memory_fts'))
                 for table in (SearchChunk, MemoryText, IndexProgress, IndexDirty):
                     session.execute(statement = delete(table))
-            elif previous[1] != embedding:
-                # 地址和模型的拼接标识可能相同，以签名中的完整配置决定向量失效。
-                session.execute(statement = update(SearchChunk)
+            elif embedding_changed:
+                session.execute(
+                    statement = update(SearchChunk)
                     .where(or_(SearchChunk.vector.is_not(None), SearchChunk.vector_space.is_not(None)))
-                    .values(vector = None, vector_space = None))
+                    .values(vector = None, vector_space = None)
+                )
+            if embedding_changed:
+                session.execute(
+                    statement = update(MomentIndex)
+                    .where(or_(MomentIndex.vector.is_not(None), MomentIndex.vector_space.is_not(None)))
+                    .values(vector = None, vector_space = None)
+                )
             session.merge(instance = IndexVersion(id = 1, signature = signature))
 
     def _reset_dirty(self) -> None:
