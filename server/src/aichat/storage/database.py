@@ -90,6 +90,11 @@ class Database:
                     for table in Base.metadata.sorted_tables
                 ):
                     raise RuntimeError('当前候选需要完整的数据结构，请设置新的 data_dir。')
+                old_moment_projection = connection.exec_driver_sql(
+                    "SELECT 1 FROM sync_projections WHERE family = 'moment' LIMIT 1"
+                ).first()
+                if old_moment_projection is not None:
+                    raise RuntimeError('当前候选需要分页与增量朋友圈数据，请设置新的 data_dir。')
                 return
             has_tables = connection.exec_driver_sql(
                 "SELECT 1 FROM sqlite_schema WHERE type = 'table' LIMIT 1"

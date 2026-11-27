@@ -110,10 +110,7 @@ internal fun PublishMomentPage(
         if (attemptLocked) showPeople = false
     }
     val target = submittedId?.takeIf { it == id }
-    // 同步可能在页面读到冻结尝试之前就确认发布，帖子到达也会触发一次精确查询。
-    val targetVisible = target != null &&
-        state.chat.moments.any { it.id == target && it.author.id == account.session.accountId }
-    LaunchedEffect(account, entryKey, target, editor, targetVisible, publishing) {
+    LaunchedEffect(account, entryKey, target, editor, publishing) {
         if (target != null && model.momentConfirmed(account, entryKey, target) && id == target) saved()
     }
 

@@ -57,6 +57,8 @@ internal fun MomentsPage(
     openAuthor: (String) -> Unit,
 ) {
     val account = state.accountScope ?: return
+    val feed = state.chat.momentFeed
+    val loading = rememberMomentFeedLoading(account, state.chat.snapshotEpoch, feed, state.connected, model)
     val commentDrafts = rememberSaveableStateHolder()
     var actionPost by remember { mutableStateOf<String?>(null) }
     var commentPost by rememberSaveable { mutableStateOf<String?>(null) }
@@ -78,7 +80,8 @@ internal fun MomentsPage(
         keepOpenAfterCleanup = null
     }
 
-    val post = state.chat.moments.firstOrNull { it.id == commentPost }
+    val post = feed.posts.firstOrNull { it.id == commentPost }
+    val checkingCommentPost = !feed.loaded || commentPost in feed.refresh
     val parent = post?.comments?.firstOrNull { it.id == replyTo }
     val commentAvailable = post != null && (replyTo == null || parent != null)
     val activeTargetKey = if (post != null && commentAvailable) {
@@ -94,14 +97,14 @@ internal fun MomentsPage(
             pendingDraftRemovals = ArrayList(pendingDraftRemovals.filterNot { it in removable })
         }
     }
-    LaunchedEffect(commentPost, commentAvailable) {
-        if (commentPost != null && !commentAvailable) {
+    LaunchedEffect(commentPost, commentAvailable, checkingCommentPost) {
+        if (commentPost != null && !commentAvailable && !checkingCommentPost) {
             closeComment()
             model.showError("这条动态或评论已不可见")
         }
     }
     val selectedActionPost = actionPost
-    val visibleActionPost = selectedActionPost?.takeIf { id -> state.chat.moments.any { it.id == id } }
+    val visibleActionPost = selectedActionPost?.takeIf { id -> feed.posts.any { it.id == id } }
     LaunchedEffect(selectedActionPost, visibleActionPost) {
         if (selectedActionPost != null && visibleActionPost == null && actionPost == selectedActionPost) {
             actionPost = null
@@ -110,11 +113,11 @@ internal fun MomentsPage(
     fun goBack() {
         when {
             visibleActionPost != null -> actionPost = null
-            commentAvailable -> closeComment()
+            commentPost != null -> closeComment()
             else -> back()
         }
     }
-    BackHandler(enabled = commentAvailable || visibleActionPost != null) { goBack() }
+    BackHandler(enabled = commentPost != null || visibleActionPost != null) { goBack() }
     Header(title = "朋友圈", back = ::goBack) {
         IconButton(onClick = publish, enabled = !state.isBusy(ActionTarget.MomentEditor)) {
             Icon(Icons.Outlined.CameraAlt, contentDescription = "发布动态")
@@ -142,12 +145,7 @@ internal fun MomentsPage(
                     )
                 }
             }
-            if (state.chat.moments.isEmpty()) {
-                item {
-                    Text("暂无动态", Modifier.padding(22.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-            items(state.chat.moments, key = MomentPost::id) { item ->
+            items(feed.posts, key = MomentPost::id) { item ->
                 MomentCard(
                     post = item,
                     authorName = ::personName,
@@ -180,6 +178,9 @@ internal fun MomentsPage(
                     },
                 )
                 HorizontalDivider()
+            }
+            item(key = "feed-loading") {
+                MomentFeedFooter(feed = feed, connected = state.connected, loading = loading)
             }
         }
         if (post != null && commentAvailable) {
@@ -232,9 +233,10 @@ internal fun MomentsPage(
             }
         }
     }
-    val gallery = state.chat.moments.firstOrNull { it.id == previewPost }?.images
-    LaunchedEffect(previewPost, gallery) {
-        if (previewPost != null && gallery == null) {
+    val gallery = feed.posts.firstOrNull { it.id == previewPost }?.images
+    val checkingPreview = !feed.loaded || previewPost in feed.refresh
+    LaunchedEffect(previewPost, gallery, checkingPreview) {
+        if (previewPost != null && gallery == null && !checkingPreview) {
             previewPost = null
             previewId = null
         }

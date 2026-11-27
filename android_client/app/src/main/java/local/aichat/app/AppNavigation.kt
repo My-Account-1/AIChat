@@ -369,7 +369,10 @@ internal fun AppNavigation(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                Text("本机存储读取失败", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    state.startupStorageError ?: "本机存储读取失败",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                                 Button(onClick = retry) {
                                     Text("重试")
                                 }

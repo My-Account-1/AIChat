@@ -16,11 +16,11 @@ from aichat.storage.tables import Conversation, Message, SyncEvent, SyncFloor, S
 
 def projection_value(*, kind: SyncKind, payload: dict, seq: int) -> dict:
     """需要立即落地的资料回执与同步正文使用同一个版本。"""
-    if kind in (SyncKind.PRESET_DELETED, SyncKind.MOMENT_HIDDEN):
+    if kind is SyncKind.PRESET_DELETED:
         return payload | {'projection_seq': seq, 'deleted': True}
     if kind in (
         SyncKind.PROFILE, SyncKind.GROUP, SyncKind.ROLE, SyncKind.PRESET,
-        SyncKind.ACTIVITY_LIMITS, SyncKind.DEFAULTS, SyncKind.MOMENT,
+        SyncKind.ACTIVITY_LIMITS, SyncKind.DEFAULTS,
     ):
         return payload | {'projection_seq': seq}
     return payload
@@ -50,7 +50,7 @@ def emit(*, session: Session, account_id: str, kind: str, entity_id: str, payloa
     )
     session.add(instance = event)
     session.info.setdefault('sync_recipients', set()).add(account_id)
-    if kind is SyncKind.MESSAGE:
+    if kind is SyncKind.MESSAGE or kind.family == 'moment':
         return payload
     session.flush()
     projection = {
@@ -64,6 +64,19 @@ def emit(*, session: Session, account_id: str, kind: str, entity_id: str, payloa
     return projection_value(kind = kind, payload = payload, seq = event.seq)
 
 
+def _sync_floor(*, session: Session, account_id: str) -> int:
+    record = session.get(entity = SyncFloor, ident = account_id)
+    return record.seq if record is not None else 0
+
+
+def sync_cursor(*, session: Session, account_id: str) -> int:
+    """在当前读取事务中返回账号最新的同步位置。"""
+    retained = session.scalar(statement = select(func.max(SyncEvent.seq)).where(
+        SyncEvent.account_id == account_id,
+    ))
+    return max(retained or 0, _sync_floor(session = session, account_id = account_id))
+
+
 class SyncLog:
     """按账号读取当前投影，游标记录已扫描的位置。"""
 
@@ -72,24 +85,14 @@ class SyncLog:
         self.page_size = page_size
         self.retention = timedelta(days = retention_days)
 
-    def _floor(self, *, session: Session, account_id: str) -> int:
-        record = session.get(entity = SyncFloor, ident = account_id)
-        return record.seq if record is not None else 0
-
-    def _latest(self, *, session: Session, account_id: str) -> int:
-        retained = session.scalar(statement = select(func.max(SyncEvent.seq)).where(
-            SyncEvent.account_id == account_id,
-        ))
-        return max(retained or 0, self._floor(session = session, account_id = account_id))
-
     def latest(self, *, account_id: str) -> int:
         with self.database.session() as session:
-            return self._latest(session = session, account_id = account_id)
+            return sync_cursor(session = session, account_id = account_id)
 
     def read(self, *, account_id: str, after: int) -> dict:
         with self.database.session() as session:
-            floor = self._floor(session = session, account_id = account_id)
-            if after < floor or after > self._latest(session = session, account_id = account_id):
+            floor = _sync_floor(session = session, account_id = account_id)
+            if after < floor or after > sync_cursor(session = session, account_id = account_id):
                 from aichat.modules.accounts import AccountError
 
                 raise AccountError(message = '需要重建同步副本', status = 409, code = 'snapshot_required')
@@ -111,7 +114,7 @@ class SyncLog:
     def snapshot(self, *, account_id: str, recover_unread: bool = False) -> dict:
         """当前资料和增量游标共享一个读取事务，历史正文单独分页。"""
         with self.database.session() as session:
-            cursor = self._latest(session = session, account_id = account_id)
+            cursor = sync_cursor(session = session, account_id = account_id)
             rows = list(session.scalars(statement = select(SyncProjection).where(
                 SyncProjection.account_id == account_id,
             ).order_by(SyncProjection.seq)))
@@ -154,8 +157,13 @@ class SyncLog:
 
     def _page(self, *, session: Session, account_id: str, selected: list[SyncEvent]) -> list[dict]:
         from aichat.modules.chat.access import visible_records
+        from aichat.modules.moments.store import visible_moment_events
 
         selected_kinds = [(row, SyncKind(row.kind)) for row in selected]
+        moments = [row for row, kind in selected_kinds if kind.family == 'moment']
+        moment_payloads = visible_moment_events(
+            session = session, account_id = account_id, events = moments,
+        ) if moments else {}
         messages = {row.entity_id for row, kind in selected_kinds if kind is SyncKind.MESSAGE}
         records = {}
         if messages:
@@ -185,6 +193,9 @@ class SyncLog:
                     if 'delivery_membership_id' in row.payload:
                         payload = payload | {'delivery_membership_id': row.payload['delivery_membership_id']}
                     result.append(self._value(row) | {'payload': payload})
+            elif kind.family == 'moment':
+                if row.seq in moment_payloads:
+                    result.append(self._value(row) | {'payload': moment_payloads[row.seq]})
             elif kind.replays_current:
                 key = (kind.family, row.entity_id)
                 if row.seq == latest[key]:

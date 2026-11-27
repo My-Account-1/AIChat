@@ -18,6 +18,8 @@ private const val SchemaVersion = 1
 /** 本机连接指针持久化未获确认时抛出，由上层保留原运行态并提示重试。 */
 internal class LocalPersistenceException(message: String) : IOException(message)
 
+internal class LocalSchemaMismatch(message: String) : SQLiteException(message)
+
 private data class ConnectionPointer(
     val address: String,
     val activeServer: String?,
@@ -36,6 +38,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
     private val pointerState = pointerStateFor(preferences)
     internal val chatSubmissions = ChatSubmissionStore(database = this)
     internal val momentEditor = MomentEditorStore(store = this)
+    internal val momentFeed = MomentFeedStore(store = this)
 
     val deviceId: String =
         preferences.getString("device", null)
@@ -72,6 +75,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         )
         db.execSQL("CREATE INDEX recent_messages ON entities(server_id, account_id, conversation_id, message_seq DESC)")
         chatSubmissions.createTables(db)
+        momentFeed.createTable(db)
         db.execSQL(
             """CREATE TABLE moment_editors(server_id TEXT, account_id TEXT, draft TEXT, attempt TEXT,
                PRIMARY KEY(server_id, account_id))"""
@@ -83,9 +87,18 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        throw SQLiteException(
+        throw LocalSchemaMismatch(
             "本机数据库结构号为 $oldVersion，当前版本要求 $newVersion。请清除应用数据后重新登录",
         )
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        val current = db.rawQuery(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'moment_feed_windows'",
+            null,
+        ).use { it.moveToFirst() }
+        if (!current) throw LocalSchemaMismatch("请清除应用数据后重新登录")
     }
 
     fun session(serverId: String, accountId: String? = null): Session? {
@@ -512,6 +525,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             val account = arrayOf(session.serverId, session.accountId)
             val rewind = replace && page.cursor < cursor(session)
             if (replace) {
+                momentFeed.reset(session)
                 val retained = if (rewind) "" else " AND kind NOT IN ('message', 'chat_window')"
                 db.delete(
                     "entities",
@@ -532,11 +546,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                 if (event.seq <= appliedThrough) continue
                 val kind = event.kind
                 when {
-                    kind == SyncKind.Moment -> momentEditor.applyMoment(
-                        session = session,
-                        value = JSONObject(event.payload.toString()),
-                        replace = rewind,
-                    )
+                    kind.entity == "moment" -> momentFeed.applyEvent(session, event)
                     "projection_seq" in event.payload -> saveConfirmedProjection(
                         session = session,
                         kind = kind,

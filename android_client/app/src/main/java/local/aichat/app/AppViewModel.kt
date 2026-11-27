@@ -101,6 +101,7 @@ internal fun clearErrorNotice(current: ErrorNotice?, notice: ErrorNotice): Error
 data class AppState(
     val initialized: Boolean = false,
     val startupState: StartupState = StartupState.Restoring,
+    val startupStorageError: String? = null,
     val sessionRecovery: SessionRecoveryState = SessionRecoveryState.Idle,
     val signedIn: Boolean = false,
     val identityKey: String = "",
@@ -237,6 +238,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 mutable.update { it.copy(connection = value) }
             }
         }
+        viewModelScope.launch {
+            state.map { current ->
+                current.connection.readySession?.let { it to current.chat.snapshotEpoch }
+            }.distinctUntilChanged().collectLatest { ready ->
+                val session = ready?.first ?: return@collectLatest
+                var failures = 0
+                while (accounts.session === session) {
+                    try {
+                        val confirmed = withContext(Dispatchers.IO) { moments.reconcilePublication(session) }
+                        if (confirmed) refreshOrRecover(allowStorageError = false, expected = session)
+                        break
+                    } catch (error: IOException) {
+                        if (error is SessionChanged || error is ApiException && !error.connectionFailure()) break
+                    }
+                    failures = (failures + 1).coerceAtMost(5)
+                    delay(connectionRetryDelay(failures))
+                }
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             outbox.deliverWhen(connection.state.map { state ->
                 state.readySession?.takeIf { ready ->
@@ -304,7 +324,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: SQLiteException) {
                 if (startupSettled) return null
                 if (!error.isRetryableStorageFailure() || failures >= MAX_STARTUP_TRANSIENT_RETRIES) {
-                    markStartupFailed()
+                    markStartupFailed(error)
                     return null
                 }
                 failures++
@@ -327,7 +347,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: SQLiteException) {
                 if (startupSettled || accounts.session !== expectedSession) return
                 if (!error.isRetryableStorageFailure() || failures >= MAX_STARTUP_TRANSIENT_RETRIES) {
-                    markStartupFailed()
+                    markStartupFailed(error)
                     return
                 }
                 failures++
@@ -336,10 +356,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun markStartupFailed() {
+    private fun markStartupFailed(error: SQLiteException) {
         mutable.update { current ->
             if (current.initialized || startupSettled) current
-            else current.copy(startupState = StartupState.Failed)
+            else current.copy(
+                startupState = StartupState.Failed,
+                startupStorageError = (error as? LocalSchemaMismatch)?.message,
+            )
         }
     }
 
@@ -827,6 +850,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         is ConnectionConfiguration -> error.message
         is MomentConfirmationFailed -> error.message
         is LocalPersistenceException -> error.message
+        is LocalSchemaMismatch -> error.message
         is UploadSourceUnavailable -> error.message
         is IllegalArgumentException -> error.message
         is SQLiteException -> STORAGE_WRITE_ERROR
@@ -1841,6 +1865,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             if (confirmed.commentId != commentId) current
             else current.copy(confirmedMomentComments = current.confirmedMomentComments - targetKey)
         }
+    }
+
+    internal suspend fun loadMomentPage(account: AccountScope, snapshot: Long, before: Long?) {
+        if (!isCurrentAccount(account)) return
+        withContext(Dispatchers.IO) { moments.loadPage(account.session, snapshot = snapshot, before = before) }
+        refreshProjection(expected = account.session)
+    }
+
+    internal suspend fun refreshMomentPost(account: AccountScope, snapshot: Long, id: String, mark: Long) {
+        if (!isCurrentAccount(account)) return
+        withContext(Dispatchers.IO) { moments.refreshPost(account.session, snapshot = snapshot, postId = id, mark = mark) }
+        refreshProjection(expected = account.session)
     }
 
     internal suspend fun momentMentionable(account: AccountScope, postId: String): Set<String> =

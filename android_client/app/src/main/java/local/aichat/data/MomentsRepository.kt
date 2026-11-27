@@ -28,7 +28,9 @@ internal class MomentsRepository(
     resolver: ContentResolver,
     draftFiles: File,
 ) {
-    private val editor = accounts.local.momentEditor
+    private val local = accounts.local
+    private val editor = local.momentEditor
+    private val feed = local.momentFeed
     private val photos = MomentPhotos(resolver = resolver, root = draftFiles)
     private val editorFiles = Mutex()
 
@@ -95,7 +97,7 @@ internal class MomentsRepository(
             val scope = accounts.projectionScope(session)
             val id = draft.id
             try {
-                if (updateEditor(scope) { editor.confirmExisting(session, id, sourceDraftId) }) return@withLock
+                if (updateEditor(scope) { editor.confirmed(session, id) }) return@withLock
                 val previous = updateEditor(scope) { editor.read(session).attempt }
                 require(previous == null || previous.draft.id == id) { "请先处理待确认的动态" }
                 val attempt = previous ?: prepareAttempt(scope, draft, sourceDraftId).also {
@@ -152,7 +154,8 @@ internal class MomentsRepository(
                     .put("text", draft.text)
                     .put("image_ids", JSONArray(draft.photos.map { momentAssetId(draft.id, it.id) }))
                     .put("audience", draft.audience?.let(::JSONArray) ?: JSONObject.NULL),
-            ) { receipt -> editor.applyMoment(session = scope.session, value = receipt, receipt = attempt) }
+            ) { receipt -> editor.applyPublication(session = scope.session, value = receipt, receipt = attempt) }
+            accounts.pullAfterWrite(scope.session)
         } catch (error: SQLiteException) {
             throw MomentConfirmationFailed(error, "动态确认保存失败，请重试")
         }
@@ -207,21 +210,83 @@ internal class MomentsRepository(
         if (!confirmed) throw error
     }
 
-    private suspend fun write(
-        scope: ProjectionScope,
-        path: String,
-        method: String,
-        body: JSONObject,
-        projection: (JSONObject) -> JSONObject = { it },
-    ) {
-        accounts.projectionCommand(scope = scope, path = path, method = method, body = body) {
-            accounts.local.saveConfirmedProjection(scope.session, SyncKind.Moment, projection(it))
+    /** 同步恢复时可以按帖子编号确认冻结草稿，即使列表没有加载到对应页。 */
+    suspend fun reconcilePublication(session: Session): Boolean {
+        val scope = accounts.projectionScope(session)
+        val attempt = updateEditor(scope) { editor.read(session).attempt } ?: return false
+        val id = attempt.draft.id
+        val receipt = try {
+            accounts.command(session = session, path = "/v1/moments/$id/publication", method = "GET")
+        } catch (error: ApiException) {
+            if (error.code == "moment_not_visible") return false
+            throw error
         }
+        return updateEditor(scope) {
+            if (editor.read(session).attempt != attempt) return@updateEditor false
+            editor.applyPublication(session = session, value = receipt, receipt = attempt)
+            true
+        }
+    }
+
+    /** 已确认的页面不追着同步游标等锁，只在入库时核对页面和同步读点。 */
+    suspend fun loadPage(session: Session, snapshot: Long, before: Long?) {
+        val scope = accounts.projectionScope(session)
+        val suffix = before?.let { "?before=$it" }.orEmpty()
+        loadCurrent(scope = scope, snapshot = snapshot, path = "/v1/moments$suffix") { value ->
+            feed.savePage(session = session, before = before, value = value)
+        }
+    }
+
+    suspend fun refreshPost(session: Session, snapshot: Long, postId: String, mark: Long) {
+        val scope = accounts.projectionScope(session)
+        try {
+            loadCurrent(scope = scope, snapshot = snapshot, path = "/v1/moments/$postId") { value ->
+                feed.saveDetail(session = session, id = postId, expected = mark, value = value)
+            }
+        } catch (error: ApiException) {
+            if (error.code != "moment_not_visible") throw error
+            accounts.commitProjection(scope) {
+                requireSnapshot(session, snapshot)
+                feed.finishHiddenRefresh(session, postId, mark)
+            }
+        }
+    }
+
+    private fun requireSnapshot(session: Session, expected: Long) {
+        if (local.snapshotVersion(session) != expected) throw ProjectionChanged()
+    }
+
+    private suspend fun loadCurrent(
+        scope: ProjectionScope,
+        snapshot: Long,
+        path: String,
+        apply: (JSONObject) -> Boolean,
+    ) {
+        val session = scope.session
+        repeat(3) {
+            var applied = false
+            accounts.projectionCommand(scope = scope, path = path, method = "GET") { value ->
+                requireSnapshot(session, snapshot)
+                applied = apply(value)
+            }
+            if (applied) return
+        }
+        throw IOException("朋友圈有更新，请重试")
+    }
+
+    private suspend fun write(session: Session, path: String, method: String, body: JSONObject) {
+        accounts.projectionCommand(
+            scope = accounts.projectionScope(session),
+            path = path,
+            method = method,
+            body = body,
+        ) { /* 变化随同步游标应用，回执仅确认本次操作成功。 */ }
+        accounts.pullAfterWrite(session)
     }
 
     suspend fun like(session: Session, postId: String, liked: Boolean) {
         write(
-            scope = accounts.projectionScope(session),
+            session = session,
             path = "/v1/moments/$postId/like",
             method = "PUT",
             body = JSONObject().put("liked", liked),
@@ -230,7 +295,7 @@ internal class MomentsRepository(
 
     suspend fun comment(session: Session, postId: String, id: String, text: String, replyTo: String?, mentions: Set<String>) {
         write(
-            scope = accounts.projectionScope(session),
+            session = session,
             path = "/v1/moments/$postId/comments",
             method = "POST",
             body = JSONObject()
@@ -238,7 +303,6 @@ internal class MomentsRepository(
                 .put("text", text)
                 .put("reply_to_comment_id", replyTo ?: JSONObject.NULL)
                 .put("mentioned_ids", JSONArray(mentions.toList())),
-            projection = { it.getJSONObject("post") },
         )
     }
 

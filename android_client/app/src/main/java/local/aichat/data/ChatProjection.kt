@@ -30,6 +30,16 @@ internal class ChatProjection(private val store: LocalStore) {
         val changes = store.changes(session, after = revision, through = through)
         val byKind = changes.groupBy { it.kind }
         fun delta(kind: String) = byKind[kind].orEmpty()
+        val momentTail = store.momentFeed.tail(session)
+        val momentMarkers = delta("moment_refresh")
+        val momentRefresh = if (momentMarkers.isEmpty()) chat.momentFeed.refresh else {
+            chat.momentFeed.refresh.toMutableMap().apply {
+                for (change in momentMarkers) {
+                    val marker = change.value
+                    if (marker == null) remove(change.id) else put(change.id, marker.getLong("cursor"))
+                }
+            }
+        }
         val timelines = store.changedTimelines(session, after = revision, through = through)
         val changedTimelines = timelines.associateWith { store.recentMessages(session, it) }
         val previousOutbox = chat.outbox.mapTo(hashSetOf(), ChatMessage::id)
@@ -62,12 +72,15 @@ internal class ChatProjection(private val store: LocalStore) {
                 chat.memoryRevisions + delta("memory").associate { it.id to checkNotNull(it.value).getLong("revision") }
             } else chat.memoryRevisions,
             stickers = merge(chat.stickers, delta("sticker"), MediaAsset::id, MediaAsset::from),
-            moments = if ("moment" in byKind) {
-                merge(chat.moments, delta("moment"), MomentPost::id, MomentPost::from)
-                    .sortedByDescending(MomentPost::seq)
-            } else {
-                chat.moments
-            },
+            momentFeed = MomentFeed(
+                posts = if ("moment" in byKind) {
+                    merge(chat.momentFeed.posts, delta("moment"), MomentPost::id, MomentPost::from)
+                        .sortedByDescending(MomentPost::seq)
+                } else chat.momentFeed.posts,
+                loaded = momentTail != null,
+                nextBefore = momentTail?.takeIf { it > 0 },
+                refresh = momentRefresh,
+            ),
         )
         revision = through
         return chat

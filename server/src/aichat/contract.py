@@ -15,7 +15,10 @@ class SyncKind(StrEnum):
 
     PROFILE = 'profile.upsert'
     PRESET_DELETED = 'preset.deleted'
-    MOMENT_HIDDEN = 'moment.hidden'
+    MOMENT_PUBLISHED = 'moment.published'
+    MOMENT_LIKE = 'moment.like'
+    MOMENT_COMMENT = 'moment.comment'
+    MOMENT_VISIBILITY = 'moment.visibility'
     CONVERSATION_HIDDEN = 'conversation.hidden'
     CONTACT = 'contact.upsert'
     SHARED_GROUP = 'shared_group.upsert'
@@ -25,7 +28,6 @@ class SyncKind(StrEnum):
     STICKER = 'sticker.upsert'
     MESSAGE = 'message.upsert'
     PRESET = 'preset.upsert'
-    MOMENT = 'moment.upsert'
     MEMORY = 'memory.upsert'
     ACTIVITY_LIMITS = 'activity_limits.upsert'
     DEFAULTS = 'defaults.upsert'
@@ -36,4 +38,4 @@ class SyncKind(StrEnum):
 
     @property
     def replays_current(self) -> bool:
-        return self.family in {'conversation', 'contact', 'shared_group', 'moment'}
+        return self.family in {'conversation', 'contact', 'shared_group'}

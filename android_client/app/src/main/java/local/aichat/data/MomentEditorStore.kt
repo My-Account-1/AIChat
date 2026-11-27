@@ -51,9 +51,9 @@ internal class MomentEditorStore(private val store: LocalStore) {
         draft != null
     }
 
-    /** 冻结原样重试的内容前，处理上传期间先到的权威帖子。 */
+    /** 开始重试前再次检查上传期间是否收到同帖确认。 */
     fun freeze(session: Session, attempt: MomentAttempt): Boolean = store.readProjection {
-        if (confirmExisting(session, attempt.draft.id, attempt.sourceDraftId)) return@readProjection false
+        if (confirmed(session, attempt.draft.id)) return@readProjection false
         write(session, read(session).copy(attempt = attempt))
         true
     }
@@ -70,45 +70,25 @@ internal class MomentEditorStore(private val store: LocalStore) {
         true
     }
 
-    /** 朋友圈同步和回执按同一投影版本保存，匹配的编辑状态在同一事务完成。 */
-    fun applyMoment(
+    /** 本人帖的同步事件、回执和单帖确认共用同一草稿结算。 */
+    fun applyPublication(
         session: Session,
         value: JSONObject,
-        replace: Boolean = false,
         receipt: MomentAttempt? = null,
     ) = store.readProjection {
-        store.saveConfirmedProjection(session, SyncKind.Moment, value, replace = replace)
         if (value.getString("author_id") != session.accountId) return@readProjection
         val postId = value.getString("id")
-        if (receipt != null) {
-            confirmExisting(session, postId, receipt.sourceDraftId)
-        } else {
-            val editor = read(session)
-            if (editor.attempt?.draft?.id == postId || editor.savedDraft?.id == postId) {
-                confirmExisting(session, postId, editor.attempt?.takeIf { it.draft.id == postId }?.sourceDraftId)
-            }
-        }
-        Unit
+        val editor = read(session)
+        val attempt = editor.attempt?.takeIf { it.draft.id == postId }
+        if (receipt == null && attempt == null && editor.savedDraft?.id != postId) return@readProjection
+        if (confirmed(session, postId)) return@readProjection
+        val source = (attempt ?: receipt)?.sourceDraftId
+        val draft = editor.savedDraft?.takeUnless { it.id == postId || it.id == source }
+        val updated = MomentEditorState(savedDraft = draft, attempt = editor.attempt.takeUnless { it == attempt })
+        if (updated != editor) write(session, updated)
+        store.writableDatabase.execSQL(
+            "INSERT INTO moment_publications(server_id, account_id, post_id) VALUES (?, ?, ?)",
+            key(session) + postId,
+        )
     }
-
-    /** 核对已接纳的本人帖子，只消费同帖草稿或这次发帖打开时的源草稿。 */
-    fun confirmExisting(session: Session, postId: String, sourceDraftId: String?): Boolean =
-        store.readProjection {
-            if (confirmed(session, postId)) return@readProjection true
-            val post = store.entity(session, SyncKind.Moment.entity, postId)
-            if (post == null || post.optBoolean("deleted") || post.getString("author_id") != session.accountId) {
-                return@readProjection false
-            }
-            val editor = read(session)
-            val attempt = editor.attempt?.takeIf { it.draft.id == postId }
-            val source = if (attempt == null) sourceDraftId else attempt.sourceDraftId
-            val draft = editor.savedDraft?.takeUnless { it.id == postId || it.id == source }
-            val updated = MomentEditorState(savedDraft = draft, attempt = editor.attempt.takeUnless { it == attempt })
-            if (updated != editor) write(session, updated)
-            store.writableDatabase.execSQL(
-                "INSERT INTO moment_publications(server_id, account_id, post_id) VALUES (?, ?, ?)",
-                key(session) + postId,
-            )
-            true
-        }
 }

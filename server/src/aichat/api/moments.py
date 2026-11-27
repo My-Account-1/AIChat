@@ -60,6 +60,16 @@ async def publish(body: NewPost, account_id: CurrentAccount, service: ApiService
     return value
 
 
+@router.get('/{post_id}')
+def detail(post_id: UUID, account_id: CurrentAccount, service: ApiServices):
+    return service.moments.detail(account_id = account_id, post_id = str(post_id))
+
+
+@router.get('/{post_id}/publication')
+def publication(post_id: UUID, account_id: CurrentAccount, service: ApiServices):
+    return service.moments.publication(account_id = account_id, post_id = str(post_id))
+
+
 @router.put('/{post_id}/like')
 async def like(post_id: UUID, body: Like, account_id: CurrentAccount, service: ApiServices):
     value = await run_in_threadpool(service.moments.user_like,

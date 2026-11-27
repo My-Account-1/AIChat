@@ -1,20 +1,21 @@
-"""统一保存动态、点赞、评论和用户侧同步投影。"""
+"""保存动态与互动，按账号分页读取并同步单次变化。"""
 
+from collections import defaultdict
 from contextlib import contextmanager
 from datetime import UTC, datetime
 
 from sqlalchemy import select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from aichat.contract import MOMENT_AUDIENCE_LIMIT, MOMENT_IMAGE_LIMIT, MOMENT_TEXT_LIMIT, SyncKind
 from aichat.modules.accounts import AccountError
 from aichat.modules.media.assets import asset_payload, resolve_asset
 from aichat.modules.moments.access import can_read, freeze_on_loss, reach, records
-from aichat.modules.sync import current_projection, emit
+from aichat.modules.sync import emit, sync_cursor
 from aichat.storage.database import Database
 from aichat.storage.media import Asset
 from aichat.storage.moments import MomentEvent, MomentLike, MomentRecord
-from aichat.storage.tables import OPEN_REPLY_STATES, Account, ReplyTask, Role
+from aichat.storage.tables import OPEN_REPLY_STATES, Account, ReplyTask, Role, SyncEvent
 
 
 def record_payload(*, row: MomentRecord, revoked: bool = False) -> dict:
@@ -37,21 +38,86 @@ def _post(*, session: Session, account_id: str, post_id: str) -> MomentRecord:
         MomentRecord.id == post_id, MomentRecord.account_id == account_id, MomentRecord.post_id.is_(None),
     ))
     if post is None:
-        raise AccountError(message = '动态不存在', status = 404)
+        raise AccountError(message = '动态不存在', status = 404, code = 'moment_not_visible')
     return post
 
 
-def _comments(*, session: Session, account_id: str, post_id: str, hidden: set[str]) -> list[MomentRecord]:
+def _hidden_roles(*, session: Session, account_id: str) -> set[str]:
+    return set(session.scalars(statement = select(Role.id).where(
+        Role.account_id == account_id, Role.state != 'active',
+    )))
+
+
+def _visible_comments(
+    *, session: Session, account_id: str, post_ids: list[str], hidden: set[str],
+) -> dict[str, list[MomentRecord]]:
+    """顺序读出所选动态的评论，跟随父评论隐藏整个回复分支。"""
     visible = set()
-    result = []
+    result = defaultdict(list)
     for row in session.scalars(statement = select(MomentRecord).where(
-        MomentRecord.post_id == post_id,
+        MomentRecord.post_id.in_(post_ids),
         MomentRecord.account_id == account_id,
     ).order_by(MomentRecord.seq)):
         if row.author_id in hidden or (row.reply_to_comment_id and row.reply_to_comment_id not in visible):
             continue
         visible.add(row.id)
-        result.append(row)
+        result[row.post_id].append(row)
+    return result
+
+
+def _hidden_comment_branches(
+    *, session: Session, account_id: str, comment_ids: set[str], hidden: set[str],
+) -> set[str]:
+    """只沿所选评论的回复链检查祖先，直接互动与补收共用这条规则。"""
+    if not hidden or not comment_ids:
+        return set()
+    chain = select(
+        MomentRecord.id.label('comment_id'),
+        MomentRecord.author_id,
+        MomentRecord.reply_to_comment_id,
+    ).where(
+        MomentRecord.account_id == account_id,
+        MomentRecord.id.in_(comment_ids),
+    ).cte(name = 'moment_reply_chain', recursive = True)
+    parent = aliased(MomentRecord)
+    chain = chain.union_all(
+        select(chain.c.comment_id, parent.author_id, parent.reply_to_comment_id)
+        .join(parent, parent.id == chain.c.reply_to_comment_id)
+        .where(parent.account_id == account_id)
+    )
+    return set(session.scalars(statement = select(chain.c.comment_id).where(
+        chain.c.author_id.in_(hidden),
+    ).distinct()))
+
+
+def visible_moment_events(
+    *, session: Session, account_id: str, events: list[SyncEvent],
+) -> dict[int, dict]:
+    """以补收时的可见性过滤普通互动，并把关系变化变成可重建的帖子标记。"""
+    hidden = _hidden_roles(session = session, account_id = account_id)
+    post_ids = {event.entity_id for event in events}
+    visible_posts = set(session.scalars(statement = select(MomentRecord.id).where(
+        MomentRecord.account_id == account_id,
+        MomentRecord.id.in_(post_ids),
+        MomentRecord.post_id.is_(None),
+        MomentRecord.author_id.not_in(hidden),
+    )))
+    hidden_comments = _hidden_comment_branches(
+        session = session,
+        account_id = account_id,
+        comment_ids = {event.payload['id'] for event in events
+                       if event.kind == SyncKind.MOMENT_COMMENT and event.entity_id in visible_posts},
+        hidden = hidden,
+    )
+    result = {}
+    for event in events:
+        payload = event.payload
+        visible = event.entity_id in visible_posts
+        if event.kind == SyncKind.MOMENT_VISIBILITY:
+            result[event.seq] = payload | {'visible': visible}
+        elif visible and payload['author_id'] not in hidden:
+            if event.kind != SyncKind.MOMENT_COMMENT or payload['id'] not in hidden_comments:
+                result[event.seq] = payload
     return result
 
 
@@ -72,52 +138,71 @@ def _affected(*, session: Session, account_id: str, role_id: str):
 
 
 class Moments:
-    """当前互动和投影在写事务执行，历史访问由记忆 Module 管理。"""
+    """互动与同步事件同时提交，浏览列表按原帖顺序分页。"""
 
     def __init__(self, *, database: Database):
         self.database = database
 
-    def _payload(self, *, session: Session, post: MomentRecord, hidden: set[str]) -> dict:
-        accounts = session.get(entity = Account, ident = post.account_id)
-        actors = {
-            role.id: role.config['nickname']
-            for role in session.scalars(statement = select(Role).where(Role.account_id == post.account_id))
-        } | {accounts.id: accounts.nickname}
-        likes = [
-            {'id': person, 'name': actors[person]}
-            for person in session.scalars(statement = select(MomentLike.author_id)
-                .where(MomentLike.post_id == post.id).order_by(MomentLike.author_id))
-            if person not in hidden
-        ]
+    @staticmethod
+    def _post_payload(
+        *, post: MomentRecord, images: list[dict], likes: list[dict], comments: list[MomentRecord],
+    ) -> dict:
         return record_payload(row = post) | {
-            'images': [asset_payload(session.get(entity = Asset, ident = image)) for image in post.images],
+            'images': images,
             'audience': post.audience if post.author_id == post.account_id else None,
             'likes': likes,
             'like_count': len(likes),
             'liked': any(like['id'] == post.account_id for like in likes),
-            'comments': [record_payload(row = item) for item in _comments(
-                session = session, account_id = post.account_id, post_id = post.id, hidden = hidden,
-            )],
+            'comments': [record_payload(row = item) for item in comments],
         }
 
-    def _hidden(self, *, session: Session, account_id: str) -> set[str]:
-        return set(session.scalars(statement = select(Role.id).where(
-            Role.account_id == account_id, Role.state != 'active',
-        )))
-
-    def _sync(self, *, session: Session, post: MomentRecord) -> dict | None:
-        hidden = self._hidden(session = session, account_id = post.account_id)
-        if post.author_id in hidden:
-            return None
-        session.flush()
-        value = self._payload(session = session, post = post, hidden = hidden)
-        return emit(session = session, account_id = post.account_id, kind = 'moment.upsert', entity_id = post.id, payload = value)
-
-    def _confirmed(self, *, session: Session, post: MomentRecord) -> dict:
-        """资料回执及重复请求使用同一份已提交的动态版本。"""
-        return current_projection(
-            session = session, account_id = post.account_id, kind = SyncKind.MOMENT, entity_id = post.id,
+    def _payloads(self, *, session: Session, account_id: str, posts: list[MomentRecord]) -> list[dict]:
+        """为本页动态批量读取附件和互动，返回同一个读取事务的内容。"""
+        if not posts:
+            return []
+        post_ids = [post.id for post in posts]
+        hidden = _hidden_roles(session = session, account_id = account_id)
+        account = session.get(entity = Account, ident = account_id)
+        actors = {
+            role.id: role.config['nickname']
+            for role in session.scalars(statement = select(Role).where(Role.account_id == account_id))
+        } | {account_id: account.nickname}
+        assets = {
+            asset.id: asset_payload(asset)
+            for asset in session.scalars(statement = select(Asset).where(
+                Asset.id.in_({image for post in posts for image in post.images}),
+            ))
+        }
+        likes = defaultdict(list)
+        for post_id, author_id in session.execute(statement = select(
+            MomentLike.post_id, MomentLike.author_id,
+        ).where(
+            MomentLike.post_id.in_(post_ids),
+            MomentLike.author_id.not_in(hidden),
+        ).order_by(MomentLike.author_id)):
+            likes[post_id].append({'id': author_id, 'name': actors[author_id]})
+        comments = _visible_comments(
+            session = session, account_id = account_id, post_ids = post_ids, hidden = hidden,
         )
+        return [
+            self._post_payload(
+                post = post,
+                images = [assets[image] for image in post.images],
+                likes = likes[post.id],
+                comments = comments[post.id],
+            )
+            for post in posts
+        ]
+
+    @staticmethod
+    def _receipt(*, post: MomentRecord) -> dict:
+        return {'id': post.id, 'author_id': post.author_id}
+
+    @staticmethod
+    def _author_name(*, session: Session, account_id: str, actor_id: str) -> str:
+        if actor_id == account_id:
+            return session.get(entity = Account, ident = account_id).nickname
+        return session.get(entity = Role, ident = actor_id).config['nickname']
 
     @contextmanager
     def role_change(self, *, session: Session, role: Role):
@@ -133,10 +218,15 @@ class Moments:
                 ReplyTask.scene == 'moments',
                 ReplyTask.status.in_(OPEN_REPLY_STATES),
             ).values(status = 'paused'))
-        for post in _affected(session = session, account_id = role.account_id, role_id = role.id):
-            if self._sync(session = session, post = post) is None and post.author_id == role.id and previous == 'active':
-                emit(session = session, account_id = role.account_id,
-                    kind = 'moment.hidden', entity_id = post.id, payload = {'id': post.id})
+        if (previous == 'active') != (role.state == 'active'):
+            for post in _affected(session = session, account_id = role.account_id, role_id = role.id):
+                emit(
+                    session = session,
+                    account_id = role.account_id,
+                    kind = SyncKind.MOMENT_VISIBILITY,
+                    entity_id = post.id,
+                    payload = {'post_id': post.id, 'post_seq': post.seq},
+                )
 
     def feed(self, *, account_id: str, before: int | None = None, limit: int = 30) -> dict:
         with self.database.session() as session:
@@ -145,11 +235,28 @@ class Moments:
             if before is not None:
                 statement = statement.where(MomentRecord.seq < before)
             items = list(session.scalars(statement = statement.order_by(MomentRecord.seq.desc()).limit(limit + 1)))
-            hidden = self._hidden(session = session, account_id = account_id)
             return {
-                'posts': [self._payload(session = session, post = item, hidden = hidden) for item in items[:limit]],
+                'posts': self._payloads(session = session, account_id = account_id, posts = items[:limit]),
                 'next_before': items[limit - 1].seq if len(items) > limit else None,
+                'cursor': sync_cursor(session = session, account_id = account_id),
             }
+
+    def detail(self, *, account_id: str, post_id: str) -> dict:
+        """按当前访问范围读取一个动态，连同这一读取事务的同步位置返回。"""
+        with self.database.session() as session:
+            post = self.visible_post(session = session, account_id = account_id, actor_id = account_id, post_id = post_id)
+            return {
+                'post': self._payloads(session = session, account_id = account_id, posts = [post])[0],
+                'cursor': sync_cursor(session = session, account_id = account_id),
+            }
+
+    def publication(self, *, account_id: str, post_id: str) -> dict:
+        """确认本人原帖已经提交，供发布回执丢失或同步游标过期后对账。"""
+        with self.database.session() as session:
+            post = _post(session = session, account_id = account_id, post_id = post_id)
+            if post.author_id != account_id:
+                raise AccountError(message = '动态不存在', status = 404, code = 'moment_not_visible')
+            return self._receipt(post = post)
 
     def publish(
         self, *, session: Session, account_id: str, actor_id: str, post_id: str, text: str,
@@ -178,6 +285,7 @@ class Moments:
             raise self._publish_rejected(message = f'请选择 1 至 {MOMENT_AUDIENCE_LIMIT} 位好友', status = 422)
         if not text and not images:
             raise self._publish_rejected(message = '请输入内容或添加图片')
+        attachments = []
         for ident in images:
             asset = resolve_asset(
                 session = session,
@@ -188,18 +296,24 @@ class Moments:
             )
             if asset.kind != 'image':
                 raise self._publish_rejected(message = '朋友圈附件需为图片')
+            attachments.append(asset_payload(asset))
         if audience is not None and (actor_id != account_id or set(audience) - (graph[account_id] - {account_id})):
             raise self._publish_rejected(message = '部分角色已不是有效好友')
-        profile = session.get(entity = Account, ident = account_id)
-        name = profile.nickname if actor_id == account_id else session.get(entity = Role, ident = actor_id).config['nickname']
         post = MomentRecord(
-            id = post_id, account_id = account_id, author_id = actor_id, author_name = name,
+            id = post_id, account_id = account_id, author_id = actor_id,
+            author_name = self._author_name(session = session, account_id = account_id, actor_id = actor_id),
             text = text, audience = audience, images = images, task_id = task_id,
             created_at = datetime.now(tz = UTC).isoformat(),
         )
         session.add(instance = post)
         session.flush()
-        self._sync(session = session, post = post)
+        emit(
+            session = session,
+            account_id = account_id,
+            kind = SyncKind.MOMENT_PUBLISHED,
+            entity_id = post.id,
+            payload = self._post_payload(post = post, images = attachments, likes = [], comments = []),
+        )
         return post
 
     @staticmethod
@@ -210,7 +324,7 @@ class Moments:
         post = _post(session = session, account_id = account_id, post_id = post_id)
         graph = reach(session = session, account_id = account_id)
         if not can_read(post = post, viewer_id = actor_id, graph = graph):
-            raise AccountError(message = '动态不存在', status = 404)
+            raise AccountError(message = '动态不存在', status = 404, code = 'moment_not_visible')
         return post
 
     def mentionable(self, *, account_id: str, post_id: str) -> list[str]:
@@ -234,7 +348,18 @@ class Moments:
             session.add(instance = MomentLike(post_id = post.id, author_id = actor_id))
         else:
             session.delete(instance = existing)
-        self._sync(session = session, post = post)
+        emit(
+            session = session,
+            account_id = post.account_id,
+            kind = SyncKind.MOMENT_LIKE,
+            entity_id = post.id,
+            payload = {
+                'post_id': post.id,
+                'author_id': actor_id,
+                'author_name': self._author_name(session = session, account_id = post.account_id, actor_id = actor_id),
+                'liked': liked,
+            },
+        )
 
     def comment(
         self, *, session: Session, post: MomentRecord, actor_id: str, text: str,
@@ -256,16 +381,18 @@ class Moments:
         explicit = set(mentions) & graph[account_id] if actor_id == account_id else set(mentions)
         targets = {post.author_id, *explicit}
         if reply_to:
-            hidden = self._hidden(session = session, account_id = account_id) if actor_id == account_id else set()
-            matched = next((row for row in _comments(session = session, account_id = account_id, post_id = post.id, hidden = hidden)
-                            if row.id == reply_to), None)
-            if matched is None:
+            matched = session.scalar(statement = select(MomentRecord).where(
+                MomentRecord.id == reply_to, MomentRecord.post_id == post.id,
+            ))
+            hidden = _hidden_roles(session = session, account_id = account_id) if actor_id == account_id else set()
+            if matched is None or _hidden_comment_branches(
+                session = session, account_id = account_id, comment_ids = {reply_to}, hidden = hidden,
+            ):
                 raise AccountError(message = '回复的评论已不可见', status = 404)
             targets.add(matched.author_id)
-        name = session.get(entity = Account, ident = account_id).nickname if actor_id == account_id \
-            else session.get(entity = Role, ident = actor_id).config['nickname']
         row = MomentRecord(
-            id = comment_id, account_id = account_id, author_id = actor_id, author_name = name,
+            id = comment_id, account_id = account_id, author_id = actor_id,
+            author_name = self._author_name(session = session, account_id = account_id, actor_id = actor_id),
             post_id = post.id, text = text, reply_to_comment_id = reply_to, mentions = mentions, task_id = task_id,
             created_at = datetime.now(tz = UTC).isoformat(),
         )
@@ -274,22 +401,28 @@ class Moments:
         for target in targets - {actor_id, account_id}:
             if can_read(post = post, viewer_id = target, graph = graph):
                 session.add(instance = MomentEvent(role_id = target, comment_id = row.id, user_input = actor_id == account_id))
-        self._sync(session = session, post = post)
+        emit(
+            session = session,
+            account_id = account_id,
+            kind = SyncKind.MOMENT_COMMENT,
+            entity_id = post.id,
+            payload = record_payload(row = row),
+        )
         return row
 
     def user_publish(self, *, account_id: str, **values) -> dict:
         with self.database.session(write = True) as session:
             post = self.publish(session = session, account_id = account_id, actor_id = account_id, **values)
-            return self._confirmed(session = session, post = post)
+            return self._receipt(post = post)
 
     def user_like(self, *, account_id: str, post_id: str, liked: bool) -> dict:
         with self.database.session(write = True) as session:
             post = self.visible_post(session = session, account_id = account_id, actor_id = account_id, post_id = post_id)
             self.like(session = session, post = post, actor_id = account_id, liked = liked)
-            return self._confirmed(session = session, post = post)
+            return {'post_id': post.id, 'liked': liked}
 
     def user_comment(self, *, account_id: str, post_id: str, **values) -> dict:
         with self.database.session(write = True) as session:
             post = self.visible_post(session = session, account_id = account_id, actor_id = account_id, post_id = post_id)
             row = self.comment(session = session, post = post, actor_id = account_id, **values)
-            return record_payload(row = row) | {'post': self._confirmed(session = session, post = post)}
+            return record_payload(row = row)
