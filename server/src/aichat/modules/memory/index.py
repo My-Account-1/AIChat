@@ -58,7 +58,7 @@ class MemoryIndex:
         self.database = database
         self.options = options
         self.semantic = semantic
-        self.encoding = IndexEncoding(retry_seconds = options.retry_seconds)
+        self.encoding = IndexEncoding(semantic = semantic, retry_seconds = options.retry_seconds)
 
     def initialize(self, *, rebuild: bool = False) -> None:
         """切分变化时重建聊天索引，编码配置变化时失效聊天与朋友圈旧向量并保留词法索引。"""
@@ -324,33 +324,22 @@ class MemoryIndex:
             .where(SearchChunk.id.in_(keys), self._eligible(SearchChunk.last_seq))).tuples().all())
         return current == dict(batch)
 
-    def _write_vectors(self, *, entries: list[tuple[int, str]], vectors: list[bytes]) -> None:
+    def _write_vectors(self, *, batch: list[tuple[int, str]], vectors: list[bytes]) -> None:
         with self.database.session(write = True) as session:
-            if not self._batch_current(session = session, batch = entries):
+            if not self._batch_current(session = session, batch = batch):
                 return
-            for (chunk_id, body), vector in zip(entries, vectors, strict = True):
+            for (chunk_id, _), vector in zip(batch, vectors, strict = True):
                 row = session.get(entity = SearchChunk, ident = chunk_id)
                 row.vector = vector
                 row.vector_space = self.semantic.vector_space
 
     async def encode_once(self) -> bool:
         """补齐已分词片段的向量。"""
-        if self.semantic is None:
-            return False
-        entries = await asyncio.to_thread(
-            self._unencoded, limit = self.semantic.config.batch_size, deferred = self.encoding.deferred(),
+        return await self.encoding.encode_once(
+            load = self._unencoded,
+            current = self._batch_current,
+            save = self._write_vectors,
         )
-        if not entries:
-            return False
-        account_id = entries[0][2]
-        batch = [(entry[0], entry[1]) for entry in entries if entry[2] == account_id]
-        vectors = await self.encoding.encode(
-            semantic = self.semantic, account_id = account_id, texts = [body for _, body in batch],
-            current = lambda session: self._batch_current(session = session, batch = batch),
-        )
-        if vectors is not None:
-            await asyncio.to_thread(self._write_vectors, entries = batch, vectors = vectors)
-        return True
 
     async def serve(self) -> None:
         """逐批编入，语义暂时不可用时继续维护关键词索引。"""

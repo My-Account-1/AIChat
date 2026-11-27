@@ -39,7 +39,7 @@ class MomentMemory:
         self.database = database
         self.options = options
         self.semantic = semantic
-        self.encoding = IndexEncoding(retry_seconds = options.retry_seconds)
+        self.encoding = IndexEncoding(semantic = semantic, retry_seconds = options.retry_seconds)
 
     def _scope(self, *, session, scope: MemoryScope):
         moment_role(session = session, scope = scope)
@@ -293,26 +293,11 @@ class MomentMemory:
                 row.vector_space = self.semantic.vector_space
 
     async def encode_once(self) -> bool:
-        if self.semantic is None:
-            return False
-        entries = await asyncio.to_thread(
-            self._unencoded,
-            limit = self.semantic.config.batch_size,
-            deferred = self.encoding.deferred(),
+        return await self.encoding.encode_once(
+            load = self._unencoded,
+            current = self._batch_current,
+            save = self._save_vectors,
         )
-        if not entries:
-            return False
-        account_id = entries[0][2]
-        batch = [(item[0], item[1]) for item in entries if item[2] == account_id]
-        vectors = await self.encoding.encode(
-            semantic = self.semantic,
-            account_id = account_id,
-            texts = [text_body for _, text_body in batch],
-            current = lambda session: self._batch_current(session = session, batch = batch),
-        )
-        if vectors is not None:
-            await asyncio.to_thread(self._save_vectors, batch = batch, vectors = vectors)
-        return True
 
     async def serve(self) -> None:
         """索引进程独立于角色是否曾经浏览。"""
