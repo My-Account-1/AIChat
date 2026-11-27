@@ -44,11 +44,20 @@ import local.aichat.data.Friend
 import local.aichat.data.MOMENT_AUDIENCE_LIMIT
 import local.aichat.data.MomentDraft
 import local.aichat.data.MomentPhoto
+import local.aichat.data.fitsTextLimit
 import local.aichat.data.isValidMomentAudience
 import local.aichat.data.limitText
 import local.aichat.ui.Avatar
 import local.aichat.ui.Header
 import local.aichat.ui.SettingRow
+
+private fun canPublishMoment(
+    text: String,
+    hasPhotos: Boolean,
+    audience: Collection<String>?,
+    textLimit: Int?,
+): Boolean = textLimit != null && text.fitsTextLimit(textLimit) &&
+    audience.isValidMomentAudience() && (text.isNotEmpty() || hasPhotos)
 
 @Composable
 internal fun PublishMomentPage(
@@ -86,6 +95,8 @@ internal fun PublishMomentPage(
     var preview by rememberSaveable { mutableStateOf<String?>(null) }
     val finishing = exitState == MomentDraftExit.Saving
     val busy = state.busy || finishing
+    val textLimit = state.chat.momentTextLimit
+    val trimmedText = text.trim()
     val attempt = editor.attempt?.takeIf { it.draft.id == id }
     val attemptLocked = attempt != null
     val photos = attempt?.draft?.photos ?: savedDraft?.takeIf { it.id == id }?.photos ?: editablePhotos
@@ -94,6 +105,7 @@ internal fun PublishMomentPage(
     val displayedAudience = if (attempt == null) selected else attempt.draft.audience
     val latestEditor by rememberUpdatedState(editor)
     val latestSelected by rememberUpdatedState(selected)
+    val latestTextLimit by rememberUpdatedState(textLimit)
     val latestBusy by rememberUpdatedState(busy)
 
     LaunchedEffect(exitState) {
@@ -140,13 +152,13 @@ internal fun PublishMomentPage(
         if (uri != null) addPhotos(listOf(uri))
     }
     fun goBack() {
-        if (busy) return
+        if (latestBusy) return
         if (showPeople) showPeople = false
         else if (
-            (attemptLocked && id != savedDraft?.id) ||
-            text != savedDraft?.text.orEmpty() ||
-            currentPhotos() != savedDraft?.photos.orEmpty() ||
-            choice != savedDraft?.audience
+            latestEditor.attempt?.draft?.id == id ||
+            text != latestEditor.savedDraft?.text.orEmpty() ||
+            currentPhotos() != latestEditor.savedDraft?.photos.orEmpty() ||
+            choice != latestEditor.savedDraft?.audience
         ) exit = true
         else back()
     }
@@ -172,9 +184,14 @@ internal fun PublishMomentPage(
         return
     }
     Header(title = "发布动态", back = ::goBack, containerColor = MaterialTheme.colorScheme.surface, backLabel = "取消") {
+        val canPublish = canPublishMoment(
+            text = trimmedText,
+            hasPhotos = photos.isNotEmpty(),
+            audience = selected,
+            textLimit = textLimit,
+        )
         Button(
-            enabled = !busy && (attemptLocked ||
-                (selected.isValidMomentAudience() && (text.isNotBlank() || photos.isNotEmpty()))),
+            enabled = !busy && (attemptLocked || canPublish),
             modifier = Modifier.padding(end = 14.dp),
             shape = RoundedCornerShape(7.dp),
             contentPadding = PaddingValues(horizontal = 15.dp, vertical = 6.dp),
@@ -188,8 +205,12 @@ internal fun PublishMomentPage(
                     photos = currentPhotos(),
                     audience = visibleTo?.toList(),
                 )
-                if (currentAttempt == null &&
-                    (!visibleTo.isValidMomentAudience() || (draft.text.isEmpty() && draft.photos.isEmpty()))
+                if (currentAttempt == null && !canPublishMoment(
+                        text = draft.text,
+                        hasPhotos = draft.photos.isNotEmpty(),
+                        audience = visibleTo,
+                        textLimit = latestTextLimit,
+                    )
                 ) return@Button
                 val accepted = model.publishMoment(
                     account = account,
@@ -218,7 +239,11 @@ internal fun PublishMomentPage(
                     value = text,
                     onValueChange = { incoming ->
                         if (canEdit()) {
-                            val limited = incoming.limitText(state.chat.momentTextLimit)
+                            val limit = latestTextLimit
+                            // 目录到达前保存的长文可以逐步缩短，编辑时保留剩余正文。
+                            val limited = if (limit != null && text.fitsTextLimit(limit)) {
+                                incoming.limitText(limit)
+                            } else incoming
                             val changed = limited.trim() != text.trim()
                             text = limited
                             if (changed) revise()
@@ -241,6 +266,11 @@ internal fun PublishMomentPage(
                         }
                     },
                 )
+                if (!attemptLocked && textLimit == null && (trimmedText.isNotEmpty() || photos.isNotEmpty())) {
+                    Text("等待发布设置", color = colors.onSurfaceVariant)
+                } else if (!attemptLocked && textLimit != null && !trimmedText.fitsTextLimit(textLimit)) {
+                    Text("正文最多 $textLimit 字", color = colors.error)
+                }
                 Spacer(Modifier.height(12.dp))
                 val cells = if (photos.size < 9) photos + listOf(null) else photos
                 for (row in cells.chunked(3)) {

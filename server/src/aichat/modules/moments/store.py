@@ -173,7 +173,7 @@ class Moments:
                 code = 'moment_audience_limit',
             )
         if not text and not images:
-            raise AccountError(message = '请输入内容或添加图片')
+            raise AccountError(message = '请输入内容或添加图片', code = 'moment_content_invalid')
         for ident in images:
             asset = resolve_asset(
                 session = session,
@@ -183,7 +183,7 @@ class Moments:
                 unavailable_code = 'moment_asset_unavailable',
             )
             if asset.kind != 'image':
-                raise AccountError(message = '朋友圈附件需为图片')
+                raise AccountError(message = '朋友圈附件需为图片', code = 'moment_content_invalid')
         if audience is not None and (actor_id != account_id or set(audience) - (graph[account_id] - {account_id})):
             raise AccountError(message = '部分角色已不是有效好友', code = 'moment_audience_invalid')
         profile = session.get(entity = Account, ident = account_id)

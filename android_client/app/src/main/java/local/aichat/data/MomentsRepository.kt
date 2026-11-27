@@ -18,6 +18,12 @@ internal class MomentConfirmationFailed(cause: Throwable, message: String) : IOE
 private fun ApiException.isMomentAssetUnavailable(): Boolean =
     status == 404 && code == "moment_asset_unavailable"
 
+private fun ApiException.rejectsMomentContent(): Boolean = when (code) {
+    null -> status == 422
+    "moment_content_invalid", "moment_audience_limit", "moment_audience_invalid" -> true
+    else -> false
+}
+
 private fun momentAssetId(postId: String, photoId: String): String =
     UUID.nameUUIDFromBytes("$postId:$photoId".toByteArray()).toString()
 
@@ -102,7 +108,7 @@ internal class MomentsRepository(
                     val frozen = updateEditor(scope, "发布状态保存失败，请重试") { editor.freeze(session, it) }
                     if (!frozen) return@withLock
                 }
-                postWithRecovery(scope, attempt, firstPost = previous == null)
+                postWithRecovery(scope, attempt)
             } finally {
                 reclaim(session)
             }
@@ -159,12 +165,12 @@ internal class MomentsRepository(
         }
     }
 
-    private suspend fun postWithRecovery(scope: ProjectionScope, attempt: MomentAttempt, firstPost: Boolean) {
+    private suspend fun postWithRecovery(scope: ProjectionScope, attempt: MomentAttempt) {
         try {
             post(scope, attempt)
         } catch (error: ApiException) {
             if (!error.isMomentAssetUnavailable()) {
-                handlePostRejection(scope, attempt, error, firstPost)
+                handlePostRejection(scope, attempt, error)
                 return
             }
             if (updateEditor(scope) { editor.confirmed(scope.session, attempt.draft.id) }) return
@@ -182,7 +188,7 @@ internal class MomentsRepository(
                 post(scope, attempt)
             } catch (retryError: ApiException) {
                 if (photosAvailable || !retryError.isMomentAssetUnavailable()) {
-                    handlePostRejection(scope, attempt, retryError, firstPost = false)
+                    handlePostRejection(scope, attempt, retryError)
                 } else {
                     val released = updateEditor(scope) { editor.release(scope.session, attempt) }
                     if (released) throw UploadSourceUnavailable("原图已不可用，请重新选择图片后再发布")
@@ -196,16 +202,12 @@ internal class MomentsRepository(
         scope: ProjectionScope,
         attempt: MomentAttempt,
         error: ApiException,
-        firstPost: Boolean,
     ) {
-        val rejectedAudience = error.code == "moment_audience_limit" || error.code == "moment_audience_invalid"
-        val invalidContent = firstPost && error.status == 400 &&
-            (error.message == "请输入内容或添加图片" || error.message == "朋友圈附件需为图片")
         val confirmed = updateEditor(scope) {
             if (editor.confirmed(scope.session, attempt.draft.id)) {
                 true
             } else {
-                if (rejectedAudience || invalidContent) editor.release(scope.session, attempt)
+                if (error.rejectsMomentContent()) editor.release(scope.session, attempt)
                 false
             }
         }

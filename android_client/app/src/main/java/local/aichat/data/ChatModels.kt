@@ -158,7 +158,7 @@ data class ChatData(
     fun displayName(id: String, fallback: String): String = remarks[id].orEmpty().ifBlank { fallback }
 
     val messageTextLimit get() = catalog.optJSONObject("text_limits")?.getInt("message") ?: Int.MAX_VALUE
-    val momentTextLimit get() = catalog.optJSONObject("text_limits")?.getInt("moment") ?: Int.MAX_VALUE
+    val momentTextLimit: Int? get() = catalog.optJSONObject("text_limits")?.getInt("moment")
 
     val historyAccess: Map<String, HistoryAccess> by lazy {
         buildMap {

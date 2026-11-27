@@ -187,7 +187,7 @@ internal fun MomentsPage(
             commentDrafts.SaveableStateProvider(targetKey) {
                 MomentCommentBar(
                     account = account,
-                    limit = state.chat.momentTextLimit,
+                    limit = state.chat.momentTextLimit ?: Int.MAX_VALUE,
                     postId = post.id,
                     replyTo = parent?.id,
                     authorId = profile.id,
