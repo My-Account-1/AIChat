@@ -16,7 +16,7 @@ from aichat.modules.moments.memory import SOURCE, MomentMemory
 from aichat.config import MemoryOptions
 from aichat.modules.accounts import AccountError
 from aichat.modules.chat.messages import message_payloads
-from aichat.modules.media.assets import memory_body
+from aichat.modules.media.assets import memory_body, with_memory_body
 from aichat.modules.groups.relations import model_roster
 from aichat.modules.memory.ranking import rerank_order, select_candidates
 from aichat.modules.memory.scope import Access, MemoryScope, access, invalidate_memory, query_validator, sources
@@ -247,15 +247,10 @@ class Memory:
         with self.database.session() as session:
             allowed = access(session = session, scope = scope)
             statement = allowed.messages().where(*request.predicates())
-            if request.mode == 'keyword' and request.query.strip():
-                term = func.search_fold(request.query.strip())
-                statement = statement.where(or_(
-                    func.instr(func.search_fold(Message.text), term) > 0,
-                    select(MemoryText.message_id).where(
-                        MemoryText.message_id == Message.id,
-                        func.instr(func.search_fold(MemoryText.body), term) > 0,
-                    ).exists(),
-                ))
+            keyword = request.query.strip() if request.mode == 'keyword' else ''
+            if keyword:
+                statement, body = with_memory_body(statement)
+                statement = statement.where(func.instr(func.search_fold(body), func.search_fold(keyword)) > 0)
             if request.before is not None:
                 statement = statement.where(Message.seq < request.before)
             if excluded:
@@ -268,16 +263,9 @@ class Memory:
             progress = session.get(entity = IndexProgress, ident = allowed.conversation_id)
             records = rows[: request.limit]
             values = self._records(session = session, rows = records, allowed = allowed)
-            if request.mode == 'keyword' and request.query.strip():
-                derived = dict(session.execute(statement = select(MemoryText.message_id, MemoryText.body).where(
-                    MemoryText.message_id.in_([row.id for row in records]),
-                )).all())
+            if keyword:
                 for value in values:
-                    excerpt = keyword_excerpt(body = value['text'], query = request.query)
-                    if excerpt is None and value['id'] in derived:
-                        excerpt = keyword_excerpt(body = derived[value['id']], query = request.query)
-                    if excerpt is not None:
-                        value['excerpt'] = excerpt
+                    value['excerpt'] = keyword_excerpt(body = value['text'], query = keyword)
             return {
                 'records': values,
                 'next_before': records[-1].seq if len(rows) > request.limit else None,

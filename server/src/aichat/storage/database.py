@@ -11,6 +11,7 @@ from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session
 
+from aichat.modules.media.text import render_memory_body
 from aichat.storage.tables import Base, ServerIdentity
 # 注册各 Module 的 ORM 实体，供统一创建表结构。
 from aichat.storage import activity, contacts, groups, media, memory, moments  # noqa: F401
@@ -41,6 +42,7 @@ class Database:
                 'search_fold', 1, lambda value: normalize('NFKC', value).casefold() if value else '',
                 deterministic = True,
             )
+            connection.create_function('render_memory_body', 6, render_memory_body, deterministic = True)
             connection.enable_load_extension(True)
             try:
                 sqlite_vec.load(conn = connection)

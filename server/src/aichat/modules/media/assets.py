@@ -15,12 +15,13 @@ from typing import BinaryIO
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from PIL import Image, UnidentifiedImageError
-from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy.orm import Session, aliased
 
 from aichat.config import PARSED_FORMATS, PLAIN_FORMATS, MediaOptions
 from aichat.modules.accounts import AccountError
 from aichat.modules.chat.access import visible_records
+from aichat.modules.media.text import render_memory_body
 from aichat.modules.sync import emit
 from aichat.storage.database import Database
 from aichat.storage.media import Asset, MediaCall, MediaNote, MessageAsset
@@ -100,60 +101,76 @@ def resolve_asset(
     return asset
 
 
+def _with_current_note(statement):
+    """语音指定首选来源时沿用该来源，其他附件优先使用已完成的新说明。"""
+    note = aliased(MediaNote)
+    source = (
+        select(note.source)
+        .where(
+            note.asset_id == Asset.id,
+            or_(Asset.transcript_source.is_(None), note.source == Asset.transcript_source),
+        )
+        .order_by((note.status == 'ready').desc(), note.updated_at.desc(), note.source)
+        .limit(1)
+        .correlate(Asset)
+        .scalar_subquery()
+    )
+    return statement.outerjoin(MediaNote, and_(MediaNote.asset_id == Asset.id, MediaNote.source == source))
+
+
+def with_memory_body(statement):
+    """为授权后的消息查询提供每条记录当前的可检索正文。"""
+    attachments = statement.outerjoin(MessageAsset, MessageAsset.message_id == Message.id).outerjoin(
+        Asset, Asset.id == MessageAsset.asset_id,
+    )
+    body = case(
+        (Asset.id.is_(None), Message.text),
+        else_ = func.render_memory_body(
+            Message.text, Asset.kind, Asset.name, Asset.description, Asset.tags, MediaNote.text,
+        ),
+    )
+    return _with_current_note(attachments), body
+
+
 def attached(*, session: Session, message_ids: list[str], include_notes: bool = True) -> dict[str, dict]:
     """消息只引用一个附件，转写及描述以派生状态随原消息读出。"""
     if not message_ids:
         return {}
-    rows = session.execute(
-        statement = select(MessageAsset.message_id, Asset)
+    statement = (
+        select(MessageAsset.message_id, Asset)
         .join(Asset, Asset.id == MessageAsset.asset_id)
         .where(MessageAsset.message_id.in_(message_ids))
-    ).all()
-    if not rows:
-        return {}
+    )
     if not include_notes:
-        return {message_id: asset_payload(asset) for message_id, asset in rows}
-    preferred = {asset.id: asset.transcript_source for _, asset in rows}
-    notes = {}
-    for note in session.scalars(
-        statement = select(MediaNote)
-        .where(MediaNote.asset_id.in_({asset.id for _, asset in rows}))
-        .order_by(MediaNote.updated_at.desc())
-    ):
-        source = preferred[note.asset_id]
-        if source is not None and note.source != source:
-            continue
-        if note.asset_id not in notes or (
-            note.status == 'ready' and notes[note.asset_id].status != 'ready'
-        ):
-            notes[note.asset_id] = note
+        return {message_id: asset_payload(asset) for message_id, asset in session.execute(statement = statement)}
+    rows = session.execute(statement = _with_current_note(statement.add_columns(MediaNote)))
     return {
         message_id: asset_payload(asset)
         | (
             {
-                'processing': notes[asset.id].status,
-                'media_text': notes[asset.id].text,
-                'media_source': notes[asset.id].source,
+                'processing': note.status,
+                'media_text': note.text,
+                'media_source': note.source,
             }
-            if asset.id in notes
+            if note is not None
             else {}
         )
-        for message_id, asset in rows
+        for message_id, asset, note in rows
     }
 
 
 def memory_body(*, text: str, asset: dict | None) -> str:
-    """索引包含可读媒体文字，文件始终以文件名和原始随附正文检索。"""
+    """将当前附件资料加入原文或索引正文。"""
     if asset is None:
         return text
-    kind = asset['kind']
-    if kind == 'file':
-        content = f'[文件：{asset["name"]}]'
-    elif kind == 'sticker':
-        content = '[表情] ' + ' '.join([asset['description'], *asset['tags']]).strip()
-    else:
-        content = ('[图片]' if kind == 'image' else '[语音]') + ' ' + asset.get('media_text', '')
-    return '\n'.join(part.strip() for part in (text, content) if part.strip())
+    return render_memory_body(
+        text = text,
+        kind = asset['kind'],
+        name = asset['name'],
+        description = asset['description'],
+        tags = asset['tags'],
+        media_text = asset.get('media_text'),
+    )
 
 
 def sticker_event(*, session: Session, asset: Asset) -> None:
