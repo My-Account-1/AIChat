@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from aichat.contract import MOMENT_AUDIENCE_LIMIT, SyncKind
+from aichat.contract import MOMENT_AUDIENCE_LIMIT, MOMENT_IMAGE_LIMIT, MOMENT_TEXT_LIMIT, SyncKind
 from aichat.modules.accounts import AccountError
 from aichat.modules.media.assets import asset_payload, resolve_asset
 from aichat.modules.moments.access import can_read, freeze_on_loss, reach, records
@@ -155,10 +155,14 @@ class Moments:
         self, *, session: Session, account_id: str, actor_id: str, post_id: str, text: str,
         images: list[str], audience: list[str] | None, task_id: str | None = None,
     ) -> MomentRecord:
+        """同一内容重试返回既有发布结果，新帖按当前资格和限制校验。"""
+        text = text.strip()
+        image_count = len(images)
+        images = list(dict.fromkeys(images))
         graph = reach(session = session, account_id = account_id)
         if actor_id not in graph:
             raise AccountError(message = '该角色已注销', status = 410)
-        # 同一写事务里先处理已提交同 ID 回执，再校验未提交帖子的附件。
+        # 回执优先于当前发布资格，丢失回执的原样重试仍可确认既有记录。
         duplicate = session.scalar(statement = select(MomentRecord).where(MomentRecord.id == post_id))
         if duplicate is not None:
             if (duplicate.account_id, duplicate.author_id, duplicate.post_id, duplicate.text, duplicate.images, duplicate.audience) != (
@@ -166,14 +170,14 @@ class Moments:
             ):
                 raise AccountError(message = '发布重试内容不一致', status = 409)
             return duplicate
-        if audience is not None and len(audience) > MOMENT_AUDIENCE_LIMIT:
-            raise AccountError(
-                message = f'最多指定 {MOMENT_AUDIENCE_LIMIT} 位好友',
-                status = 422,
-                code = 'moment_audience_limit',
-            )
+        if len(text) > MOMENT_TEXT_LIMIT:
+            raise self._publish_rejected(message = f'正文最多 {MOMENT_TEXT_LIMIT} 字', status = 422)
+        if image_count > MOMENT_IMAGE_LIMIT:
+            raise self._publish_rejected(message = f'最多添加 {MOMENT_IMAGE_LIMIT} 张图片', status = 422)
+        if audience is not None and not 1 <= len(audience) <= MOMENT_AUDIENCE_LIMIT:
+            raise self._publish_rejected(message = f'请选择 1 至 {MOMENT_AUDIENCE_LIMIT} 位好友', status = 422)
         if not text and not images:
-            raise AccountError(message = '请输入内容或添加图片', code = 'moment_content_invalid')
+            raise self._publish_rejected(message = '请输入内容或添加图片')
         for ident in images:
             asset = resolve_asset(
                 session = session,
@@ -183,9 +187,9 @@ class Moments:
                 unavailable_code = 'moment_asset_unavailable',
             )
             if asset.kind != 'image':
-                raise AccountError(message = '朋友圈附件需为图片', code = 'moment_content_invalid')
+                raise self._publish_rejected(message = '朋友圈附件需为图片')
         if audience is not None and (actor_id != account_id or set(audience) - (graph[account_id] - {account_id})):
-            raise AccountError(message = '部分角色已不是有效好友', code = 'moment_audience_invalid')
+            raise self._publish_rejected(message = '部分角色已不是有效好友')
         profile = session.get(entity = Account, ident = account_id)
         name = profile.nickname if actor_id == account_id else session.get(entity = Role, ident = actor_id).config['nickname']
         post = MomentRecord(
@@ -197,6 +201,10 @@ class Moments:
         session.flush()
         self._sync(session = session, post = post)
         return post
+
+    @staticmethod
+    def _publish_rejected(*, message: str, status: int = 400) -> AccountError:
+        return AccountError(message = message, status = status, code = 'moment_publish_rejected')
 
     def visible_post(self, *, session: Session, account_id: str, actor_id: str, post_id: str) -> MomentRecord:
         post = _post(session = session, account_id = account_id, post_id = post_id)

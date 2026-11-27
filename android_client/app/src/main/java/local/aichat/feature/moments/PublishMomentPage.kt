@@ -41,23 +41,14 @@ import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.app.MomentDraftExit
 import local.aichat.data.Friend
-import local.aichat.data.MOMENT_AUDIENCE_LIMIT
 import local.aichat.data.MomentDraft
 import local.aichat.data.MomentPhoto
+import local.aichat.data.MomentPublishLimits
 import local.aichat.data.fitsTextLimit
-import local.aichat.data.isValidMomentAudience
 import local.aichat.data.limitText
 import local.aichat.ui.Avatar
 import local.aichat.ui.Header
 import local.aichat.ui.SettingRow
-
-private fun canPublishMoment(
-    text: String,
-    hasPhotos: Boolean,
-    audience: Collection<String>?,
-    textLimit: Int?,
-): Boolean = textLimit != null && text.fitsTextLimit(textLimit) &&
-    audience.isValidMomentAudience() && (text.isNotEmpty() || hasPhotos)
 
 @Composable
 internal fun PublishMomentPage(
@@ -95,7 +86,7 @@ internal fun PublishMomentPage(
     var preview by rememberSaveable { mutableStateOf<String?>(null) }
     val finishing = exitState == MomentDraftExit.Saving
     val busy = state.busy || finishing
-    val textLimit = state.chat.momentTextLimit
+    val limits = state.chat.momentPublishLimits
     val trimmedText = text.trim()
     val attempt = editor.attempt?.takeIf { it.draft.id == id }
     val attemptLocked = attempt != null
@@ -105,7 +96,7 @@ internal fun PublishMomentPage(
     val displayedAudience = if (attempt == null) selected else attempt.draft.audience
     val latestEditor by rememberUpdatedState(editor)
     val latestSelected by rememberUpdatedState(selected)
-    val latestTextLimit by rememberUpdatedState(textLimit)
+    val latestLimits by rememberUpdatedState(limits)
     val latestBusy by rememberUpdatedState(busy)
 
     LaunchedEffect(exitState) {
@@ -137,12 +128,14 @@ internal fun PublishMomentPage(
 
     fun addPhotos(uris: List<Uri>) {
         if (!canEdit() || uris.isEmpty()) return
-        val added = uris.map { MomentPhoto(id = UUID.randomUUID().toString(), location = it.toString()) }
+        val imageLimit = latestLimits?.imageCount ?: return
         val current = currentPhotos()
-        val updated = (current + added).distinctBy(MomentPhoto::location).take(9)
+        if (current.size >= imageLimit) return
+        val added = uris.map { MomentPhoto(id = UUID.randomUUID().toString(), location = it.toString()) }
+        val updated = (current + added).distinctBy(MomentPhoto::location).take(imageLimit)
         if (updated != current) revise(updated)
     }
-    val remaining = 9 - photos.size
+    val remaining = (limits?.imageCount ?: photos.size) - photos.size
     val picker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(remaining.coerceAtLeast(2))
     ) { uris ->
@@ -168,10 +161,11 @@ internal fun PublishMomentPage(
         model.saveMomentDraft(account = account, entryKey = entryKey, postId = id, draft = draft)
     }
     BackHandler { goBack() }
-    if (showPeople && !attemptLocked) {
+    if (showPeople && !attemptLocked && limits != null) {
         MomentAudiencePage(
             friends = friends,
             initial = selected,
+            limits = limits,
             back = { showPeople = false },
             save = {
                 if (canEdit()) {
@@ -184,12 +178,11 @@ internal fun PublishMomentPage(
         return
     }
     Header(title = "发布动态", back = ::goBack, containerColor = MaterialTheme.colorScheme.surface, backLabel = "取消") {
-        val canPublish = canPublishMoment(
+        val canPublish = limits?.accepts(
             text = trimmedText,
-            hasPhotos = photos.isNotEmpty(),
+            photoCount = photos.size,
             audience = selected,
-            textLimit = textLimit,
-        )
+        ) == true
         Button(
             enabled = !busy && (attemptLocked || canPublish),
             modifier = Modifier.padding(end = 14.dp),
@@ -205,12 +198,11 @@ internal fun PublishMomentPage(
                     photos = currentPhotos(),
                     audience = visibleTo?.toList(),
                 )
-                if (currentAttempt == null && !canPublishMoment(
+                if (currentAttempt == null && latestLimits?.accepts(
                         text = draft.text,
-                        hasPhotos = draft.photos.isNotEmpty(),
+                        photoCount = draft.photos.size,
                         audience = visibleTo,
-                        textLimit = latestTextLimit,
-                    )
+                    ) != true
                 ) return@Button
                 val accepted = model.publishMoment(
                     account = account,
@@ -239,7 +231,7 @@ internal fun PublishMomentPage(
                     value = text,
                     onValueChange = { incoming ->
                         if (canEdit()) {
-                            val limit = latestTextLimit
+                            val limit = latestLimits?.textLength
                             // 目录到达前保存的长文可以逐步缩短，编辑时保留剩余正文。
                             val limited = if (limit != null && text.fitsTextLimit(limit)) {
                                 incoming.limitText(limit)
@@ -266,13 +258,16 @@ internal fun PublishMomentPage(
                         }
                     },
                 )
-                if (!attemptLocked && textLimit == null && (trimmedText.isNotEmpty() || photos.isNotEmpty())) {
-                    Text("等待发布设置", color = colors.onSurfaceVariant)
-                } else if (!attemptLocked && textLimit != null && !trimmedText.fitsTextLimit(textLimit)) {
-                    Text("正文最多 $textLimit 字", color = colors.error)
+                if (!attemptLocked) {
+                    when {
+                        limits == null -> Text("等待发布设置", color = colors.onSurfaceVariant)
+                        !trimmedText.fitsTextLimit(limits.textLength) ->
+                            Text("正文最多 ${limits.textLength} 字", color = colors.error)
+                        remaining < 0 -> Text("最多添加 ${limits.imageCount} 张图片", color = colors.error)
+                    }
                 }
                 Spacer(Modifier.height(12.dp))
-                val cells = if (photos.size < 9) photos + listOf(null) else photos
+                val cells = if (remaining > 0) photos + listOf(null) else photos
                 for (row in cells.chunked(3)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         row.forEach { value ->
@@ -319,10 +314,11 @@ internal fun PublishMomentPage(
                     icon = if (displayedAudience == null) Icons.Outlined.PeopleOutline else Icons.Outlined.Lock,
                     value = when {
                         displayedAudience == null -> "全部 AI 好友"
-                        displayedAudience.isEmpty() -> "重新选择好友"
+                        limits == null -> "指定好友"
+                        !limits.acceptsAudience(displayedAudience) -> "重新选择好友"
                         else -> "指定 ${displayedAudience.size} 位 AI 好友"
                     },
-                    click = if (busy || attemptLocked) null else ({ showPeople = true }),
+                    click = if (busy || attemptLocked || limits == null) null else ({ showPeople = true }),
                 )
                 HorizontalDivider()
             }
@@ -367,6 +363,7 @@ private fun PhotoThumbnail(location: String) {
 private fun MomentAudiencePage(
     friends: List<Friend>,
     initial: Set<String>?,
+    limits: MomentPublishLimits,
     back: () -> Unit,
     save: (List<String>?) -> Unit,
 ) {
@@ -378,9 +375,9 @@ private fun MomentAudiencePage(
         TextButton(
             onClick = {
                 val choice = if (anyone) null else ids.filter { it in allowed }
-                if (choice.isValidMomentAudience()) save(choice)
+                if (limits.acceptsAudience(choice)) save(choice)
             },
-            enabled = anyone || selected.isValidMomentAudience(),
+            enabled = anyone || limits.acceptsAudience(selected),
         ) { Text("完成") }
     }
     LazyColumn(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
@@ -388,7 +385,7 @@ private fun MomentAudiencePage(
             Column(Modifier.selectableGroup()) {
                 AudienceOption("全部 AI 好友", selected = anyone) { anyone = true }
                 HorizontalDivider()
-                AudienceOption("指定好友（最多 $MOMENT_AUDIENCE_LIMIT 位）", selected = !anyone) { anyone = false }
+                AudienceOption("指定好友（最多 ${limits.audienceCount} 位）", selected = !anyone) { anyone = false }
                 HorizontalDivider()
             }
         }
@@ -403,10 +400,10 @@ private fun MomentAudiencePage(
                 MomentPersonRow(
                     friend = friend,
                     selected = checked,
-                    enabled = checked || selected.size < MOMENT_AUDIENCE_LIMIT,
+                    enabled = checked || selected.size < limits.audienceCount,
                 ) { chosen ->
                     val updated = if (chosen) (ids + friend.id).distinct() else ids - friend.id
-                    if (!chosen || updated.count { it in allowed } <= MOMENT_AUDIENCE_LIMIT) ids = updated
+                    if (!chosen || limits.acceptsAudience(updated.filter { it in allowed })) ids = updated
                 }
             }
         }

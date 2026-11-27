@@ -159,6 +159,9 @@ data class ChatData(
 
     val messageTextLimit get() = catalog.optJSONObject("text_limits")?.getInt("message") ?: Int.MAX_VALUE
     val momentTextLimit: Int? get() = catalog.optJSONObject("text_limits")?.getInt("moment")
+    internal val momentPublishLimits by lazy {
+        catalog.optJSONObject("moment_publish_limits")?.let(MomentPublishLimits::from)
+    }
 
     val historyAccess: Map<String, HistoryAccess> by lazy {
         buildMap {

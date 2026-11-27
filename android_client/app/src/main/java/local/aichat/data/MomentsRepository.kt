@@ -18,12 +18,6 @@ internal class MomentConfirmationFailed(cause: Throwable, message: String) : IOE
 private fun ApiException.isMomentAssetUnavailable(): Boolean =
     status == 404 && code == "moment_asset_unavailable"
 
-private fun ApiException.rejectsMomentContent(): Boolean = when (code) {
-    null -> status == 422
-    "moment_content_invalid", "moment_audience_limit", "moment_audience_invalid" -> true
-    else -> false
-}
-
 private fun momentAssetId(postId: String, photoId: String): String =
     UUID.nameUUIDFromBytes("$postId:$photoId".toByteArray()).toString()
 
@@ -119,7 +113,6 @@ internal class MomentsRepository(
         draft: MomentDraft,
         sourceDraftId: String?,
     ): MomentAttempt {
-        require(draft.audience.isValidMomentAudience()) { "请选择 1 至 $MOMENT_AUDIENCE_LIMIT 位好友" }
         val privatePhotos = try {
             draft.photos.map { photos.retain(scope.session, it) }
         } catch (error: UploadSourceUnavailable) {
@@ -207,7 +200,7 @@ internal class MomentsRepository(
             if (editor.confirmed(scope.session, attempt.draft.id)) {
                 true
             } else {
-                if (error.rejectsMomentContent()) editor.release(scope.session, attempt)
+                if (error.code == "moment_publish_rejected") editor.release(scope.session, attempt)
                 false
             }
         }

@@ -11,7 +11,7 @@ from uuid import UUID
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from aichat.contract import CHAT_TEXT_LIMIT, MOMENT_TEXT_LIMIT
+from aichat.contract import CHAT_TEXT_LIMIT, MOMENT_AUDIENCE_LIMIT, MOMENT_IMAGE_LIMIT, MOMENT_TEXT_LIMIT
 
 PARSED_FORMATS = frozenset('.pdf .doc .docx .ppt .pptx .png .jpg .jpeg .webp .gif .bmp .tif .tiff'.split())
 PLAIN_FORMATS = frozenset(
@@ -50,6 +50,14 @@ class TextLimits(BaseModel):
     moment: int = MOMENT_TEXT_LIMIT
 
 
+class MomentPublishLimits(BaseModel):
+    """客户端发布页所用的正文、图片和指定好友上限。"""
+
+    text: int = MOMENT_TEXT_LIMIT
+    images: int = MOMENT_IMAGE_LIMIT
+    audience: int = MOMENT_AUDIENCE_LIMIT
+
+
 class Catalog(BaseModel):
     """服务器已配置的模型与辅助服务。"""
 
@@ -58,6 +66,7 @@ class Catalog(BaseModel):
     text_to_speech: list[ServiceEntry] = []
     media_limits: dict = {}
     text_limits: TextLimits = TextLimits()
+    moment_publish_limits: MomentPublishLimits = MomentPublishLimits()
 
 
 EnvName = Annotated[str, StringConstraints(pattern = r'^[A-Za-z_][A-Za-z0-9_]*$')]

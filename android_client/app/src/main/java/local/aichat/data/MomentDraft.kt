@@ -4,10 +4,28 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal const val DEFAULT_MOMENT_PHOTO_NAME = "图片.png"
-internal const val MOMENT_AUDIENCE_LIMIT = 100
 
-internal fun Collection<String>?.isValidMomentAudience(): Boolean =
-    this == null || size in 1..MOMENT_AUDIENCE_LIMIT
+/** 服务目录给出首次发帖的限制，草稿保存和冻结请求的重试各自保留原内容。 */
+internal data class MomentPublishLimits(
+    val textLength: Int,
+    val imageCount: Int,
+    val audienceCount: Int,
+) {
+    fun acceptsAudience(audience: Collection<String>?): Boolean =
+        audience == null || audience.size in 1..audienceCount
+
+    fun accepts(text: String, photoCount: Int, audience: Collection<String>?): Boolean =
+        text.fitsTextLimit(textLength) && photoCount <= imageCount && acceptsAudience(audience) &&
+            (text.isNotEmpty() || photoCount > 0)
+
+    companion object {
+        fun from(value: JSONObject) = MomentPublishLimits(
+            textLength = value.getInt("text"),
+            imageCount = value.getInt("images"),
+            audienceCount = value.getInt("audience"),
+        )
+    }
+}
 
 internal fun normalizedMediaName(raw: String?, fallback: String): String =
     raw?.takeIf(String::isNotBlank) ?: fallback

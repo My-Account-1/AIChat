@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from starlette.concurrency import run_in_threadpool
 
 from aichat.api.dependencies import ApiServices, CurrentAccount
-from aichat.contract import MOMENT_AUDIENCE_LIMIT, MOMENT_TEXT_LIMIT
+from aichat.contract import MOMENT_AUDIENCE_LIMIT, MOMENT_IMAGE_LIMIT, MOMENT_TEXT_LIMIT
 
 Text = Annotated[str, StringConstraints(strip_whitespace = True, max_length = MOMENT_TEXT_LIMIT)]
 
@@ -17,11 +17,11 @@ class NewPost(BaseModel):
     """受众为空值时使用当前好友，可显式指定角色列表。"""
 
     id: UUID
-    text: Text = ''
-    image_ids: list[UUID] = Field(default_factory = list, max_length = 9)
+    text: str = Field(default = '', json_schema_extra = {'maxLength': MOMENT_TEXT_LIMIT})
+    image_ids: list[UUID] = Field(default_factory = list, json_schema_extra = {'maxItems': MOMENT_IMAGE_LIMIT})
     audience: Annotated[
         set[UUID],
-        Field(min_length = 1, json_schema_extra = {'maxItems': MOMENT_AUDIENCE_LIMIT}),
+        Field(json_schema_extra = {'minItems': 1, 'maxItems': MOMENT_AUDIENCE_LIMIT}),
     ] | None = None
 
 
@@ -54,7 +54,7 @@ def feed(
 async def publish(body: NewPost, account_id: CurrentAccount, service: ApiServices):
     value = await run_in_threadpool(
         service.moments.user_publish, account_id = account_id, post_id = str(body.id),
-        text = body.text, images = list(dict.fromkeys(map(str, body.image_ids))),
+        text = body.text, images = list(map(str, body.image_ids)),
         audience = sorted(map(str, body.audience)) if body.audience is not None else None,
     )
     return value
