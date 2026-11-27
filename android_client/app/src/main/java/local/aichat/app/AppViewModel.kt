@@ -1896,12 +1896,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    internal fun groupMembers(origin: ActionOrigin, id: String, roles: Set<String>, saved: () -> Unit) =
+    internal fun groupMembers(
+        origin: ActionOrigin,
+        id: String,
+        added: Set<String>,
+        removed: Set<String>,
+        saved: () -> Unit,
+    ) =
         actions.submit(target = ActionTarget.Group(id), origin = origin, completed = saved) { session ->
             chats.groupCommand(
                 path = "/v1/groups/$id/members",
                 method = "PUT",
-                body = JSONObject().put("role_ids", JSONArray(roles.toList())),
+                body = JSONObject()
+                    .put("add_role_ids", JSONArray(added.toList()))
+                    .put("remove_role_ids", JSONArray(removed.toList())),
                 session = session,
             )
         }

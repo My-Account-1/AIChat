@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from starlette.concurrency import run_in_threadpool
 
 from aichat.api.dependencies import ApiServices, CurrentAccount
@@ -29,10 +29,13 @@ class GroupChanges(BaseModel):
     allow_autonomy: bool | None = None
 
 
-class MemberSelection(BaseModel):
-    """以稳定角色 ID 表示这一批管理操作后的成员名单。"""
+class MemberChanges(BaseModel):
+    """以稳定角色 ID 表示本次加入和移除的角色。"""
 
-    role_ids: set[UUID] = Field(max_length = 100)
+    model_config = ConfigDict(extra = 'forbid')
+
+    add_role_ids: set[UUID] = Field(max_length = 100)
+    remove_role_ids: set[UUID] = Field(max_length = 100)
 
 
 class GroupNickname(BaseModel):
@@ -89,14 +92,15 @@ async def update(
 
 @router.put('/{group_id}/members')
 async def members(
-    group_id: str, body: MemberSelection, account_id: CurrentAccount, service: ApiServices
+    group_id: str, body: MemberChanges, account_id: CurrentAccount, service: ApiServices
 ):
     return await modify(
         service,
         account_id,
-        service.groups.set_members,
+        service.groups.update_members,
         group_id = group_id,
-        role_ids = set(map(str, body.role_ids)),
+        add_role_ids = set(map(str, body.add_role_ids)),
+        remove_role_ids = set(map(str, body.remove_role_ids)),
     )
 
 

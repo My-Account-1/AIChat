@@ -629,8 +629,8 @@ internal fun AppNavigation(
                             )
                             Page.NewGroup -> SelectGroupMembers(
                                 state = state, busy = state.isBusy(ActionTarget.Group(entry.key)), group = null, back = ::back,
-                            ) { title, roles ->
-                                model.createGroup(origin = actionOrigin, requestId = entry.key, title = title, roles = roles) { id ->
+                            ) { title, added, _ ->
+                                model.createGroup(origin = actionOrigin, requestId = entry.key, title = title, roles = added) { id ->
                                     if (stack.last().key == entry.key) {
                                         back()
                                         back()
@@ -746,8 +746,10 @@ internal fun AppNavigation(
                                             account = account,
                                         )
                                     },
-                                ) { _, roles ->
-                                    model.groupMembers(actionOrigin, group.id, roles) { if (stack.last().key == entry.key) back() }
+                                ) { _, added, removed ->
+                                    model.groupMembers(
+                                        origin = actionOrigin, id = group.id, added = added, removed = removed,
+                                    ) { if (stack.last().key == entry.key) back() }
                                 }
                             }
                             is Page.GroupInfo -> GroupSettings(

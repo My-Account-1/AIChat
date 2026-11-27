@@ -29,7 +29,7 @@ import local.aichat.data.SharedGroup
 import local.aichat.ui.*
 import org.json.JSONObject
 
-private fun validGroupSelection(selected: List<String>, validIds: Set<String>): Set<String> =
+private fun validGroupSelection(selected: Collection<String>, validIds: Set<String>): Set<String> =
     selected.filterTo(LinkedHashSet()) { it in validIds }
 
 private data class PendingRoleNickname(
@@ -60,7 +60,7 @@ internal fun SelectGroupMembers(
     model: AppViewModel? = null,
     back: () -> Unit,
     rename: ((AccountScope, String, String) -> Boolean)? = null,
-    save: (String, Set<String>) -> Unit,
+    save: (title: String, added: Set<String>, removed: Set<String>) -> Unit,
 ) {
     val identity = state.identityKey
     val targetGroupId = group?.id
@@ -69,21 +69,22 @@ internal fun SelectGroupMembers(
     var pendingNickname by remember(state.accountScope, targetGroupId) {
         mutableStateOf<PendingRoleNickname?>(null)
     }
-    var selected by
-        rememberSaveable(identity, targetGroupId) {
-            mutableStateOf<List<String>>(
-                ArrayList(group?.members.orEmpty().filter { it.active }.map { it.roleId })
-            )
-        }
+    var additions by rememberSaveable(identity, targetGroupId) { mutableStateOf(arrayListOf<String>()) }
+    var removals by rememberSaveable(identity, targetGroupId) { mutableStateOf(arrayListOf<String>()) }
+    val activeIds = remember(group) {
+        group?.members.orEmpty().filter { it.active }.mapTo(HashSet()) { it.roleId }
+    }
     val term = memberSearch.trim()
     val candidates = remember(state.chat.friends) {
         state.chat.friends.filter { it.state != "revoked" }.sortedBy(Friend::displayName)
     }
     val validIds = remember(candidates) { candidates.mapTo(HashSet()) { it.id } }
-    val effectiveSelected = remember(selected, validIds) { validGroupSelection(selected, validIds) }
+    val effectiveSelected = remember(activeIds, additions, removals, validIds) {
+        validGroupSelection(activeIds + additions - removals.toSet(), validIds)
+    }
     val latestIdentity by rememberUpdatedState(identity)
     val latestTargetGroupId by rememberUpdatedState(targetGroupId)
-    val latestGroup by rememberUpdatedState(group)
+    val latestActiveIds by rememberUpdatedState(activeIds)
     val latestValidIds by rememberUpdatedState(validIds)
     val latestBusy by rememberUpdatedState(busy)
     val latestSave by rememberUpdatedState(save)
@@ -123,11 +124,13 @@ internal fun SelectGroupMembers(
                         .heightIn(min = 56.dp)
                         .toggleable(value = checked, enabled = !busy, role = Role.Checkbox) {
                             value ->
-                            if (!latestBusy && latestIdentity == identity && latestTargetGroupId == targetGroupId) {
-                                val current = validGroupSelection(selected, latestValidIds)
-                                selected = ArrayList(
-                                    if (value && friend.id in latestValidIds) current + friend.id else current - friend.id
-                                )
+                            if (!latestBusy && latestIdentity == identity && latestTargetGroupId == targetGroupId &&
+                                friend.id in latestValidIds
+                            ) {
+                                val id = friend.id
+                                val active = id in latestActiveIds
+                                additions = ArrayList(if (value && !active) additions.toSet() + id else additions - id)
+                                removals = ArrayList(if (!value && active) removals.toSet() + id else removals - id)
                             }
                         }
                         .padding(horizontal = 10.dp, vertical = 6.dp),
@@ -179,9 +182,10 @@ internal fun SelectGroupMembers(
                 enabled = !busy && (group != null || (title.isNotBlank() && effectiveSelected.isNotEmpty())),
                 click = {
                     if (!latestBusy && latestIdentity == identity && latestTargetGroupId == targetGroupId) {
-                        val current = validGroupSelection(selected, latestValidIds)
-                        if (latestGroup != null || (title.isNotBlank() && current.isNotEmpty())) {
-                            latestSave(title.trim(), current)
+                        val added = validGroupSelection(additions, latestValidIds)
+                        val removed = validGroupSelection(removals, latestValidIds)
+                        if (targetGroupId != null || (title.isNotBlank() && added.isNotEmpty())) {
+                            latestSave(title.trim(), added, removed)
                         }
                     }
                 },

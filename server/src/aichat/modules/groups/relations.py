@@ -300,20 +300,32 @@ class Groups:
                 )
             return emit_group(session = session, room = room, account_id = account_id)
 
-    def set_members(self, *, account_id: str, group_id: str, role_ids: set[str]) -> dict:
+    def update_members(
+        self, *, account_id: str, group_id: str, add_role_ids: set[str], remove_role_ids: set[str],
+    ) -> dict:
+        """把本次加入和移除合并到事务内的个人群成员名单。"""
         with self.database.session(write = True) as session:
             room = self._room(session = session, account_id = account_id, group_id = group_id)
-            self._available(session = session, account_id = account_id, role_ids = role_ids)
-            sequence = last_sequence(session = session, group_id = group_id)
+            if add_role_ids & remove_role_ids:
+                raise AccountError(message = '同一角色只能加入或移除一次')
             active = {
                 member.role_id: member for member, _ in members(session = session, group_id = group_id)
             }
-            removed = [active[role_id] for role_id in active.keys() - role_ids]
+            role_ids = (active.keys() - remove_role_ids) | add_role_ids
+            added = role_ids - active.keys()
+            removed = [active[role_id] for role_id in sorted(active.keys() - role_ids)]
+            if not added and not removed:
+                return current_projection(
+                    session = session, account_id = account_id, kind = SyncKind.GROUP, entity_id = group_id,
+                )
+
+            self._available(session = session, account_id = account_id, role_ids = role_ids)
+            sequence = last_sequence(session = session, group_id = group_id)
             cleared_failure = any(member.failed_task_id is not None for member in removed)
             with freeze_on_loss(session = session, account_id = account_id):
                 for member in removed:
                     leave(session = session, member = member, sequence = sequence)
-                for role_id in sorted(role_ids - active.keys()):
+                for role_id in sorted(added):
                     enter(session = session, room = room, role_id = role_id, sequence = sequence)
             value = emit_group(session = session, room = room, account_id = account_id)
             if cleared_failure:
