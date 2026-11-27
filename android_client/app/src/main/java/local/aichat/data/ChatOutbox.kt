@@ -24,6 +24,7 @@ private const val MESSAGE_ASSET_UNAVAILABLE = "message_asset_unavailable"
 /** 本机发件箱负责附件生命周期、会话投递顺序和重试。 */
 internal class ChatOutbox(private val accounts: AccountRepository, private val media: MediaRepository) {
     private val local = accounts.local
+    private val submissions = local.chatSubmissions
     private val staging = Any()
     private val preparing = Semaphore(2)
     private val workers = Semaphore(3)
@@ -136,7 +137,7 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
                 enqueued = accounts.commit(session) {
                     local.readProjection {
                         if (access != null && !allows(access(session))) return@readProjection false
-                        local.enqueue(
+                        submissions.enqueue(
                             session = session, conversationId = conversation, id = id, text = "",
                             links = MessageLinks(asset = asset), membershipId = membership,
                         )
@@ -160,7 +161,7 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
             ensureActive()
             val rows = try {
                 synchronized(staging) {
-                    val queued = local.outbox(session)
+                    val queued = submissions.outbox(session)
                     media.cleanStaged(session, queued.mapNotNullTo(stagingIds.toMutableSet()) { it.links.asset?.id })
                     queued
                 }
@@ -185,7 +186,7 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
                             val outcome = try {
                                 workers.withPermit {
                                     val scope = accounts.projectionScope(session)
-                                    val head = local.nextPending(session, conversation) ?: return@withPermit Attempt.Empty
+                                    val head = submissions.nextPending(session, conversation) ?: return@withPermit Attempt.Empty
                                     send(scope, conversation, head)
                                     Attempt.Done
                                 }
@@ -216,7 +217,7 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
     private suspend fun upload(scope: ProjectionScope, message: ChatMessage, asset: MediaAsset): MediaAsset {
         val session = scope.session
         val uploaded = media.uploadStaged(scope, asset) { confirmed ->
-            local.confirmUpload(session, message.id, message.links.copy(asset = confirmed))
+            submissions.confirmUpload(session, message.id, message.links.copy(asset = confirmed))
         }
         try {
             media.cacheUploaded(session, asset, uploaded)
@@ -276,7 +277,7 @@ internal class ChatOutbox(private val accounts: AccountRepository, private val m
         try {
             accounts.commitProjection(scope) {
                 if (disposition == RequestDisposition.Rejected) {
-                    local.outboxStatus(scope.session, message.id, "failed")
+                    submissions.markFailed(scope.session, message.id)
                     backoff.remove(conversation)
                     markChanged(scope.session)
                 } else {

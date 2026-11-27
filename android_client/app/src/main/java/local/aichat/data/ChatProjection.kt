@@ -51,8 +51,8 @@ internal class ChatProjection(private val store: LocalStore) {
             presets = merge(chat.presets, delta("preset"), CharacterPreset::id) {
                 CharacterPreset(it.getString("id"), it.getJSONObject("config"))
             },
-            drafts = store.drafts(session),
-            outbox = store.outbox(session),
+            drafts = store.chatSubmissions.drafts(session),
+            outbox = store.chatSubmissions.outbox(session),
             defaults = delta("defaults").lastOrNull()?.value ?: chat.defaults,
             activityLimits = delta("activity_limits").lastOrNull()?.value ?: chat.activityLimits,
             catalog = store.cache(session).catalog ?: chat.catalog,

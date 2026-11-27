@@ -170,7 +170,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val projection = Mutex()
     private val localWrites = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     private val pendingDrafts = mutableMapOf<Pair<String, String>, ChatDraft>()
-    private val draftSubmissions = ChatDraftSubmissions(accounts.local)
+    private val submissionStore = accounts.local.chatSubmissions
+    private val draftSubmissions = ChatDraftSubmissions(submissionStore)
     private val draftSelections = mutableMapOf<Pair<String, String>, Pair<String, TextRange>>()
     private val submissions = mutableMapOf<Pair<String, String>, Job>()
     private var activeConfirmationEntry: String? = null
@@ -1342,7 +1343,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         localWrites.trySend {
             if (pendingDrafts[key] !== updated) return@trySend
             projection.withLock {
-                withContext(Dispatchers.IO) { accounts.local.saveDraft(session, conversationId, updated) }
+                withContext(Dispatchers.IO) { submissionStore.saveDraft(session, conversationId, updated) }
                 if (pendingDrafts[key] === updated) pendingDrafts.remove(key)
             }
         }
@@ -1453,7 +1454,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                     conversationId = conversationId,
                                     membershipId = membershipId,
                                 ) {
-                                    accounts.local.enqueue(session, row)
+                                    submissionStore.enqueue(session, row)
                                     true
                                 }
                             }
@@ -1468,7 +1469,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             if (pendingBefore != null && sameDraftRevision(pendingBefore, originalDraft)) {
                                 val observed = try {
                                     withContext(Dispatchers.IO) {
-                                        accounts.local.draftVersion(session, conversationId)
+                                        submissionStore.draftVersion(session, conversationId)
                                     }
                                 } catch (_: SQLiteException) {
                                     null
@@ -1541,7 +1542,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             conversationId = conversationId,
                             membershipId = membershipId,
                         ) {
-                            accounts.local.enqueue(session, row)
+                            submissionStore.enqueue(session, row)
                             true
                         }
                     }
@@ -1557,7 +1558,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                 conversationId = conversationId,
                                 membershipId = membershipId,
                             ) {
-                                accounts.local.retryOutbox(
+                                submissionStore.retryOutbox(
                                     session = session,
                                     conversationId = conversationId,
                                     id = id,

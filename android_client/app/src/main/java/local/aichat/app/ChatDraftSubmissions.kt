@@ -6,7 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import local.aichat.data.ChatDraft
 import local.aichat.data.ChatMessage
-import local.aichat.data.LocalStore
+import local.aichat.data.ChatSubmissionStore
 import local.aichat.data.MessageLinks
 import local.aichat.data.Session
 
@@ -30,7 +30,7 @@ internal class DraftReservation internal constructor(
 )
 
 /** 提交期间保留完整修订，失败时沿用同一发件标识提供重试和恢复。 */
-internal class ChatDraftSubmissions(private val store: LocalStore) {
+internal class ChatDraftSubmissions(private val store: ChatSubmissionStore) {
     private data class Account(val server: String, val user: String)
     private data class Key(val account: Account, val conversation: String)
     private data class RetainedEntry(val message: ChatMessage, val diskBaseline: Long? = null)
