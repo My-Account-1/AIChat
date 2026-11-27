@@ -418,12 +418,7 @@ internal fun AppNavigation(
                                 model = model,
                                 entryKey = entry.key,
                                 back = ::back,
-                                saved = {
-                                    if (stack.last().key == entry.key) {
-                                        holder.removeState(stack[stack.lastIndex - 1].key)
-                                        back()
-                                    }
-                                },
+                                saved = { if (stack.last().key == entry.key) back() },
                             )
                             Page.Profile -> ProfilePage(state, model, nickname = { push(Page.Nickname) }, back = ::back)
                             Page.Nickname -> NicknamePage(
