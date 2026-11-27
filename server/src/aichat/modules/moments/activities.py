@@ -64,9 +64,10 @@ class MomentDecision(BaseModel):
 
 @dataclass
 class MomentInput:
-    """当前动态与首批触发项分开，便于发布时重新校验。"""
+    """本轮关注与实际领取的评论分别记录，发布时按当前访问资格复核。"""
 
     focus: list[dict]
+    event_ids: list[str]
     threads: dict[str, list[dict]]
     intent: str
     pictures: list[tuple[str, str]]
@@ -129,6 +130,10 @@ class MomentActivity:
             )
             session.add(instance = clock)
         return clock
+
+    @staticmethod
+    def _waiting_for_event(clock: MomentClock | None) -> bool:
+        return clock is not None and clock.explicit and clock.due_at is None
 
     def pump(self, *, now: float) -> None:
         """合并待响应评论，明确触发可以抢在尚未开始的例行活动前面。"""
@@ -210,13 +215,16 @@ class MomentActivity:
             has_event = session.scalar(statement = pending.limit(1)) is not None
             if has_event:
                 task.activity_kind = kind = 'event'
-            clock = None if kind == 'event' else session.get(entity = MomentClock, ident = (role.id, kind))
             if kind == 'event':
                 if not has_event:
                     task.status = 'paused'
                     return False
                 direct = session.scalar(statement = pending.where(MomentEvent.user_input.is_(True)).limit(1)) is not None
+                clock = session.get(entity = MomentClock, ident = (role.id, 'browse'))
+                if not (role.config.get(CLOCK_SETTINGS['browse']) and self._waiting_for_event(clock)):
+                    clock = None
             else:
+                clock = session.get(entity = MomentClock, ident = (role.id, kind))
                 if (
                     not role.config.get(CLOCK_SETTINGS[kind]) or clock is None
                     or clock.due_at is None or clock.due_at > now
@@ -254,6 +262,9 @@ class MomentActivity:
             role = session.get(entity = Role, ident = task.role_id)
             current = records(session = session, account_id = task.account_id, viewer_id = task.role_id, history = False)
             kind = task.activity_kind
+            snapshot = task.config_snapshot
+            anchors = snapshot['focus_ids']
+            intent = snapshot['intent'] if snapshot['intent_revision'] == role.memory_revision else ''
             threads = {}
             focus = []
             pictures = []
@@ -265,7 +276,6 @@ class MomentActivity:
                 query = current.where(MomentRecord.author_id == role.id, MomentRecord.post_id.is_(None))
                 order = (MomentRecord.seq.desc(),)
             else:
-                anchors = task.config_snapshot['focus_ids']
                 order = (MomentRecord.seq,)
                 if anchors:
                     query = current.where(MomentRecord.id.in_(anchors))
@@ -282,7 +292,20 @@ class MomentActivity:
                         MomentRecord.author_id != role.id,
                         MomentRecord.id.not_in(pending_events),
                     )
-            for row in session.scalars(statement = query.order_by(*order).limit(self.options.moment_batch)):
+            selected = list(session.scalars(statement = query.order_by(*order).limit(self.options.moment_batch)))
+            event_ids = [row.id for row in selected] if kind == 'event' else []
+            if event_ids and anchors:
+                previous_focus = list(session.scalars(
+                    statement = current.where(MomentRecord.id.in_(anchors))
+                    .order_by(MomentRecord.seq)
+                    .limit(self.options.moment_batch),
+                ))
+                if previous_focus:
+                    triggering = set(event_ids)
+                    selected.extend(row for row in previous_focus if row.id not in triggering)
+                else:
+                    intent = ''
+            for row in selected:
                 post_id = row.post_id or row.id
                 focus.append(record_payload(row = row) | {'text': body(row)})
                 if post_id not in threads:
@@ -296,11 +319,9 @@ class MomentActivity:
                     ]
             return MomentInput(
                 focus = focus,
+                event_ids = event_ids,
                 threads = threads,
-                intent = (
-                    task.config_snapshot['intent']
-                    if task.config_snapshot['intent_revision'] == role.memory_revision else ''
-                ),
+                intent = intent,
                 pictures = pictures,
                 memory_revision = role.memory_revision,
             )
@@ -380,7 +401,7 @@ class MomentActivity:
             )
 
     @staticmethod
-    def _settle_events(*, session: Session, task: ReplyTask, comment_ids: set[str]) -> None:
+    def _settle_events(*, session: Session, task: ReplyTask, comment_ids: list[str]) -> None:
         """完成与重试耗尽时，结算本轮选中的同类评论触发。"""
         session.execute(
             statement = update(MomentEvent)
@@ -457,11 +478,11 @@ class MomentActivity:
                         self.schedule.private_from_moment(session = session, task = task, role = role, intent = action.text)
                 except AccountError:
                     continue
-            if kind == 'event' and context.focus:
+            if context.event_ids:
                 self._settle_events(
                     session = session,
                     task = task,
-                    comment_ids = {item['id'] for item in context.focus},
+                    comment_ids = context.event_ids,
                 )
             if kind != 'publish' and error is None:
                 for ident in context.records:
@@ -476,9 +497,9 @@ class MomentActivity:
                 memory_revision = context.memory_revision,
                 now = now,
             )
-            if kind == 'event' and error is None:
-                publish_clock = session.get(entity = MomentClock, ident = (role.id, 'publish'))
-                if publish_clock is not None and publish_clock.due_at is None:
+            if context.event_ids and error is None:
+                publish_clock = self._clock(session = session, role = role, kind = 'publish', now = now)
+                if self._waiting_for_event(publish_clock):
                     publish_clock.due_at = now
             task.status = 'failed' if error else 'done'
             task.error = error
@@ -503,7 +524,7 @@ class MomentActivity:
         clock.explicit = explicit
         clock.intent = action.intent if explicit else ''
         clock.intent_revision = memory_revision if explicit else None
-        clock.focus_ids = focus_ids if explicit and clock.kind == 'browse' else []
+        clock.focus_ids = focus_ids[:self.options.moment_batch] if explicit and clock.kind == 'browse' else []
         if explicit:
             clock.due_at = now + action.delay_seconds if action.delay_seconds is not None else None
         else:
@@ -514,7 +535,7 @@ class MomentActivity:
         *,
         task_id: str,
         expected_generation: int | None = None,
-        focus_ids: set[str] | None = None,
+        event_ids: list[str] | None = None,
     ) -> None:
         """前置读取或异常清理遇范围变化时，事件任务按统一上限重试并在耗尽后结算本批事件。"""
         now = time.time()
@@ -538,8 +559,8 @@ class MomentActivity:
                 ):
                     return
                 if role is not None:
-                    if focus_ids is not None:
-                        settled_ids = focus_ids
+                    if event_ids is not None:
+                        settled_ids = event_ids
                     else:
                         pending = self._pending(session = session, role = role)
                         eligible_ids = pending.with_only_columns(MomentRecord.id)
@@ -552,7 +573,7 @@ class MomentActivity:
                             )
                             .values(handled = True)
                         )
-                        settled_ids = set(
+                        settled_ids = list(
                             session.scalars(
                                 statement = pending
                                 .where(MomentEvent.user_input.is_(not task.autonomous))
@@ -653,7 +674,9 @@ class MomentActivity:
             data = json.dumps(obj = {
                 '角色': {'id': task.role_id, '昵称': profile['nickname'], '设定': profile['persona']},
                 '用户': snapshot['user'], '本次活动': task.activity_kind, '上次预约意图': context.intent,
-                '本轮关注': context.focus, '可互动的动态与评论': context.threads,
+                '本轮关注': context.focus,
+                '本轮触发评论': context.event_ids,
+                '可互动的动态与评论': context.threads,
                 '相关回忆': json.loads(recall.evidence()),
                 '当前时间': datetime.now(tz = ZoneInfo(key = snapshot['user']['timezone'])).isoformat(),
             }, ensure_ascii = False)
@@ -729,7 +752,7 @@ class MomentActivity:
                     self._fail_unprepared(
                         task_id = task.id,
                         expected_generation = task.generation,
-                        focus_ids = {item['id'] for item in context.focus},
+                        event_ids = context.event_ids,
                     )
                 except Exception:
                     logger.exception('朋友圈任务异常后未能释放占位 %s', task.id)
