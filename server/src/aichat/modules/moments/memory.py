@@ -8,11 +8,11 @@ from typing import TYPE_CHECKING
 from sqlalchemy import bindparam, column, delete, func, literal_column, or_, select, table, text
 from sqlalchemy.orm import Session
 
-from aichat.adapters.credentials import CredentialFailure
-from aichat.adapters.dashscope import DashScope, RetrievalUnavailable
+from aichat.adapters.dashscope import DashScope
 from aichat.config import MemoryOptions
 from aichat.modules.accounts import AccountError
 from aichat.modules.memory.encoding import IndexEncoding
+from aichat.modules.memory.ranking import rerank_order, select_candidates
 from aichat.modules.memory.scope import MOMENTS as SOURCE
 from aichat.modules.memory.scope import MemoryScope, moment_role
 from aichat.modules.memory.text import keyword_excerpt, normalize, terms
@@ -182,15 +182,20 @@ class MomentMemory:
                         .limit(self.options.candidates)
                     )
                 )
-            fused = {}
-            found = {}
-            lexical_ids = {row.id for row in lexical}
-            for ranking in (lexical, semantic):
-                for position, row in enumerate(ranking, start = 1):
-                    fused[row.id] = fused.get(row.id, 0) + 1 / (60 + position)
-                    found[row.id] = row
-            top = sorted(found.values(), key = lambda row: (fused[row.id], row.seq), reverse = True)
-            return self._payloads(session = session, rows = top[:self.options.rerank_candidates]), lexical_ids
+            keyword_order = [row.seq for row in lexical]
+            vector_order = [row.seq for row in semantic]
+            by_sequence = {row.seq: row for row in (*lexical, *semantic)}
+            # 朋友圈按单条记录索引，向量候选均整体符合筛选条件。
+            top, keyword_positions, _ = select_candidates(
+                keyword_order = keyword_order,
+                vector_order = vector_order,
+                keyword_matches = set(keyword_order),
+                complete_vectors = set(vector_order),
+                latest_sequence = lambda key: key,
+                limit = self.options.rerank_candidates,
+            )
+            rows = self._payloads(session = session, rows = [by_sequence[key] for key in top])
+            return rows, keyword_positions
 
     async def search_hits(
         self, *, scope: MemoryScope, request: 'SearchRequest', query: str, vector: bytes | None,
@@ -198,19 +203,21 @@ class MomentMemory:
         query_error: str | None,
     ) -> dict:
         """沿用本次的查询向量，按动态组织命中与附近评论。"""
-        rows, lexical = await asyncio.to_thread(
+        rows, keyword_positions = await asyncio.to_thread(
             self._candidates, scope = scope, request = request, query = query, vector = vector, excluded = excluded,
         )
-        if rows and vector is not None:
-            try:
-                scores = await self.semantic.rerank(
-                    query = query, texts = [row['text'] for row in rows], account_id = scope.account_id, task_id = task_id,
-                    validate = validate,
-                )
-                rows = [rows[i] for i in sorted(scores, key = lambda i: (-scores[i], i))
-                        if scores[i] >= self.options.rerank_min_score or rows[i]['id'] in lexical]
-            except (CredentialFailure, RetrievalUnavailable) as error:
-                query_error = str(error)
+        order, error = await rerank_order(
+            semantic = self.semantic if vector is not None else None,
+            query = query,
+            texts = [row['text'] for row in rows],
+            keyword_positions = keyword_positions,
+            min_score = self.options.rerank_min_score,
+            account_id = scope.account_id,
+            task_id = task_id,
+            validate = validate,
+        )
+        if order is not None:
+            rows = [rows[index] for index in order]
         hits = []
         for row in rows[:request.limit]:
             nearby = await asyncio.to_thread(
@@ -226,7 +233,11 @@ class MomentMemory:
                 if item['match']:
                     item['excerpt'] = item['text']
             hits.append(nearby)
-        return {'hits': hits, 'query_error': query_error, 'keyword_fallback': vector is None}
+        return {
+            'hits': hits,
+            'query_error': error if error is not None else query_error,
+            'keyword_fallback': vector is None,
+        }
 
     def clear(self) -> None:
         with self.database.session(write = True) as session:

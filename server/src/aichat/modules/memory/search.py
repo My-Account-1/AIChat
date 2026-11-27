@@ -18,6 +18,7 @@ from aichat.modules.accounts import AccountError
 from aichat.modules.chat.messages import message_payloads
 from aichat.modules.media.assets import memory_body
 from aichat.modules.groups.relations import model_roster
+from aichat.modules.memory.ranking import rerank_order, select_candidates
 from aichat.modules.memory.scope import Access, MemoryScope, access, invalidate_memory, query_validator, sources
 from aichat.storage.groups import GroupName
 from aichat.modules.memory.text import keyword_excerpt, normalize, terms
@@ -106,7 +107,7 @@ class Candidates:
     """记录候选顺序、文字命中及无需重排即可采用的候选。"""
 
     parts: list[list[Match]]
-    lexical: set[int]
+    keyword_positions: set[int]
     ranked_locally: list[list[Match]]
 
 
@@ -425,21 +426,23 @@ class Memory:
                 by_chunk.update(chunk_parts(
                     session = session, ids = [key for key in semantic if key not in by_chunk], conditions = conditions,
                 ))
-        # 词项权重只由真正命中筛选条件的正文计算。
-        chunk_terms = {
-            key: set(terms('\n'.join(item.excerpt for item in parts))) & query_terms
+        # 词项命中只按符合筛选条件的正文判断。
+        keyword_matches = {
+            key
             for key, parts in by_chunk.items()
+            if query_terms.intersection(terms('\n'.join(item.excerpt for item in parts)))
         }
-        fused = {}
-        for ranking in (lexical, semantic):
-            for rank, key in enumerate(ranking, start = 1):
-                fused[key] = fused.get(key, 0) + 1 / (40 + rank)
-        ordered = sorted(fused, key = lambda key: (-fused[key], -by_chunk[key][-1].row.seq, key))
-        rerank = ordered[: self.options.rerank_candidates]
-        local = [key for key in ordered if chunk_terms[key] or key in complete][: self.options.rerank_candidates]
+        rerank, keyword_positions, local = select_candidates(
+            keyword_order = lexical,
+            vector_order = semantic,
+            keyword_matches = keyword_matches,
+            complete_vectors = set(complete),
+            latest_sequence = lambda key: by_chunk[key][-1].row.seq,
+            limit = self.options.rerank_candidates,
+        )
         return Candidates(
             parts = [by_chunk[key] for key in rerank],
-            lexical = {index for index, key in enumerate(rerank) if chunk_terms[key]},
+            keyword_positions = keyword_positions,
             ranked_locally = [by_chunk[key] for key in local],
         )
 
@@ -594,23 +597,17 @@ class Memory:
             vector = vector,
             excluded = excluded or set(),
         )
-        ranked = candidates.ranked_locally
-        if candidates.parts and vector is not None:
-            try:
-                scores = await self.semantic.rerank(
-                    query = query,
-                    texts = ['\n'.join(item.excerpt for item in parts) for parts in candidates.parts],
-                    account_id = scope.account_id,
-                    task_id = task_id,
-                    validate = validate,
-                )
-                ranked = [
-                    candidates.parts[index]
-                    for index in sorted(scores, key = lambda key: (-scores[key], key))
-                    if scores[index] >= self.options.rerank_min_score or index in candidates.lexical
-                ]
-            except (CredentialFailure, RetrievalUnavailable) as error:
-                query_error = str(error)
+        order, error = await rerank_order(
+            semantic = self.semantic if vector is not None else None,
+            query = query,
+            texts = ['\n'.join(item.excerpt for item in parts) for parts in candidates.parts],
+            keyword_positions = candidates.keyword_positions,
+            min_score = self.options.rerank_min_score,
+            account_id = scope.account_id,
+            task_id = task_id,
+            validate = validate,
+        )
+        ranked = candidates.ranked_locally if order is None else [candidates.parts[index] for index in order]
         hits = await asyncio.to_thread(
             self._hits,
             scope = scope,
@@ -622,7 +619,7 @@ class Memory:
         return {
             'hits': hits,
             'semantic_status': status,
-            'query_error': query_error,
+            'query_error': error if error is not None else query_error,
             'keyword_fallback': vector is None,
         }
 
