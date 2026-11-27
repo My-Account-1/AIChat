@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from aichat.config import Settings
 from aichat.contract import SyncKind
 from aichat.modules.accounts import AccountError
+from aichat.modules.creation import check_creation_content, creation_fingerprint
 from aichat.modules.memory.scope import invalidate_memory
 from aichat.modules.moments.access import freeze_on_loss
 from aichat.modules.activity.schedule import ActivitySchedule, cancel_wakes
@@ -229,8 +230,9 @@ class Groups:
     def create(
         self, *, account_id: str, title: str, role_ids: set[str], group_id: str | None = None
     ) -> dict:
-        """建群重试复用已有会话，成员和同步事件只写一次。"""
+        """按首次提交创建群和成员，原样重试返回同一个群。"""
         group_id = group_id or str(uuid4())
+        fingerprint = creation_fingerprint(content = {'title': title, 'roles': sorted(role_ids)})
         with self.database.session(write = True) as session:
             conversation = session.get(entity = Conversation, ident = group_id)
             if conversation is not None:
@@ -241,13 +243,23 @@ class Groups:
                 )
                 if room is None or room.state == 'dissolved':
                     raise AccountError(message = '群聊标识已使用', status = 409)
+                check_creation_content(
+                    saved = room.creation_fingerprint,
+                    requested = fingerprint,
+                    edit_location = '群聊列表',
+                )
                 return current_projection(
                     session = session, account_id = account_id, kind = SyncKind.GROUP, entity_id = group_id,
                 )
             self._available(session = session, account_id = account_id, role_ids = role_ids)
             session.add(instance = Conversation(id = group_id, account_id = account_id, kind = ConversationKind.GROUP))
             session.flush()
-            room = GroupRoom(id = group_id, title = title, created_at = datetime.now(tz = UTC).isoformat())
+            room = GroupRoom(
+                id = group_id,
+                title = title,
+                creation_fingerprint = fingerprint,
+                created_at = datetime.now(tz = UTC).isoformat(),
+            )
             session.add(instance = room)
             session.flush()
             for role_id in sorted(role_ids):

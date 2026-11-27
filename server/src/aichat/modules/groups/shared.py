@@ -14,6 +14,7 @@ from aichat.modules.chat.access import (
     check_shared_generation, require_active_shared, require_shared_member, shared_roster,
 )
 from aichat.modules.chat.conversations import ChatStore, now_text
+from aichat.modules.creation import check_creation_content, creation_fingerprint
 from aichat.modules.groups.inputs import revoke_direct_inputs
 from aichat.modules.groups.relations import enter, last_sequence, leave, members
 from aichat.modules.memory.scope import invalidate_memory
@@ -281,16 +282,32 @@ class SharedGroups:
         self, *, account_id: str, group_id: str, title: str, friend_ids: set[str],
         role_ids: set[str] = frozenset(),
     ) -> dict:
+        """同一创建标识只添加首次提交的真人和角色。"""
+        fingerprint = creation_fingerprint(content = {
+            'title': title,
+            'friends': sorted(friend_ids),
+            'roles': sorted(role_ids),
+        })
         with self.database.session(write = True) as session:
             room = session.get(entity = SharedRoom, ident = group_id)
             if room is not None and room.creator_id == account_id:
+                check_creation_content(
+                    saved = room.group.creation_fingerprint,
+                    requested = fingerprint,
+                    edit_location = '群聊列表',
+                )
                 member = session.get(entity = SharedMember, ident = (group_id, account_id))
                 return self._current(session = session, room = room, member = member)
             if session.get(entity = Conversation, ident = group_id) is not None:
                 raise AccountError(message = '群聊标识已使用', status = 409)
             session.add(instance = Conversation(id = group_id, account_id = account_id, kind = ConversationKind.SHARED))
             session.flush()
-            group = GroupRoom(id = group_id, title = title, created_at = now_text())
+            group = GroupRoom(
+                id = group_id,
+                title = title,
+                creation_fingerprint = fingerprint,
+                created_at = now_text(),
+            )
             session.add(instance = group)
             session.flush()
             room = SharedRoom(

@@ -93,6 +93,7 @@ class RolePreset(Base):
     id: Mapped[str] = mapped_column(primary_key = True)
     account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
     config: Mapped[dict] = mapped_column(JSON)
+    creation_fingerprint: Mapped[str]
     updated_at: Mapped[str]
 
 
@@ -112,6 +113,7 @@ class Role(Base):
     account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'), index = True)
     conversation_id: Mapped[str] = mapped_column(unique = True)
     config: Mapped[dict] = mapped_column(JSON)
+    creation_fingerprint: Mapped[str]
     remark: Mapped[str] = mapped_column(default = '')
     avatar_id: Mapped[str | None] = mapped_column(ForeignKey('shared_avatars.id'))
     memory_revision: Mapped[int] = mapped_column(default = 0)

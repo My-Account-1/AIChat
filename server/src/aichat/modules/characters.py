@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from aichat.adapters.credentials import Credentials
 from aichat.modules.accounts import AccountError, store_avatar
+from aichat.modules.creation import check_creation_content, creation_fingerprint
 from aichat.modules.groups.shared import SharedGroups
 from aichat.modules.moments.store import Moments
 from aichat.modules.groups.relations import remove_revoked, shared_groups
@@ -162,13 +163,20 @@ class Characters:
             )
 
     def create(self, *, account_id: str, value: RoleWrite, role_id: str | None = None) -> dict:
-        """同一创建标识返回既有角色，保持私聊和事件唯一。"""
+        """按首次提交创建角色和私聊，原样重试返回同一角色。"""
         role_id = role_id or str(uuid4())
+        config = value.config.model_dump()
+        fingerprint = creation_fingerprint(content = {'config': config, 'remark': value.remark})
         with self.database.session(write = True) as session:
             existing = session.get(entity = Role, ident = role_id)
             if existing is not None:
                 if existing.account_id != account_id:
                     raise AccountError(message = '角色标识已使用', status = 409)
+                check_creation_content(
+                    saved = existing.creation_fingerprint,
+                    requested = fingerprint,
+                    edit_location = '联系人列表',
+                )
                 return self._confirmed_role(session = session, role = existing)
             if session.get(entity = Account, ident = role_id) is not None:
                 raise AccountError(message = '角色标识已使用', status = 409)
@@ -178,7 +186,8 @@ class Characters:
                 id = role_id,
                 account_id = account_id,
                 conversation_id = conversation_id,
-                config = value.config.model_dump(),
+                config = config,
+                creation_fingerprint = fingerprint,
                 remark = value.remark,
                 avatar_id = store_avatar(session = session, avatar = value.config.avatar),
                 added_at = now_text(),
@@ -321,13 +330,19 @@ class Characters:
         preset_id: str | None = None,
         create_id: str | None = None,
     ) -> dict:
-        """发布新卡片或修改已有卡片，创建重试返回已保存配置。"""
+        """发布新卡片或修改已有卡片，原样重试返回同一张卡片。"""
+        configuration = config.model_dump()
         with self.database.session(write = True) as session:
             if create_id is not None:
                 existing = session.get(entity = RolePreset, ident = create_id)
                 if existing is not None:
                     if existing.account_id != account_id:
                         raise AccountError(message = '预设标识已使用', status = 409)
+                    check_creation_content(
+                        saved = existing.creation_fingerprint,
+                        requested = creation_fingerprint(content = configuration),
+                        edit_location = '角色预设列表',
+                    )
                     return current_projection(
                         session = session, account_id = account_id, kind = SyncKind.PRESET, entity_id = existing.id,
                     )
@@ -339,7 +354,8 @@ class Characters:
                 preset = RolePreset(
                     id = create_id or str(uuid4()),
                     account_id = account_id,
-                    config = config.model_dump(),
+                    config = configuration,
+                    creation_fingerprint = creation_fingerprint(content = configuration),
                     updated_at = now_text(),
                 )
                 session.add(instance = preset)
@@ -351,7 +367,7 @@ class Characters:
                 )
                 if preset is None:
                     raise AccountError(message = '预设不存在', status = 404)
-                preset.config = config.model_dump()
+                preset.config = configuration
                 preset.updated_at = now_text()
             return emit(
                 session = session,

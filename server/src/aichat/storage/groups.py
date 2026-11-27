@@ -13,6 +13,7 @@ class GroupRoom(Base):
     id: Mapped[str] = mapped_column(ForeignKey('conversations.id'), primary_key = True)
     conversation: Mapped[Conversation] = relationship()
     title: Mapped[str]
+    creation_fingerprint: Mapped[str]
     created_at: Mapped[str]
     state: Mapped[str] = mapped_column(default = 'active')
     user_nickname: Mapped[str] = mapped_column(default = '')
