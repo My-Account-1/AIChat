@@ -29,7 +29,7 @@ data class MomentDraft(
     val isEmpty: Boolean
         get() = text.isBlank() && photos.isEmpty() && audience == null
 
-    fun encode() = JSONObject()
+    internal fun toJson() = JSONObject()
         .put("id", id)
         .put("text", text)
         .put(
@@ -44,11 +44,9 @@ data class MomentDraft(
             ),
         )
         .put("audience", audience?.let { JSONArray(it) } ?: JSONObject.NULL)
-        .toString()
 
     companion object {
-        fun decode(raw: String): MomentDraft {
-            val value = JSONObject(raw)
+        internal fun fromJson(value: JSONObject): MomentDraft {
             val photos = value.getJSONArray("photos")
             val audience = value.optJSONArray("audience")
             return MomentDraft(
@@ -67,4 +65,26 @@ data class MomentDraft(
             )
         }
     }
+}
+
+/** 附件上传完成后的发帖内容，以及这次编辑打开时的源草稿。 */
+data class MomentAttempt(val draft: MomentDraft, val sourceDraftId: String?) {
+    internal fun toJson() = JSONObject()
+        .put("draft", draft.toJson())
+        .put("source_draft_id", sourceDraftId ?: JSONObject.NULL)
+
+    companion object {
+        internal fun fromJson(value: JSONObject) = MomentAttempt(
+            draft = MomentDraft.fromJson(value.getJSONObject("draft")),
+            sourceDraftId = value.optionalString("source_draft_id"),
+        )
+    }
+}
+
+/** 页面从同一次本地读取获得已保存草稿和当前待确认的发帖。 */
+data class MomentEditorState(
+    val savedDraft: MomentDraft? = null,
+    val attempt: MomentAttempt? = null,
+) {
+    val draft get() = attempt?.draft ?: savedDraft
 }

@@ -66,18 +66,6 @@ data class ConfirmedMomentComment(
 internal fun momentCommentTargetKey(postId: String, replyTo: String?): String =
     postId + ":" + replyTo.orEmpty()
 
-/** 朋友圈发帖已发起 POST 后的冻结快照，跨离页、冷启与同账号重登绑定当前物理会话。 */
-data class AttemptedMomentPublish(
-    val sessionId: String,
-    val postId: String,
-    val publicAudience: Boolean,
-    val audience: List<String>,
-    val text: String,
-    val photoIds: List<String>,
-    val imageIds: List<String> = emptyList(),
-    val sourceDraftId: String? = null,
-)
-
 /** 需两步倒计时确认的破坏性操作种类。 */
 enum class DestructiveAction { DissolveGroup, DissolveSharedGroup, RevokeRole }
 
@@ -123,13 +111,9 @@ data class AppState(
     val connection: ConnectionState = ConnectionState(),
     val errorNotice: ErrorNotice? = null,
     val chat: ChatData = ChatData(),
-    val momentDraft: MomentDraft? = null,
-    val savedMomentDraft: MomentDraft? = null,
+    val momentEditor: MomentEditorState = MomentEditorState(),
     val momentDraftExits: Map<String, MomentDraftExit> = emptyMap(),
-    val confirmedMomentId: String? = null,
     val confirmedMomentComments: Map<String, ConfirmedMomentComment> = emptyMap(),
-    val attemptedMoments: Map<String, AttemptedMomentPublish> = emptyMap(),
-    val settledMomentIds: Set<String> = emptySet(),
     val pendingConfirmations: Map<String, PendingConfirmation> = emptyMap(),
     val alerts: AlertSettings = AlertSettings(),
     val pendingAlerts: List<MessageAlert> = emptyList(),
@@ -154,13 +138,6 @@ data class AppState(
         val next = clearErrorNotice(errorNotice, notice)
         return if (next === errorNotice) this else copy(errorNotice = next)
     }
-
-    /** 已尝试发帖与重新打开的同一份已同步草稿共用确认入口。 */
-    internal fun canSettleMoment(account: AccountScope, postId: String, sourceDraftId: String?): Boolean =
-        accountScope === account &&
-            (attemptedMoments[postId]?.sessionId == account.session.id ||
-                (sourceDraftId == postId && momentDraft?.id == postId)) &&
-            chat.moments.any { it.id == postId && it.author.id == account.session.accountId }
 
     internal fun draftRecovery(conversationId: String): DraftRecovery =
         draftRecoveries[conversationId] ?: DraftRecovery()
@@ -187,7 +164,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val moments = MomentsRepository(
         accounts = accounts,
         media = media,
-        drafts = application.getSharedPreferences("moment_drafts", Application.MODE_PRIVATE),
         resolver = application.contentResolver,
         draftFiles = File(application.filesDir, "moment-draft-photos"),
     )
@@ -419,13 +395,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     accountScope = null,
                     profile = null,
                     chat = ChatData(),
-                    momentDraft = null,
-                    savedMomentDraft = null,
+                    momentEditor = MomentEditorState(),
                     momentDraftExits = emptyMap(),
-                    confirmedMomentId = null,
                     confirmedMomentComments = emptyMap(),
-                    attemptedMoments = emptyMap(),
-                    settledMomentIds = emptySet(),
                     pendingConfirmations = emptyMap(),
                     alerts = AlertSettings(),
                     pendingAlerts = emptyList(),
@@ -589,27 +561,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     emptyList()
                 }
                 val sameSession = it.accountScope?.session === session
-                val nextSettled = if (sameSession) it.settledMomentIds else emptySet()
-                val baseAttempts = if (sameSession) it.attemptedMoments else emptyMap()
-                val restoredAttempt = session?.let { active ->
-                    data.second?.draftAttempt?.let { attempt ->
-                        AttemptedMomentPublish(
-                            sessionId = active.id,
-                            postId = attempt.postId,
-                            publicAudience = attempt.audience == null,
-                            audience = attempt.audience.orEmpty(),
-                            text = attempt.text,
-                            photoIds = attempt.photoIds,
-                            imageIds = attempt.imageIds,
-                            sourceDraftId = attempt.sourceDraftId,
-                        )
-                    }
-                }
-                val nextAttempts = if (restoredAttempt != null && restoredAttempt.postId !in nextSettled) {
-                    baseAttempts + (restoredAttempt.postId to restoredAttempt)
-                } else {
-                    baseAttempts
-                }
                 it.copy(
                     initialized = true,
                     startupState = if (session != null) StartupState.Restored else StartupState.SignedOut,
@@ -622,14 +573,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     profile = profile,
                     address = address,
                     chat = data.first.copy(drafts = drafts, outbox = queued),
-                    momentDraft = data.second?.draft,
-                    savedMomentDraft = data.second?.savedDraft,
+                    momentEditor = data.second ?: MomentEditorState(),
                     momentDraftExits = if (sameSession) it.momentDraftExits else emptyMap(),
-                    confirmedMomentId = data.second?.confirmedPostId,
                     confirmedMomentComments =
                         if (sameSession) it.confirmedMomentComments else emptyMap(),
-                    attemptedMoments = nextAttempts,
-                    settledMomentIds = nextSettled,
                     pendingConfirmations =
                         if (sameSession) {
                             it.pendingConfirmations.filterValues { item ->
@@ -643,6 +590,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     followingConversation = it.followingConversation.takeIf { sameAccount },
                     draftRecoveries = if (sameSession) it.draftRecoveries else emptyMap(),
                 )
+            }
+            if (session != null &&
+                (previous.accountScope?.session !== session || previous.momentEditor != data.second)
+            ) {
+                viewModelScope.launch(Dispatchers.IO) { moments.reclaimPhotos(session) }
             }
             if (projectionChanged && refreshRecovery !== currentCoroutineContext()[Job] && recoverySession === session) {
                 cancelRefreshRecovery()
@@ -1772,7 +1724,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         } else emptySet()
 
     /** 提交退出决定，草稿落盘后由当前导航移除发起操作的页面。 */
-    internal fun saveMomentDraft(account: AccountScope, entryKey: String, draft: MomentDraft?) {
+    internal fun saveMomentDraft(
+        account: AccountScope,
+        entryKey: String,
+        postId: String,
+        draft: MomentDraft?,
+    ) {
         if (!isCurrentAccount(account)) return
         when (mutable.value.momentDraftExits[entryKey]) {
             MomentDraftExit.Saving, MomentDraftExit.Closed -> return
@@ -1790,7 +1747,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         localWrites.trySend {
             val saved = try {
                 withContext(Dispatchers.IO) {
-                    if (accounts.session === session) moments.saveDraft(session, draft) else null
+                    if (accounts.session === session) moments.saveDraft(session, postId, draft) else null
                 }
             } catch (error: IOException) {
                 if (isCurrentAccount(account)) {
@@ -1814,127 +1771,42 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    internal fun currentMomentAttempt(account: AccountScope, id: String): AttemptedMomentPublish? =
-        if (isCurrentAccount(account)) mutable.value.attemptedMoments[id]?.takeIf {
-            it.sessionId == account.session.id
-        } else null
+    /** 回执只供发起查询的账号、帖子与编辑入口关闭页面。 */
+    internal suspend fun momentConfirmed(account: AccountScope, entryKey: String, postId: String): Boolean {
+        fun current() = isCurrentAccount(account) && mutable.value.momentDraftExits[entryKey] != MomentDraftExit.Closed
+        if (!current()) return false
+        val confirmed = try {
+            withContext(Dispatchers.IO) { moments.confirmed(account.session, postId) }
+        } catch (_: SQLiteException) {
+            return false
+        }
+        return confirmed && current()
+    }
 
     internal fun publishMoment(
         account: AccountScope,
-        id: String,
+        draft: MomentDraft,
         sourceDraftId: String?,
-        text: String,
-        audience: Set<String>?,
-        images: List<Pair<String, () -> MediaInput>>,
         saved: () -> Unit,
-        photoLocations: List<String> = emptyList(),
-    ) {
-        if (!isCurrentAccount(account) || mutable.value.busy) return
+    ): Boolean {
+        if (!isCurrentAccount(account)) return false
         val session = account.session
-        val earlierAttempt = currentMomentAttempt(account, id)
-        val frozenAttempt = AttemptedMomentPublish(
-            sessionId = session.id,
-            postId = id,
-            publicAudience = audience == null,
-            audience = audience?.sorted().orEmpty(),
-            text = text,
-            photoIds = images.map { it.first },
-            imageIds = earlierAttempt?.imageIds.orEmpty(),
-            sourceDraftId = if (earlierAttempt != null) earlierAttempt.sourceDraftId else sourceDraftId,
-        )
-        if (earlierAttempt != null && earlierAttempt != frozenAttempt) return
-        action(
+        return acceptAction(
             block = {
-                moments.publish(
-                    session = session,
-                    id = id,
-                    text = text,
-                    audience = audience,
-                    images = images,
-                    sourceDraftId = sourceDraftId,
-                    wasDispatched = earlierAttempt != null,
-                    onPostDispatched = { dispatched ->
-                        if (isCurrentAccount(account)) {
-                            val recorded = AttemptedMomentPublish(
-                                sessionId = session.id,
-                                postId = dispatched.postId,
-                                publicAudience = dispatched.audience == null,
-                                audience = dispatched.audience.orEmpty(),
-                                text = dispatched.text,
-                                photoIds = dispatched.photoIds,
-                                imageIds = dispatched.imageIds,
-                                sourceDraftId = dispatched.sourceDraftId,
-                            )
-                            mutable.update { current ->
-                                if (current.accountScope !== account) current
-                                else current.copy(attemptedMoments = current.attemptedMoments + (id to recorded))
-                            }
+                try {
+                    moments.publish(session = session, draft = draft, sourceDraftId = sourceDraftId)
+                } catch (error: IOException) {
+                    if (error is DeviceCredentialLost || error is ApiException && error.status == 401) {
+                        withContext(Dispatchers.Main.immediate) {
+                            refreshOrRecover(allowStorageError = false, expected = session)
                         }
-                    },
-                    onPostRejected = {
-                        if (isCurrentAccount(account)) {
-                            mutable.update { current ->
-                                val recorded = current.attemptedMoments[id]
-                                val matches = recorded != null &&
-                                    recorded.sessionId == session.id &&
-                                    recorded.publicAudience == frozenAttempt.publicAudience &&
-                                    recorded.audience == frozenAttempt.audience &&
-                                    recorded.text == frozenAttempt.text &&
-                                    recorded.photoIds == frozenAttempt.photoIds
-                                if (current.accountScope !== account || !matches) current
-                                else current.copy(attemptedMoments = current.attemptedMoments - id)
-                            }
-                        }
-                    },
-                    photoLocations = photoLocations,
-                )
-            },
-            completed = {
-                if (isCurrentAccount(account)) {
-                    mutable.update { current ->
-                        if (current.accountScope !== account) current
-                        else current.copy(
-                            attemptedMoments = current.attemptedMoments - id,
-                            settledMomentIds = current.settledMomentIds + id,
-                        )
                     }
+                    throw error
                 }
-                saved()
             },
+            completed = saved,
             expected = session,
         )
-    }
-
-    internal fun settlePublishedMoment(account: AccountScope, postId: String, sourceDraftId: String?) {
-        if (!isCurrentAccount(account)) return
-        if (!mutable.value.canSettleMoment(account, postId, sourceDraftId)) return
-        viewModelScope.launch {
-            try {
-                val settled = withContext(Dispatchers.IO) {
-                    moments.settlePublished(
-                        session = account.session,
-                        id = postId,
-                        sourceDraftId = sourceDraftId,
-                    )
-                }
-                if (settled && isCurrentAccount(account)) {
-                    mutable.update { current ->
-                        if (current.accountScope !== account) current
-                        else current.copy(
-                            attemptedMoments = current.attemptedMoments - postId,
-                            settledMomentIds = current.settledMomentIds + postId,
-                        )
-                    }
-                    refreshOrRecover(allowStorageError = isCurrentAccount(account))
-                }
-            } catch (_: SessionChanged) {
-                Unit
-            } catch (_: ProjectionChanged) {
-                Unit
-            } catch (error: MomentConfirmationFailed) {
-                if (isCurrentAccount(account)) showError(error.message ?: "动态确认保存失败，请重试")
-            }
-        }
     }
 
     internal fun momentLike(account: AccountScope, id: String, liked: Boolean) =
