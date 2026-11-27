@@ -548,7 +548,9 @@ class Memory:
         if (can_embed or not keyword_page_fallback) and not await asyncio.to_thread(
             self.available, scope = scope, excluded = excluded, request = request,
         ):
-            return {'hits': [], 'semantic_status': status, 'keyword_fallback': not can_embed}
+            if not keyword_page_fallback:
+                return {'hits': [], 'semantic_status': status, 'keyword_fallback': not can_embed}
+            can_embed = False
         vector = None
         query_error = None
         if can_embed:
