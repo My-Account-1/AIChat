@@ -9,8 +9,9 @@ from starlette.concurrency import run_in_threadpool
 from aichat.contract import PROTOCOL_VERSION
 from aichat.api.dependencies import ApiServices, CurrentAccount, CurrentDevice
 from aichat.api.session_proof import CAPABILITY, load_device_key
-from aichat.config import SceneLimits
+from aichat.config import ActivityScene
 from aichat.modules.accounts import AccountCredentials
+from aichat.modules.activity.billing import ActivityLimitEdit
 from aichat.modules.schemas import avatar_text
 
 
@@ -116,6 +117,8 @@ def activity_limits(account_id: CurrentAccount, service: ApiServices):
 
 
 @router.put('/activity-limits')
-async def save_activity_limits(body: SceneLimits, account_id: CurrentAccount, service: ApiServices):
-    value = await run_in_threadpool(service.billing.save, account_id = account_id, limits = body)
+async def save_activity_limits(
+    body: dict[ActivityScene, ActivityLimitEdit], account_id: CurrentAccount, service: ApiServices
+):
+    value = await run_in_threadpool(service.billing.save, account_id = account_id, edits = body)
     return value

@@ -3,16 +3,27 @@
 from datetime import UTC, datetime
 from decimal import Decimal
 
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select, union_all, update
 from sqlalchemy.orm import Session
 
-from aichat.config import ActivityOptions, SceneLimits
+from aichat.config import ActivityAmount, ActivityOptions, ActivityScene, SceneLimits
 from aichat.contract import SyncKind
+from aichat.modules.accounts import AccountError
 from aichat.modules.sync import current_projection, emit, projection_value
 from aichat.storage.activity import ActivityLimits, RetrievalCall
 from aichat.storage.database import Database
 from aichat.storage.media import MediaCall
 from aichat.storage.tables import ModelCall, ReplyTask
+
+
+class ActivityLimitEdit(BaseModel):
+    """用户开始编辑时看到的额度和本次保存的金额。"""
+
+    model_config = ConfigDict(extra = 'forbid')
+
+    before: ActivityAmount
+    value: ActivityAmount
 
 
 class ActivityBilling:
@@ -28,13 +39,16 @@ class ActivityBilling:
 
     def get(self, *, account_id: str) -> dict:
         with self.database.session() as session:
-            return current_projection(
-                session = session,
-                account_id = account_id,
-                kind = SyncKind.ACTIVITY_LIMITS,
-                entity_id = account_id,
-                fallback = self.base_limits(account_id = account_id),
-            )
+            return self._confirmed_limits(session = session, account_id = account_id)
+
+    def _confirmed_limits(self, *, session: Session, account_id: str) -> dict:
+        return current_projection(
+            session = session,
+            account_id = account_id,
+            kind = SyncKind.ACTIVITY_LIMITS,
+            entity_id = account_id,
+            fallback = self.base_limits(account_id = account_id),
+        )
 
     def base_limits(self, *, account_id: str) -> dict:
         """未配置账号额度时，使用部署配置中的场景额度。"""
@@ -44,9 +58,22 @@ class ActivityBilling:
             seq = 0,
         )
 
-    def save(self, *, account_id: str, limits: SceneLimits) -> dict:
-        value = limits.model_dump(mode = 'json')
+    def save(self, *, account_id: str, edits: dict[ActivityScene, ActivityLimitEdit]) -> dict:
+        """合并本次编辑的场景，同一场景的冲突整批返回。"""
         with self.database.session(write = True) as session:
+            limits = self.limits(session = session, account_id = account_id)
+            changes = {}
+            for scene, edit in edits.items():
+                current = getattr(limits, scene)
+                if current == edit.value:
+                    continue
+                if current != edit.before:
+                    raise AccountError(message = '活动额度已更新，请重新打开后再编辑', status = 409)
+                changes[scene] = edit.value
+            if not changes:
+                return self._confirmed_limits(session = session, account_id = account_id)
+
+            value = limits.model_copy(update = changes).model_dump(mode = 'json')
             session.merge(instance = ActivityLimits(account_id = account_id, limits = value))
             session.execute(statement = update(ReplyTask).where(
                 ReplyTask.account_id == account_id, ReplyTask.status == 'queued',

@@ -13,6 +13,9 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 from aichat.contract import CHAT_TEXT_LIMIT, MOMENT_AUDIENCE_LIMIT, MOMENT_IMAGE_LIMIT, MOMENT_TEXT_LIMIT
 
+ACTIVITY_LIMIT_MAX = Decimal('10000')
+ACTIVITY_LIMIT_DECIMAL_PLACES = 4
+
 PARSED_FORMATS = frozenset('.pdf .doc .docx .ppt .pptx .png .jpg .jpeg .webp .gif .bmp .tif .tiff'.split())
 PLAIN_FORMATS = frozenset(
     '.txt .md .csv .tsv .json .xml .yaml .yml .log .py .js .ts .kt .java .c .cpp .h .rs .go .sql .sh .html .css .xlsx .xls .epub .mobi'.split()
@@ -58,6 +61,13 @@ class MomentPublishLimits(BaseModel):
     audience: int = MOMENT_AUDIENCE_LIMIT
 
 
+class ActivityLimitRules(BaseModel):
+    """供额度编辑页校验人民币金额。"""
+
+    max_amount: Decimal = ACTIVITY_LIMIT_MAX
+    decimal_places: int = ACTIVITY_LIMIT_DECIMAL_PLACES
+
+
 class Catalog(BaseModel):
     """服务器已配置的模型与辅助服务。"""
 
@@ -67,6 +77,7 @@ class Catalog(BaseModel):
     media_limits: dict = {}
     text_limits: TextLimits = TextLimits()
     moment_publish_limits: MomentPublishLimits = MomentPublishLimits()
+    activity_limit_rules: ActivityLimitRules = ActivityLimitRules()
 
 
 EnvName = Annotated[str, StringConstraints(pattern = r'^[A-Za-z_][A-Za-z0-9_]*$')]
@@ -171,12 +182,18 @@ class GroupOptions(BaseModel):
     max_members: int = Field(default = 30, ge = 1, le = 100)
 
 
+ActivityScene = Literal['private', 'group', 'moments']
+ActivityAmount = Annotated[
+    Decimal, Field(ge = 0, le = ACTIVITY_LIMIT_MAX, decimal_places = ACTIVITY_LIMIT_DECIMAL_PLACES)
+]
+
+
 class SceneLimits(BaseModel):
     """账号各场景的人民币软额度，零表示暂停该场景的自主任务。"""
 
-    private: Decimal = Field(default = Decimal('0.25'), ge = 0, le = 10000, decimal_places = 4)
-    group: Decimal = Field(default = Decimal('0.75'), ge = 0, le = 10000, decimal_places = 4)
-    moments: Decimal = Field(default = Decimal('0.25'), ge = 0, le = 10000, decimal_places = 4)
+    private: ActivityAmount = Decimal('0.25')
+    group: ActivityAmount = Decimal('0.75')
+    moments: ActivityAmount = Decimal('0.25')
 
 
 class ActivityOptions(BaseModel):
