@@ -116,7 +116,7 @@ internal class SharedGroupRepository(private val accounts: AccountRepository) {
         path: String,
         body: JSONObject,
         method: String = "POST",
-        session: Session = accounts.current(),
+        session: Session,
     ): SharedGroup {
         val value = accounts.projectionCommand(
             scope = accounts.projectionScope(session), path = path, method = method, body = body,
@@ -125,7 +125,8 @@ internal class SharedGroupRepository(private val accounts: AccountRepository) {
         return SharedGroup.from(value)
     }
 
-    suspend fun create(id: String, title: String, friends: Set<String>, roles: Set<String>) = update(
+    suspend fun create(id: String, title: String, friends: Set<String>, roles: Set<String>, session: Session) = update(
+        session = session,
         path = "/v1/shared-groups",
         body = JSONObject().put("id", id).put("title", title)
             .put("friend_ids", JSONArray(friends.toList())).put("role_ids", JSONArray(roles.toList())),
@@ -137,17 +138,20 @@ internal class SharedGroupRepository(private val accounts: AccountRepository) {
             .put("membership_id", group.membershipId),
     )
 
-    suspend fun edit(group: SharedGroup, field: String, value: Any) = update(
+    suspend fun edit(group: SharedGroup, field: String, value: Any, session: Session) = update(
+        session = session,
         path = url(group.id), method = "PATCH",
         body = JSONObject().put("membership_id", group.membershipId).put(field, value),
     )
 
-    suspend fun addRoles(group: SharedGroup, roles: Set<String>) = update(
+    suspend fun addRoles(group: SharedGroup, roles: Set<String>, session: Session) = update(
+        session = session,
         path = url(group.id) + "/roles",
         body = JSONObject().put("membership_id", group.membershipId).put("role_ids", JSONArray(roles.toList())),
     )
 
-    suspend fun editRole(group: SharedGroup, member: SharedGroupMember, field: String, value: Any) = update(
+    suspend fun editRole(group: SharedGroup, member: SharedGroupMember, field: String, value: Any, session: Session) = update(
+        session = session,
         path = url(group.id) + "/roles/${member.id}", method = "PATCH",
         body = JSONObject()
             .put("membership_id", member.membershipId)
@@ -155,7 +159,8 @@ internal class SharedGroupRepository(private val accounts: AccountRepository) {
             .put(field, value),
     )
 
-    suspend fun manage(group: SharedGroup, member: SharedGroupMember, action: SharedMemberAction) = update(
+    suspend fun manage(group: SharedGroup, member: SharedGroupMember, action: SharedMemberAction, session: Session) = update(
+        session = session,
         path = url(group.id) + "/members/actions",
         body = JSONObject().put("action", action.name.lowercase())
             .put("target_id", member.id).put("membership_id", member.membershipId)

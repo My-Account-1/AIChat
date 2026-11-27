@@ -21,6 +21,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.util.UUID
 import kotlinx.coroutines.delay
+import local.aichat.app.ActionOrigin
+import local.aichat.app.ActionTarget
+import local.aichat.app.target
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.app.DestructiveAction
@@ -88,6 +91,7 @@ private data class PendingSharedInvite(
 @Composable
 internal fun SelectSharedFriends(
     state: AppState,
+    targetId: String,
     group: SharedGroup?,
     back: () -> Unit,
     source: GroupInfo? = null,
@@ -123,7 +127,9 @@ internal fun SelectSharedFriends(
     val latestAccountScope by rememberUpdatedState(accountScope)
     val latestGroup by rememberUpdatedState(group)
     val latestMe by rememberUpdatedState(me)
-    val latestBusy by rememberUpdatedState(state.busy)
+    val target = ActionTarget.Group(targetId)
+    val busy = state.isBusy(target)
+    val latestBusy by rememberUpdatedState(busy)
     val latestInvite by rememberUpdatedState(invite)
     val latestSettled by rememberUpdatedState(settled)
 
@@ -155,12 +161,12 @@ internal fun SelectSharedFriends(
     }
     val passiveSubset = matchedBinding != null && matchedBinding.selectionRevision == selectionRevision &&
         matchedBinding.targetIds != valid.sorted()
-    LaunchedEffect(inviteBinding, matchedBinding, members, valid, state.busy) {
+    LaunchedEffect(inviteBinding, matchedBinding, members, valid, busy) {
         val pending = inviteBinding ?: return@LaunchedEffect
         val liveGroup = liveGroupFor(pending)
         if (liveGroup == null) {
             clearInviteBinding(pending)
-        } else if (model?.state?.value?.busy == false &&
+        } else if (model?.state?.value?.isBusy(target) == false &&
             pending.targetIds.all { target -> liveGroup.members.any { it.id == target } } &&
             clearInviteBinding(pending) && selectionRevision == pending.selectionRevision
         ) {
@@ -173,7 +179,7 @@ internal fun SelectSharedFriends(
         back = back,
         actions = {
             TextButton(
-                enabled = !state.busy && if (group == null) {
+                enabled = !busy && if (group == null) {
                     title.isNotBlank()
                 } else {
                     group.active && sessionId != null && me != null && valid.isNotEmpty() && !passiveSubset
@@ -181,7 +187,7 @@ internal fun SelectSharedFriends(
                 onClick = {
                     if (group == null) {
                         save(title.trim(), valid, validRoles)
-                    } else if (!latestBusy && model?.state?.value?.busy == false) {
+                    } else if (!latestBusy && model?.state?.value?.isBusy(target) == false) {
                         val currentGroup = latestGroup
                         val currentAccount = latestAccountScope
                         val currentSessionId = currentAccount?.session?.id
@@ -251,12 +257,12 @@ internal fun SelectSharedFriends(
         }
         if (group == null) item {
             Box(Modifier.padding(16.dp)) {
-                Field(value = title, change = { title = it.take(64) }, label = "群聊名称", enabled = !state.busy)
+                Field(value = title, change = { title = it.take(64) }, label = "群聊名称", enabled = !busy)
             }
         }
         if (friends.size + roles.size >= 8 || query.isNotEmpty()) item {
             Box(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Field(query, { query = it }, if (group == null) "搜索好友与角色" else "搜索好友", enabled = !state.busy)
+                Field(query, { query = it }, if (group == null) "搜索好友与角色" else "搜索好友", enabled = !busy)
             }
         }
         if (shown.isEmpty() && shownRoles.isEmpty()) item {
@@ -269,7 +275,7 @@ internal fun SelectSharedFriends(
         items(shown, key = { it.id }) { friend ->
             val checked = friend.id in selected
             val toggle = {
-                if (group == null || (model?.state?.value?.busy == false && !latestBusy)) {
+                if (group == null || (model?.state?.value?.isBusy(target) == false && !latestBusy)) {
                     val updated = ArrayList(if (friend.id in selected) selected - friend.id else (selected + friend.id).take(100))
                     if (updated != selected) {
                         selected = updated
@@ -278,7 +284,7 @@ internal fun SelectSharedFriends(
                 }
             }
             PersonRow(name = friend.displayName, avatar = friend.peer.avatar, open = toggle) {
-                Checkbox(checked = checked, enabled = !state.busy, onCheckedChange = { toggle() })
+                Checkbox(checked = checked, enabled = !busy, onCheckedChange = { toggle() })
             }
         }
         if (shownRoles.isNotEmpty()) item { MemberSection("AI 角色") }
@@ -288,7 +294,7 @@ internal fun SelectSharedFriends(
                 selectedRoles = ArrayList(if (checked) selectedRoles - role.id else (selectedRoles + role.id).take(100))
             }
             PersonRow(name = role.displayName, avatar = role.avatar, open = toggle) {
-                Checkbox(checked = checked, enabled = !state.busy, onCheckedChange = { toggle() })
+                Checkbox(checked = checked, enabled = !busy, onCheckedChange = { toggle() })
             }
         }
     }
@@ -323,13 +329,15 @@ private data class PendingSharedLeave(
 
 @Composable
 internal fun SharedGroupSettings(
-    entryKey: String,
+    origin: ActionOrigin,
     state: AppState, group: SharedGroup, model: AppViewModel, back: () -> Unit,
     members: () -> Unit, profile: (SharedGroupMember) -> Unit,
     invite: () -> Unit, search: () -> Unit, edit: (String) -> Unit, roles: () -> Unit,
 ) {
     val identity = state.identityKey
     val accountScope = state.accountScope
+    val target = ActionTarget.Group(group.id)
+    val busy = state.isBusy(target)
     val me = group.members.firstOrNull { it.id == state.profile?.id }
     val owner = group.ownedBy(me?.id)
     val preview = remember(group, me) { group.orderedMembers(me?.id) }
@@ -411,9 +419,9 @@ internal fun SharedGroupSettings(
             if (owner) SwitchRow(
                 label = "群内 AI 自主交流",
                 checked = group.allowAutonomy,
-                enabled = !state.busy,
+                enabled = !busy,
                 modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 20.dp),
-                change = { model.editShared(group, "allow_autonomy", it) },
+                change = { model.editShared(origin = origin, group = group, field = "allow_autonomy", value = it) },
             )
         }
         if (group.active && me != null) {
@@ -421,12 +429,12 @@ internal fun SharedGroupSettings(
             Spacer(Modifier.height(10.dp))
             TextButton(
                 modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).height(54.dp),
-                enabled = !state.busy,
+                enabled = !busy,
                 onClick = {
                     val live = model.state.value
                     val liveAccount = live.accountScope ?: return@TextButton
                     if (
-                        live.busy ||
+                        live.isBusy(target) ||
                         liveAccount !== accountScope ||
                         !model.isCurrentAccount(liveAccount) ||
                         live.identityKey != identity
@@ -441,7 +449,7 @@ internal fun SharedGroupSettings(
                         liveOwner == entryIsOwner
                     ) {
                         if (liveOwner) {
-                            model.requestSharedDissolution(liveAccount, entryKey, liveGroup, liveMe)
+                            model.requestSharedDissolution(account = liveAccount, origin = origin, group = liveGroup, member = liveMe)
                         } else {
                             pendingLeaveRaw = PendingSharedLeave(
                                 intentId = UUID.randomUUID().toString(),
@@ -464,7 +472,7 @@ internal fun SharedGroupSettings(
             text = { Text("退出后可查看此前的聊天记录。") },
             confirmButton = {
                 TextButton(
-                    enabled = !state.busy,
+                    enabled = !busy,
                     onClick = {
                         if (PendingSharedLeave.decode(pendingLeaveRaw) != intent) return@TextButton
                         val live = model.state.value
@@ -475,6 +483,7 @@ internal fun SharedGroupSettings(
                         }
                         val (liveAccount, liveGroup, liveMe) = target
                         val accepted = model.manageShared(
+                            origin = origin,
                             group = liveGroup,
                             member = liveMe,
                             operation = SharedMemberAction.Leave,
@@ -490,7 +499,7 @@ internal fun SharedGroupSettings(
         )
     }
     PendingDestructiveDialog(
-        state = state, model = model, entryKey = entryKey,
+        state = state, model = model, origin = origin,
         action = DestructiveAction.DissolveSharedGroup, targetId = group.id,
         text = "解散后，成员仍可查看解散前的聊天记录。",
     )
@@ -500,7 +509,7 @@ internal fun SharedGroupSettings(
 internal fun PendingDestructiveDialog(
     state: AppState,
     model: AppViewModel,
-    entryKey: String,
+    origin: ActionOrigin,
     action: DestructiveAction,
     targetId: String,
     text: String,
@@ -508,6 +517,8 @@ internal fun PendingDestructiveDialog(
     confirmLabel: String = "确认解散",
 ) {
     val account = state.accountScope ?: return
+    val entryKey = origin.entryKey
+    val busy = state.isBusy(action.target(targetId))
     val pending = state.pendingConfirmations[entryKey]?.takeIf {
         it.sessionId == account.session.id && it.action == action && it.targetId == targetId &&
             model.isConfirmationProjectionValid(state.chat, state.profile, it)
@@ -532,8 +543,8 @@ internal fun PendingDestructiveDialog(
         title = { Text(title) },
         text = { Text(text) },
         confirmButton = {
-            TextButton(enabled = remaining == 0L && !state.busy, onClick = {
-                model.confirmPendingAction(account, entryKey, pending.intentId, token)
+            TextButton(enabled = remaining == 0L && !busy, onClick = {
+                model.confirmPendingAction(account = account, origin = origin, intentId = pending.intentId, token = token)
             }) {
                 Text(
                     if (remaining > 0) "$confirmLabel（$remaining 秒）" else confirmLabel,
@@ -556,9 +567,11 @@ private data class PendingSharedMemberAction(
 
 @Composable
 internal fun SharedRosterPage(
-    state: AppState, group: SharedGroup, model: AppViewModel, back: () -> Unit,
+    state: AppState, group: SharedGroup, model: AppViewModel, origin: ActionOrigin, back: () -> Unit,
     profile: (SharedGroupMember) -> Unit,
 ) {
+    val target = ActionTarget.Group(group.id)
+    val busy = state.isBusy(target)
     val owner = group.ownedBy(state.profile?.id)
     var selected by rememberSaveable(state.identityKey, group.id, group.membershipId, owner) {
         mutableStateOf<String?>(null)
@@ -727,6 +740,7 @@ internal fun SharedRosterPage(
                             }
                             val (liveGroup, liveTarget) = resolved
                             val accepted = model.manageShared(
+                            origin = origin,
                                 group = liveGroup,
                                 member = liveTarget,
                                 operation = operation.action,
@@ -736,7 +750,7 @@ internal fun SharedRosterPage(
                                 clearPendingAction(operation)
                             }
                         },
-                        enabled = !state.busy,
+                        enabled = !busy,
                     ) { Text("确认") }
                 },
                 dismissButton = { TextButton(onClick = { clearPendingAction(operation) }) { Text("取消") } },
@@ -748,7 +762,7 @@ internal fun SharedRosterPage(
 @Composable
 internal fun SharedPersonPage(
     state: AppState, group: SharedGroup, memberId: String, name: String, role: Boolean,
-    model: AppViewModel, back: () -> Unit, add: (String) -> Unit, openContact: () -> Unit,
+    model: AppViewModel, origin: ActionOrigin, back: () -> Unit, add: (String) -> Unit, openContact: () -> Unit,
 ) {
     val member = group.members.firstOrNull { it.id == memberId }
     val contact = state.chat.contacts.firstOrNull { it.id == memberId }
@@ -775,9 +789,17 @@ internal fun SharedPersonPage(
             if (group.active && member.id != state.profile?.id) {
                 when (contact.availableAction()) {
                     ContactAction.Add -> SettingRow(title = "添加好友", click = { add(it) })
-                    ContactAction.Accept -> SettingRow(title = "同意好友申请", click = {
-                        model.acceptContact(checkNotNull(contact?.requestId), saved = openContact)
-                    })
+                    ContactAction.Accept -> SettingRow(
+                        title = "同意好友申请",
+                        click = if (state.isBusy(ActionTarget.Contact(memberId))) null else ({
+                            model.acceptContact(
+                                origin = origin,
+                                peerId = memberId,
+                                requestId = checkNotNull(contact?.requestId),
+                                saved = openContact,
+                            )
+                        }),
+                    )
                     ContactAction.Pending -> SettingRow(title = "好友申请", value = "等待同意")
                     ContactAction.Stopped -> SettingRow(title = "好友关系", value = "已停用")
                     ContactAction.Open -> SettingRow(title = "好友资料", click = openContact)

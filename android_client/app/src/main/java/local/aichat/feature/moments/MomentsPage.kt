@@ -31,6 +31,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.filter
+import local.aichat.app.ActionOrigin
+import local.aichat.app.ActionTarget
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.app.imageAssets
@@ -49,6 +51,7 @@ import local.aichat.ui.messageTime
 internal fun MomentsPage(
     state: AppState,
     model: AppViewModel,
+    origin: ActionOrigin,
     back: () -> Unit,
     publish: () -> Unit,
     openAuthor: (String) -> Unit,
@@ -113,7 +116,7 @@ internal fun MomentsPage(
     }
     BackHandler(enabled = commentAvailable || visibleActionPost != null) { goBack() }
     Header(title = "朋友圈", back = ::goBack) {
-        IconButton(onClick = publish, enabled = !state.busy) {
+        IconButton(onClick = publish, enabled = !state.isBusy(ActionTarget.MomentEditor)) {
             Icon(Icons.Outlined.CameraAlt, contentDescription = "发布动态")
         }
     }
@@ -150,7 +153,7 @@ internal fun MomentsPage(
                     authorName = ::personName,
                     avatar = if (item.author.id == profile.id) profile.avatar else friends[item.author.id]?.avatar,
                     model = model,
-                    enabled = !state.busy,
+                    enabled = !state.isBusy(ActionTarget.Moment(item.id)),
                     replyTo = replyTo.takeIf { commentPost == item.id },
                     keyboardInset = { ime.getBottom(density) },
                     actionsOpen = visibleActionPost == item.id,
@@ -162,7 +165,7 @@ internal fun MomentsPage(
                     },
                     like = {
                         actionPost = null
-                        model.momentLike(account, item.id, !item.liked)
+                        model.momentLike(origin = origin, account = account, id = item.id, liked = !item.liked)
                     },
                     comment = { id ->
                         val clickedKey = momentCommentTargetKey(item.id, id)
@@ -170,7 +173,7 @@ internal fun MomentsPage(
                             commentDrafts.removeState(clickedKey)
                             pendingDraftRemovals = ArrayList(pendingDraftRemovals - clickedKey)
                         }
-                        keepOpenAfterCleanup = clickedKey.takeIf { !state.busy && it != activeTargetKey }
+                        keepOpenAfterCleanup = clickedKey.takeIf { !state.isBusy(ActionTarget.Moment(item.id)) && it != activeTargetKey }
                         actionPost = null
                         replyTo = id
                         commentPost = item.id
@@ -196,7 +199,7 @@ internal fun MomentsPage(
                     target = parent?.let { personName(it.author) },
                     friends = state.chat.friends.filter { it.state == "active" },
                     model = model,
-                    busy = state.busy,
+                    busy = state.isBusy(ActionTarget.Moment(post.id)),
                     onConfirmed = { confirmedId ->
                         model.consumeConfirmedMomentComment(account, targetKey, confirmedId)
                         if (keepOpenAfterCleanup == targetKey) {
@@ -215,7 +218,15 @@ internal fun MomentsPage(
                     },
                     send = { id, text, mentions ->
                         keepOpenAfterCleanup = null
-                        model.momentComment(account, post.id, id, text, parent?.id, mentions)
+                        model.momentComment(
+                            origin = origin,
+                            account = account,
+                            postId = post.id,
+                            id = id,
+                            text = text,
+                            replyTo = parent?.id,
+                            mentions = mentions,
+                        )
                     },
                 )
             }

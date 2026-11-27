@@ -38,20 +38,20 @@ internal fun LoginPage(state: AppState, login: (String, String) -> Unit, server:
         if (state.address.isBlank()) {
             PrimaryButton(
                 text = "连接服务器",
-                busy = state.busy,
+                busy = state.connectionChangeBlocked,
                 enabled = true,
                 click = server,
             )
             return@Column
         }
-        Field(value = username, change = { username = it }, label = "账号", enabled = !state.busy)
+        Field(value = username, change = { username = it }, label = "账号", enabled = !state.connectionChangeBlocked)
         Spacer(Modifier.height(16.dp))
         TextField(
             value = password,
             onValueChange = { password = it },
             label = { Text("密码") },
             singleLine = true,
-            enabled = !state.busy,
+            enabled = !state.connectionChangeBlocked,
             visualTransformation = PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
             modifier = Modifier.fillMaxWidth(),
@@ -61,7 +61,7 @@ internal fun LoginPage(state: AppState, login: (String, String) -> Unit, server:
         Spacer(Modifier.height(32.dp))
         PrimaryButton(
             text = "登录",
-            busy = state.busy,
+            busy = state.connectionChangeBlocked,
             enabled = username.isNotBlank() && password.isNotEmpty(),
             click = {
                 login(username, password)
@@ -71,7 +71,7 @@ internal fun LoginPage(state: AppState, login: (String, String) -> Unit, server:
         Spacer(Modifier.height(24.dp))
         TextButton(
             onClick = server,
-            enabled = !state.busy,
+            enabled = !state.connectionChangeBlocked,
             modifier = Modifier.align(Alignment.CenterHorizontally),
         ) {
             Text("服务器设置")
@@ -88,13 +88,13 @@ internal fun ServerPage(state: AppState, save: (String) -> Unit, back: () -> Uni
             value = address,
             change = { address = it },
             label = "服务器地址",
-            enabled = !state.busy,
+            enabled = !state.connectionChangeBlocked,
             keyboard = KeyboardType.Uri,
         )
         Spacer(Modifier.height(28.dp))
         PrimaryButton(
             text = "连接",
-            busy = state.busy,
+            busy = state.connectionChangeBlocked,
             enabled = address.isNotBlank(),
             click = { save(address) },
         )

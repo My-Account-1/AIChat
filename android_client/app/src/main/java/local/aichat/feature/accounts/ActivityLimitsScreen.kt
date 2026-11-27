@@ -12,6 +12,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import java.math.BigDecimal
+import local.aichat.app.ActionTarget
 import local.aichat.app.AppState
 import local.aichat.ui.Header
 import local.aichat.ui.PrimaryButton
@@ -45,6 +46,7 @@ private fun resolveActivityLimitsPayload(
 
 @Composable
 internal fun ActivityLimitsPage(state: AppState, save: (JSONObject, () -> Unit) -> Unit, back: () -> Unit) {
+    val busy = state.isBusy(ActionTarget.ActivityLimits)
     val identity = state.identityKey
     val stored = state.chat.activityLimits
     var directOverride by rememberSaveable(identity) { mutableStateOf<String?>(null) }
@@ -52,7 +54,7 @@ internal fun ActivityLimitsPage(state: AppState, save: (JSONObject, () -> Unit) 
     var momentsOverride by rememberSaveable(identity) { mutableStateOf<String?>(null) }
     val latestIdentity by rememberUpdatedState(identity)
     val latestStored by rememberUpdatedState(stored)
-    val latestBusy by rememberUpdatedState(state.busy)
+    val latestBusy by rememberUpdatedState(busy)
     val latestSave by rememberUpdatedState(save)
     val latestBack by rememberUpdatedState(back)
 
@@ -72,17 +74,17 @@ internal fun ActivityLimitsPage(state: AppState, save: (JSONObject, () -> Unit) 
             .imePadding().verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        AmountField("主动私聊（元）", direct, !state.busy) {
+        AmountField("主动私聊（元）", direct, !busy) {
             if (!latestBusy && latestIdentity == identity) directOverride = it
         }
-        AmountField("自主群聊（元）", group, !state.busy) {
+        AmountField("自主群聊（元）", group, !busy) {
             if (!latestBusy && latestIdentity == identity) groupOverride = it
         }
-        AmountField("朋友圈（元）", moments, !state.busy) {
+        AmountField("朋友圈（元）", moments, !busy) {
             if (!latestBusy && latestIdentity == identity) momentsOverride = it
         }
         Text("设为 0 暂停对应场景的自主活动", style = MaterialTheme.typography.bodySmall)
-        PrimaryButton(text = "保存", busy = state.busy, enabled = valid && !state.busy) {
+        PrimaryButton(text = "保存", busy = busy, enabled = valid && !busy) {
             if (latestBusy || latestIdentity != identity) return@PrimaryButton
             val payload = resolveActivityLimitsPayload(
                 stored = latestStored,

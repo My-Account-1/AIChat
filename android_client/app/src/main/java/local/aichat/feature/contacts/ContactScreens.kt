@@ -20,6 +20,8 @@ import androidx.compose.ui.unit.dp
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.isActive
+import local.aichat.app.ActionOrigin
+import local.aichat.app.ActionTarget
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.data.AccountScope
@@ -46,6 +48,7 @@ private data class PersonQuery(val account: AccountScope, val username: String, 
 internal fun FindPersonPage(
     state: AppState,
     model: AppViewModel,
+    origin: ActionOrigin,
     back: () -> Unit,
     open: (String) -> Unit,
     initialAccount: String = "",
@@ -79,9 +82,9 @@ internal fun FindPersonPage(
     Header(title = "按账号查找", back = back)
     Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState())) {
         Column(Modifier.padding(20.dp)) {
-            Field(value = username, change = { username = it.take(64) }, label = "账号", enabled = !state.busy)
+            Field(value = username, change = { username = it.take(64) }, label = "账号", enabled = !state.connectionBusy)
             Spacer(Modifier.height(12.dp))
-            PrimaryButton(text = "查找", busy = false, enabled = username.isNotBlank() && !state.busy) {
+            PrimaryButton(text = "查找", busy = false, enabled = username.isNotBlank() && !state.connectionBusy) {
                 focus.clearFocus()
                 keyboard?.hide()
                 searched = username.trim()
@@ -109,18 +112,21 @@ internal fun FindPersonPage(
                                     onClick = {
                                         useMatch {
                                             model.acceptContact(
+                                                origin = origin,
+                                                peerId = peer.id,
                                                 requestId = checkNotNull(contact?.requestId),
                                                 account = query.account,
                                             )
                                         }
                                     },
-                                    enabled = !state.busy,
+                                    enabled = !state.isBusy(ActionTarget.Contact(peer.id)),
                                 ) { Text("同意") }
                                 ContactAction.Pending -> Text("等待同意", color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 ContactAction.Add -> TextButton(
                                     onClick = {
                                         useMatch {
                                             model.requestContact(
+                                                origin = origin,
                                                 peerId = peer.id,
                                                 requestId = requestId,
                                                 account = query.account,
@@ -129,7 +135,7 @@ internal fun FindPersonPage(
                                             }
                                         }
                                     },
-                                    enabled = !state.busy,
+                                    enabled = !state.isBusy(ActionTarget.Contact(peer.id)),
                                 ) { Text("添加好友") }
                             }
                         },
@@ -166,7 +172,7 @@ internal fun ContactRequestsPage(
             PersonRow(name = contact.displayName, avatar = contact.peer.avatar, detail = contact.peer.username) {
                 if (contact.incoming) TextButton(
                     onClick = { accept(contact) },
-                    enabled = !state.busy,
+                    enabled = !state.isBusy(ActionTarget.Contact(contact.id)),
                 ) { Text("同意") }
                 else Text("等待同意", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -175,7 +181,7 @@ internal fun ContactRequestsPage(
 }
 
 @Composable
-internal fun StoppedContactsPage(state: AppState, model: AppViewModel, back: () -> Unit) {
+internal fun StoppedContactsPage(state: AppState, model: AppViewModel, origin: ActionOrigin, back: () -> Unit) {
     Header(title = "已停用的联系人", back = back)
     val stopped = state.chat.contacts.filter { it.stoppedByMe }.sortedBy { it.displayName }
     if (stopped.isEmpty()) PageStatus("暂无已停用联系人")
@@ -183,8 +189,8 @@ internal fun StoppedContactsPage(state: AppState, model: AppViewModel, back: () 
         items(stopped, key = { it.id }) { contact ->
             PersonRow(name = contact.displayName, avatar = contact.peer.avatar, detail = contact.peer.username) {
                 TextButton(
-                    onClick = { model.changeContact(contact, ContactChange.Resume) },
-                    enabled = !state.busy,
+                    onClick = { model.changeContact(origin, contact, ContactChange.Resume) },
+                    enabled = !state.isBusy(ActionTarget.Contact(contact.id)),
                 ) { Text("取消停用") }
             }
         }
@@ -216,6 +222,7 @@ internal fun HumanProfilePage(
     contact: HumanContact,
     state: AppState,
     model: AppViewModel,
+    origin: ActionOrigin,
     back: () -> Unit,
     chat: () -> Unit,
     remark: () -> Unit,
@@ -278,9 +285,9 @@ internal fun HumanProfilePage(
         )
         if (contact.active || contact.stoppedByMe) SettingRow(
             title = if (contact.stoppedByMe) "取消停用" else "停用联系",
-            click = if (state.busy) null else ({
+            click = if (state.isBusy(ActionTarget.Contact(contact.id))) null else ({
                 val change = if (contact.stoppedByMe) ContactChange.Resume else ContactChange.Stop
-                model.changeContact(contact, change)
+                model.changeContact(origin, contact, change)
             }),
         )
         if (!contact.active && !contact.stopped) {
@@ -288,13 +295,13 @@ internal fun HumanProfilePage(
             when {
                 contact.incoming && request != null -> SettingRow(
                     title = "同意好友申请",
-                    click = if (state.busy) null else ({ model.acceptContact(request) }),
+                    click = if (state.isBusy(ActionTarget.Contact(contact.id))) null else ({ model.acceptContact(origin, contact.id, request) }),
                 )
                 request != null -> SettingRow(title = "等待对方同意")
                 else -> SettingRow(
                     title = "重新添加好友",
-                    click = if (state.busy) null else ({
-                        model.requestContact(contact.id, requestId) { requestId = UUID.randomUUID().toString() }
+                    click = if (state.isBusy(ActionTarget.Contact(contact.id))) null else ({
+                        model.requestContact(origin, contact.id, requestId) { requestId = UUID.randomUUID().toString() }
                     }),
                 )
             }
@@ -305,7 +312,7 @@ internal fun HumanProfilePage(
                 val live = model.state.value
                 val liveAccount = live.accountScope ?: return@TextButton
                 if (
-                    live.busy ||
+                    live.isBusy(ActionTarget.Contact(contact.id)) ||
                     liveAccount !== accountScope ||
                     !model.isCurrentAccount(liveAccount) ||
                     live.identityKey != identity
@@ -322,7 +329,7 @@ internal fun HumanProfilePage(
                     ).encode()
                 }
             },
-            enabled = !state.busy && sessionId != null && friendshipId != null,
+            enabled = !state.isBusy(ActionTarget.Contact(contact.id)) && sessionId != null && friendshipId != null,
             modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).height(54.dp),
         ) { Text("删除好友", color = MaterialTheme.colorScheme.error) }
     }
@@ -333,7 +340,7 @@ internal fun HumanProfilePage(
             text = { Text("删除后，你的会话入口将隐藏。重新添加后可查看原聊天记录。") },
             confirmButton = {
                 TextButton(
-                    enabled = !state.busy,
+                    enabled = !state.isBusy(ActionTarget.Contact(contact.id)),
                     onClick = {
                         if (PendingContactDelete.decode(pendingDeleteRaw) != intent) return@TextButton
                         val live = model.state.value
@@ -344,6 +351,7 @@ internal fun HumanProfilePage(
                         }
                         val (liveAccount, liveContact) = resolved
                         val accepted = model.changeContact(
+                            origin = origin,
                             contact = liveContact,
                             change = ContactChange.Delete,
                             account = liveAccount,

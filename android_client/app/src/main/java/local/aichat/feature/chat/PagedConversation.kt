@@ -5,6 +5,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import java.io.IOException
 import kotlinx.coroutines.launch
+import local.aichat.app.ActionOrigin
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.data.ApiException
@@ -46,7 +47,7 @@ private enum class Load { Initial, Older, Newer }
 @Composable
 internal fun PagedConversation(
     state: AppState, target: ConversationTarget, model: AppViewModel, anchor: String?,
-    entryKey: String,
+    origin: ActionOrigin,
     attachmentOwner: ChatAttachmentOwner,
     voiceSubmission: VoiceSubmission,
     back: () -> Unit, info: () -> Unit, search: () -> Unit, locate: (String) -> Unit,
@@ -61,7 +62,7 @@ internal fun PagedConversation(
             target = target,
             model = model,
             anchor = anchor,
-            entryKey = entryKey,
+            origin = origin,
             attachmentOwner = attachmentOwner,
             voiceSubmission = voiceSubmission,
             back = back,
@@ -78,7 +79,7 @@ internal fun PagedConversation(
 @Composable
 private fun ConversationWindow(
     state: AppState, target: ConversationTarget, model: AppViewModel, anchor: String?,
-    entryKey: String,
+    origin: ActionOrigin,
     attachmentOwner: ChatAttachmentOwner,
     voiceSubmission: VoiceSubmission,
     back: () -> Unit, info: () -> Unit, search: () -> Unit, locate: (String) -> Unit,
@@ -319,7 +320,7 @@ private fun ConversationWindow(
         state = state,
         target = target,
         model = model,
-        entryKey = entryKey,
+        origin = origin,
         attachmentOwner = attachmentOwner,
         voiceSubmission = voiceSubmission,
         back = back,

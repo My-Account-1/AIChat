@@ -15,6 +15,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.util.UUID
+import local.aichat.app.ActionOrigin
+import local.aichat.app.ActionTarget
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.app.DestructiveAction
@@ -53,6 +55,7 @@ private enum class EditSubmitResult { Accepted, Busy, Invalid }
 @Composable
 internal fun SelectGroupMembers(
     state: AppState,
+    busy: Boolean,
     group: GroupInfo?,
     model: AppViewModel? = null,
     back: () -> Unit,
@@ -82,7 +85,7 @@ internal fun SelectGroupMembers(
     val latestTargetGroupId by rememberUpdatedState(targetGroupId)
     val latestGroup by rememberUpdatedState(group)
     val latestValidIds by rememberUpdatedState(validIds)
-    val latestBusy by rememberUpdatedState(state.busy)
+    val latestBusy by rememberUpdatedState(busy)
     val latestSave by rememberUpdatedState(save)
     val latestRename by rememberUpdatedState(rename)
     val identities = remember(candidates, group) {
@@ -103,11 +106,11 @@ internal fun SelectGroupMembers(
     Column(Modifier.fillMaxSize().imePadding()) {
         if (group == null) {
             Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
-                Field(title, { title = it.take(64) }, "群聊名称", enabled = !state.busy)
+                Field(title, { title = it.take(64) }, "群聊名称", enabled = !busy)
             }
         }
         Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp)) {
-            Field(memberSearch, { memberSearch = it }, "搜索好友", enabled = !state.busy)
+            Field(memberSearch, { memberSearch = it }, "搜索好友", enabled = !busy)
         }
         LazyColumn(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.surface)) {
             if (friends.isEmpty()) item {
@@ -118,7 +121,7 @@ internal fun SelectGroupMembers(
                 Row(
                     Modifier.fillMaxWidth()
                         .heightIn(min = 56.dp)
-                        .toggleable(value = checked, enabled = !state.busy, role = Role.Checkbox) {
+                        .toggleable(value = checked, enabled = !busy, role = Role.Checkbox) {
                             value ->
                             if (!latestBusy && latestIdentity == identity && latestTargetGroupId == targetGroupId) {
                                 val current = validGroupSelection(selected, latestValidIds)
@@ -160,7 +163,7 @@ internal fun SelectGroupMembers(
                                     initialNickname = liveMember.nickname,
                                 )
                             },
-                            enabled = !state.busy,
+                            enabled = !busy,
                         ) {
                             Text("群昵称")
                         }
@@ -172,8 +175,8 @@ internal fun SelectGroupMembers(
         Box(Modifier.padding(16.dp)) {
             PrimaryButton(
                 text = if (group == null) "创建群聊（${effectiveSelected.size}）" else "保存成员（${effectiveSelected.size}）",
-                busy = state.busy,
-                enabled = !state.busy && (group != null || (title.isNotBlank() && effectiveSelected.isNotEmpty())),
+                busy = busy,
+                enabled = !busy && (group != null || (title.isNotBlank() && effectiveSelected.isNotEmpty())),
                 click = {
                     if (!latestBusy && latestIdentity == identity && latestTargetGroupId == targetGroupId) {
                         val current = validGroupSelection(selected, latestValidIds)
@@ -222,7 +225,7 @@ internal fun SelectGroupMembers(
                     }
                 },
                 dismiss = { clearNickname(intent) },
-                busy = state.busy,
+                busy = busy,
             )
         }
     }
@@ -238,7 +241,7 @@ private data class EditGroupValue(
 
 @Composable
 internal fun GroupSettings(
-    entryKey: String,
+    origin: ActionOrigin,
     state: AppState,
     group: GroupInfo,
     model: AppViewModel,
@@ -249,6 +252,7 @@ internal fun GroupSettings(
     search: () -> Unit,
     copyToShared: () -> Unit,
 ) {
+    val busy = state.isBusy(ActionTarget.Group(group.id))
     var pendingEdit by remember(state.accountScope, group.id) { mutableStateOf<PendingGroupEdit?>(null) }
     fun isGroupEditValid(current: AppState, intent: PendingGroupEdit): Boolean =
         current.accountScope === intent.account &&
@@ -329,22 +333,22 @@ internal fun GroupSettings(
             SwitchRow(
                 "允许 AI 自主交流",
                 checked = group.allowAutonomy,
-                enabled = !state.busy,
+                enabled = !busy,
                 modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
-            ) { model.groupAutonomy(group.id, enabled = it) }
+            ) { model.groupAutonomy(origin = origin, id = group.id, enabled = it) }
         }
         item {
             Spacer(Modifier.height(12.dp))
             SettingRow(
                 if (group.state == "inactive") "取消停用" else "停用群聊",
-                click = { model.groupActive(group.id, active = group.state == "inactive") },
+                click = { model.groupActive(origin = origin, id = group.id, active = group.state == "inactive") },
             )
             Spacer(Modifier.height(12.dp))
             TextButton(
                 modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).height(56.dp),
-                enabled = !state.busy,
+                enabled = !busy,
                 onClick = {
-                    state.accountScope?.let { model.requestDissolution(it, entryKey, group.id) }
+                    state.accountScope?.let { model.requestDissolution(account = it, origin = origin, id = group.id) }
                 },
             ) {
                 Text("解散群聊", color = MaterialTheme.colorScheme.error)
@@ -363,6 +367,7 @@ internal fun GroupSettings(
                     EditSubmitResult.Invalid
                 } else {
                     val accepted = model.groupField(
+                        origin = origin,
                         id = intent.groupId,
                         field = intent.field,
                         value = trimmed,
@@ -376,11 +381,11 @@ internal fun GroupSettings(
                 }
             },
             dismiss = { clearEdit(intent) },
-            busy = state.busy,
+            busy = busy,
         )
     }
     PendingDestructiveDialog(
-        state = state, model = model, entryKey = entryKey,
+        state = state, model = model, origin = origin,
         action = DestructiveAction.DissolveGroup, targetId = group.id,
         text = "解散后会从消息列表移除该群。",
     )

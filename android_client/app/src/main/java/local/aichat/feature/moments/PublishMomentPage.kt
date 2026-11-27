@@ -37,6 +37,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import local.aichat.ui.PhotoPreview
 import java.util.UUID
+import local.aichat.app.ActionOrigin
+import local.aichat.app.ActionTarget
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.app.MomentDraftExit
@@ -54,11 +56,12 @@ import local.aichat.ui.SettingRow
 internal fun PublishMomentPage(
     state: AppState,
     model: AppViewModel,
-    entryKey: String,
+    origin: ActionOrigin,
     back: () -> Unit,
     saved: () -> Unit,
 ) {
     val account = state.accountScope ?: return
+    val entryKey = origin.entryKey
     val exitState = state.momentDraftExits[entryKey]
     if (exitState == MomentDraftExit.Closed) return
     val editor = state.momentEditor
@@ -85,7 +88,8 @@ internal fun PublishMomentPage(
     var exit by rememberSaveable { mutableStateOf(false) }
     var preview by rememberSaveable { mutableStateOf<String?>(null) }
     val finishing = exitState == MomentDraftExit.Saving
-    val busy = state.busy || finishing
+    val busy = state.isBusy(ActionTarget.MomentEditor)
+    val publishing = busy && !finishing
     val limits = state.chat.momentPublishLimits
     val trimmedText = text.trim()
     val attempt = editor.attempt?.takeIf { it.draft.id == id }
@@ -109,7 +113,7 @@ internal fun PublishMomentPage(
     // 同步可能在页面读到冻结尝试之前就确认发布，帖子到达也会触发一次精确查询。
     val targetVisible = target != null &&
         state.chat.moments.any { it.id == target && it.author.id == account.session.accountId }
-    LaunchedEffect(account, entryKey, target, editor, targetVisible, state.busy) {
+    LaunchedEffect(account, entryKey, target, editor, targetVisible, publishing) {
         if (target != null && model.momentConfirmed(account, entryKey, target) && id == target) saved()
     }
 
@@ -205,6 +209,7 @@ internal fun PublishMomentPage(
                     ) != true
                 ) return@Button
                 val accepted = model.publishMoment(
+                    origin = origin,
                     account = account,
                     draft = draft,
                     sourceDraftId = sourceDraftId,
@@ -213,7 +218,7 @@ internal fun PublishMomentPage(
                 if (accepted) submittedId = draft.id
             },
         ) {
-            if (state.busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+            if (publishing) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
             else Text(if (attemptLocked) "原样重试" else "发布")
         }
     }

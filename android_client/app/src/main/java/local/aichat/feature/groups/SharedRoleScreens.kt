@@ -13,6 +13,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import local.aichat.app.ActionOrigin
+import local.aichat.app.ActionTarget
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.data.SharedGroup
@@ -63,6 +65,7 @@ internal fun SharedRolesPage(
 internal fun SelectSharedRoles(
     state: AppState, group: SharedGroup, back: () -> Unit, save: (Set<String>) -> Unit,
 ) {
+    val busy = state.isBusy(ActionTarget.Group(group.id))
     var query by rememberSaveable { mutableStateOf("") }
     var selected by rememberSaveable(group.membershipId) { mutableStateOf(arrayListOf<String>()) }
     val members = group.members.mapTo(hashSetOf()) { it.id }
@@ -72,14 +75,14 @@ internal fun SelectSharedRoles(
     val shown = roles.filter { it.matchesName(query.trim()) }
     Header(title = "添加 AI 角色", back = back) {
         TextButton(
-            enabled = !state.busy && selectedIds.isNotEmpty() && selectedIds.size <= group.remainingRoles,
+            enabled = !busy && selectedIds.isNotEmpty() && selectedIds.size <= group.remainingRoles,
             onClick = { save(selectedIds) },
         ) { Text(if (selectedIds.isEmpty()) "添加" else "添加（${selectedIds.size}）") }
     }
     LazyColumn(Modifier.fillMaxSize().imePadding()) {
         if (roles.size >= 8 || query.isNotEmpty()) item {
             Box(Modifier.padding(16.dp)) {
-                Field(query, { query = it }, "搜索角色", enabled = !state.busy)
+                Field(query, { query = it }, "搜索角色", enabled = !busy)
             }
         }
         if (roles.size > group.remainingRoles) item {
@@ -94,7 +97,7 @@ internal fun SelectSharedRoles(
                 if (checked) selected = ArrayList(selected - role.id)
                 else if (selectedIds.size < group.remainingRoles) selected = ArrayList(selected + role.id)
             }
-            val enabled = !state.busy && (checked || selectedIds.size < group.remainingRoles)
+            val enabled = !busy && (checked || selectedIds.size < group.remainingRoles)
             PersonRow(name = role.displayName, avatar = role.avatar, open = toggle.takeIf { enabled }) {
                 Checkbox(checked = checked, enabled = enabled, onCheckedChange = { toggle() })
             }
@@ -104,8 +107,10 @@ internal fun SelectSharedRoles(
 
 @Composable
 internal fun SharedRolePage(
-    state: AppState, group: SharedGroup, member: SharedGroupMember, model: AppViewModel, back: () -> Unit,
+    state: AppState, group: SharedGroup, member: SharedGroupMember, model: AppViewModel,
+    origin: ActionOrigin, back: () -> Unit,
 ) {
+    val busy = state.isBusy(ActionTarget.Group(group.id))
     val settings = group.roleSettings[member.id]
     var confirm by remember(member.membershipId, group.membershipId) { mutableStateOf(false) }
     var editNickname by remember(member.membershipId, group.membershipId) { mutableStateOf(false) }
@@ -122,34 +127,34 @@ internal fun SharedRolePage(
                 nickname = member.nickname
                 editNickname = true
             })
-            RoleSwitch("允许他人直接触发回复", settings.direct, !state.busy) {
-                model.editSharedRole(group, member, "allow_direct", it)
+            RoleSwitch("允许他人直接触发回复", settings.direct, !busy) {
+                model.editSharedRole(origin, group, member, "allow_direct", it)
             }
-            RoleSwitch("允许自主发言", settings.autonomy, !state.busy) {
-                model.editSharedRole(group, member, "allow_autonomy", it)
+            RoleSwitch("允许自主发言", settings.autonomy, !busy) {
+                model.editSharedRole(origin, group, member, "allow_autonomy", it)
             }
-            RoleSwitch("在本群使用个人会话记忆", settings.personalMemory, !state.busy) {
-                model.editSharedRole(group, member, "allow_personal_memory", it)
+            RoleSwitch("在本群使用个人会话记忆", settings.personalMemory, !busy) {
+                model.editSharedRole(origin, group, member, "allow_personal_memory", it)
             }
         }
         Spacer(Modifier.height(10.dp))
         TextButton(
             modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).height(54.dp),
-            enabled = !state.busy,
+            enabled = !busy,
             onClick = { confirm = true },
         ) { Text("移出群聊", color = MaterialTheme.colorScheme.error) }
     }
     if (editNickname) AlertDialog(
         onDismissRequest = { editNickname = false },
         title = { Text("群昵称") },
-        text = { Field(nickname, { nickname = it.take(64) }, "群昵称", enabled = !state.busy) },
+        text = { Field(nickname, { nickname = it.take(64) }, "群昵称", enabled = !busy) },
         confirmButton = {
             TextButton(
-                enabled = !state.busy,
+                enabled = !busy,
                 onClick = {
-                    if (model.state.value.busy) return@TextButton
+                    if (model.state.value.isBusy(ActionTarget.Group(group.id))) return@TextButton
                     editNickname = false
-                    model.editSharedRole(group, member, "nickname", nickname.trim())
+                    model.editSharedRole(origin, group, member, "nickname", nickname.trim())
                 },
             ) { Text("保存") }
         },
@@ -161,11 +166,11 @@ internal fun SharedRolePage(
         text = { Text("将${display}移出群聊？") },
         confirmButton = {
             TextButton(
-                enabled = !state.busy,
+                enabled = !busy,
                 onClick = {
-                    if (model.state.value.busy) return@TextButton
+                    if (model.state.value.isBusy(ActionTarget.Group(group.id))) return@TextButton
                     confirm = false
-                    model.editSharedRole(group, member, "remove", true)
+                    model.editSharedRole(origin, group, member, "remove", true)
                 },
             ) { Text("移出", color = MaterialTheme.colorScheme.error) }
         },

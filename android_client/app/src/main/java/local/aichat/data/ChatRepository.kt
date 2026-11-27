@@ -23,23 +23,23 @@ class ChatRepository(private val accounts: AccountRepository) {
     }
 
     /** 个人群的各项操作共用正式资料回执。 */
-    suspend fun groupCommand(path: String, method: String, body: JSONObject): JSONObject =
-        accounts.writeConfirmed(path = path, method = method, kind = SyncKind.Group, body = body)
+    suspend fun groupCommand(path: String, method: String, body: JSONObject, session: Session): JSONObject =
+        accounts.writeConfirmed(path = path, method = method, kind = SyncKind.Group, body = body, expected = session)
 
-    suspend fun roleCommand(path: String, method: String, body: JSONObject): JSONObject =
-        accounts.writeConfirmed(path = path, method = method, kind = SyncKind.Role, body = body)
+    suspend fun roleCommand(path: String, method: String, body: JSONObject, session: Session): JSONObject =
+        accounts.writeConfirmed(path = path, method = method, kind = SyncKind.Role, body = body, expected = session)
 
-    suspend fun presetCommand(path: String, method: String, body: JSONObject): JSONObject =
-        accounts.writeConfirmed(path = path, method = method, kind = SyncKind.Preset, body = body)
+    suspend fun presetCommand(path: String, method: String, body: JSONObject, session: Session): JSONObject =
+        accounts.writeConfirmed(path = path, method = method, kind = SyncKind.Preset, body = body, expected = session)
 
-    suspend fun deletePreset(id: String) =
-        accounts.writeConfirmed(path = "/v1/presets/$id", method = "DELETE", kind = SyncKind.PresetDeleted)
+    suspend fun deletePreset(id: String, session: Session) =
+        accounts.writeConfirmed(path = "/v1/presets/$id", method = "DELETE", kind = SyncKind.PresetDeleted, expected = session)
 
-    suspend fun saveDefaults(body: JSONObject) =
-        accounts.writeConfirmed(path = "/v1/defaults", method = "PUT", kind = SyncKind.Defaults, body = body)
+    suspend fun saveDefaults(body: JSONObject, session: Session) =
+        accounts.writeConfirmed(path = "/v1/defaults", method = "PUT", kind = SyncKind.Defaults, body = body, expected = session)
 
-    suspend fun saveActivityLimits(body: JSONObject) =
-        accounts.writeConfirmed(path = "/v1/activity-limits", method = "PUT", kind = SyncKind.ActivityLimits, body = body)
+    suspend fun saveActivityLimits(body: JSONObject, session: Session) =
+        accounts.writeConfirmed(path = "/v1/activity-limits", method = "PUT", kind = SyncKind.ActivityLimits, body = body, expected = session)
 
     suspend fun findPerson(username: String, session: Session): ContactLookup {
         val encoded = Uri.encode(username)
@@ -69,18 +69,19 @@ class ChatRepository(private val accounts: AccountRepository) {
         session = session,
     )
 
-    suspend fun changeContact(contact: HumanContact, change: ContactChange, remark: String) = contactCommand(
+    suspend fun changeContact(contact: HumanContact, change: ContactChange, remark: String, session: Session) = contactCommand(
         path = "/v1/contacts/${contact.id}",
         method = "PATCH",
         body = JSONObject().put("action", change.name.lowercase())
             .put("friendship_id", contact.friendshipId).put("remark", remark),
+        session = session,
     )
 
     private suspend fun contactCommand(
         path: String,
         method: String,
         body: JSONObject,
-        session: Session = accounts.current(),
+        session: Session,
     ) {
         accounts.projectionCommand(
             scope = accounts.projectionScope(session), path = path, method = method, body = body,

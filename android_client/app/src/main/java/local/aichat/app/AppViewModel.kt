@@ -107,7 +107,9 @@ data class AppState(
     val accountScope: AccountScope? = null,
     val profile: Profile? = null,
     val address: String = "",
-    val busy: Boolean = false,
+    val connectionBusy: Boolean = false,
+    val activeActions: Map<ActionTarget, ActionOwner> = emptyMap(),
+    val actionError: ActionError? = null,
     val connection: ConnectionState = ConnectionState(),
     val errorNotice: ErrorNotice? = null,
     val chat: ChatData = ChatData(),
@@ -122,6 +124,16 @@ data class AppState(
 ) {
     val connected: Boolean get() = connection.httpReady
     val error: String? get() = errorNotice?.message
+    private val savingMomentDraft: Boolean
+        get() = MomentDraftExit.Saving in momentDraftExits.values
+
+    val connectionChangeBlocked: Boolean
+        get() = connectionBusy || savingMomentDraft || activeActions.values.any { it.session === accountScope?.session }
+
+    fun isBusy(target: ActionTarget): Boolean =
+        connectionBusy ||
+            (target == ActionTarget.MomentEditor && savingMomentDraft) ||
+            activeActions[target]?.let { it.session === accountScope?.session } == true
 
     internal fun withError(message: String?): AppState {
         val next = publishErrorNotice(errorNotice, message)
@@ -183,6 +195,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var refreshRecoveryNeeded = false
     private val mutable = MutableStateFlow(AppState())
     val state = mutable.asStateFlow()
+    private val actions = AppActions(
+        scope = viewModelScope,
+        state = mutable,
+        currentSession = { accounts.session },
+        refresh = { refreshOrRecover(allowStorageError = false, expected = it) },
+        failed = ::businessActionFailed,
+    )
     private val connection = ConnectionCoordinator(
         scope = viewModelScope,
         currentSession = {
@@ -333,12 +352,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun retrySessionRefresh() {
         val current = mutable.value
         if (!startupSettled || current.initialized ||
-            current.sessionRecovery != SessionRecoveryState.Failed || current.busy
+            current.sessionRecovery != SessionRecoveryState.Failed || current.connectionBusy
         ) return
         val targetSession = accounts.session
         mutable.update { state ->
             if (!startupSettled || state.initialized ||
-                state.sessionRecovery != SessionRecoveryState.Failed || state.busy ||
+                state.sessionRecovery != SessionRecoveryState.Failed || state.connectionBusy ||
                 accounts.session !== targetSession
             ) {
                 state
@@ -677,11 +696,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         mutable.update { it.withError(message) }
     }
 
-    internal fun importSticker(account: AccountScope, source: () -> MediaInput) =
-        action(expected = account.session, block = {
-            accounts.requireCurrent(account.session)
+    internal fun importSticker(origin: ActionOrigin, account: AccountScope, source: () -> MediaInput) =
+        actions.submit(target = ActionTarget.Stickers, origin = origin, expected = account.session) { session ->
+            accounts.requireCurrent(session)
             try {
-                media.upload(kind = "sticker", input = source(), uploader = account.session)
+                media.upload(kind = "sticker", input = source(), uploader = session)
             } catch (error: UploadSourceUnavailable) {
                 throw error
             } catch (error: SecurityException) {
@@ -689,7 +708,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: FileNotFoundException) {
                 throw IllegalArgumentException("找不到所选附件，请重新选择", error)
             }
-        })
+        }
 
     internal suspend fun stickerCatalog(account: AccountScope): List<MediaAsset> =
         withContext(Dispatchers.IO) { media.stickers(session = account.session) }
@@ -801,25 +820,44 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun operationErrorMessage(error: Exception): String? = when (error) {
+        is ApiException -> error.message
+        is SessionChanged -> error.message
+        is DeviceCredentialLost -> error.message
+        is ConnectionConfiguration -> error.message
+        is MomentConfirmationFailed -> error.message
+        is LocalPersistenceException -> error.message
+        is UploadSourceUnavailable -> error.message
+        is IllegalArgumentException -> error.message
+        is SQLiteException -> STORAGE_WRITE_ERROR
+        is IOException -> "连接失败，请检查服务器地址和网络"
+        else -> throw error
+    }
+
+    private suspend fun businessActionFailed(expected: Session, origin: ActionOrigin, error: Exception) {
+        if (error is DeviceCredentialLost || error is ApiException && error.status == 401) {
+            mutable.update {
+                if (accounts.session === expected) it.withErrorIfEmpty("操作未完成，连接恢复后会重新验证") else it
+            }
+            return
+        }
+        val message = operationErrorMessage(error)
+        if (startupSettled) refreshOrRecover(allowStorageError = false, expected = expected)
+        if (message != null && accounts.session === expected && origin.isCurrent()) {
+            mutable.update { it.copy(actionError = ActionError(origin, message)) }
+        }
+    }
+
+    internal fun clearActionError(error: ActionError) {
+        mutable.update { if (it.actionError === error) it.copy(actionError = null) else it }
+    }
+
     private suspend fun failed(
         error: Exception,
         expected: Session? = accounts.session,
     ) {
         val invalidSession = error is DeviceCredentialLost || error is ApiException && error.status == 401
-        val message =
-            when (error) {
-                is ApiException -> error.message
-                is SessionChanged -> error.message
-                is DeviceCredentialLost -> error.message
-                is ConnectionConfiguration -> error.message
-                is MomentConfirmationFailed -> error.message
-                is LocalPersistenceException -> error.message
-                is UploadSourceUnavailable -> error.message
-                is IllegalArgumentException -> error.message
-                is SQLiteException -> STORAGE_WRITE_ERROR
-                is IOException -> "连接失败，请检查服务器地址和网络"
-                else -> throw error
-            }
+        val message = operationErrorMessage(error)
         if (invalidSession) {
             fun recordForgetFailure() {
                 if (accounts.session === expected) {
@@ -855,119 +893,62 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun action(
+    /** 更换当前连接前先停止同步和投递，以同一流程接管本机登录状态。 */
+    private fun changeConnection(
         block: suspend () -> Unit,
         completed: (() -> Unit)? = null,
-        connectionChange: Boolean = false,
-        settled: () -> Unit = {},
-        expected: Session? = accounts.session,
     ) {
-        acceptAction(
-            block = block,
-            completed = completed,
-            connectionChange = connectionChange,
-            settled = settled,
-            expected = expected,
-        )
-    }
-
-    private fun acceptAction(
-        block: suspend () -> Unit,
-        completed: (() -> Unit)? = null,
-        connectionChange: Boolean = false,
-        settled: () -> Unit = {},
-        expected: Session? = accounts.session,
-    ): Boolean {
-        if (mutable.value.busy || (!connectionChange && accounts.session !== expected)) {
-            settled()
-            return false
-        }
-        mutable.update { it.copy(busy = true, errorNotice = null) }
+        if (mutable.value.connectionChangeBlocked) return
+        mutable.update { it.copy(connectionBusy = true, errorNotice = null, actionError = null) }
         viewModelScope.launch {
-            if (connectionChange) {
+            try {
                 startupRestore?.cancel()
                 connection.suspendConnection()
                 outbox.awaitIdle()
-            }
-            try {
-                val committed =
-                    try {
-                        withContext(Dispatchers.IO) { block() }
-                        true
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        if (connectionChange || accounts.session === expected) {
-                            val authRejected = !connectionChange &&
-                                (error is DeviceCredentialLost || (error is ApiException && error.status == 401))
-                            if (authRejected) {
-                                if (expected != null && accounts.session === expected) {
-                                    mutable.update { current ->
-                                        if (accounts.session === expected) {
-                                            current.withErrorIfEmpty("操作未完成，连接恢复后会重新验证")
-                                        } else {
-                                            current
-                                        }
-                                    }
-                                }
-                            } else {
-                                failed(error, expected)
-                            }
-                        }
-                        false
-                    }
-                if (committed) {
-                    if (connectionChange) {
-                        startupSettled = true
-                        cancelRefreshRecovery()
-                    }
-                    val targetSession = if (connectionChange) accounts.session else expected
-                    refreshOrRecover(
-                        allowStorageError = accounts.session === targetSession,
-                        expected = targetSession,
-                    )
-                    if (accounts.session === targetSession) completed?.invoke()
+                try {
+                    withContext(Dispatchers.IO) { block() }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    failed(error)
+                    return@launch
                 }
+
+                startupSettled = true
+                cancelRefreshRecovery()
+                val session = accounts.session
+                refreshOrRecover(allowStorageError = true, expected = session)
+                if (accounts.session === session) completed?.invoke()
             } finally {
-                mutable.update { it.copy(busy = false) }
-                settled()
-                if (connectionChange) {
-                    if (!startupSettled && !mutable.value.initialized) {
-                        startStartupRestore()
-                    }
-                    connection.restart()
-                }
+                mutable.update { it.copy(connectionBusy = false) }
+                if (!startupSettled && !mutable.value.initialized) startStartupRestore()
+                connection.restart()
             }
         }
-        return true
     }
 
     fun selectServer(address: String, saved: () -> Unit) =
-        action(block = { accounts.selectServer(address) }, completed = saved, connectionChange = true)
+        changeConnection(block = { accounts.selectServer(address) }, completed = saved)
 
     fun login(username: String, password: String) =
-        action(
-            block = { accounts.login(username = username, password = password) },
-            connectionChange = true,
-        )
+        changeConnection(block = { accounts.login(username = username, password = password) })
 
-    fun nickname(value: String, saved: () -> Unit) =
-        action(block = { accounts.update(JSONObject().put("nickname", value.trim())) }, completed = saved)
+    internal fun nickname(origin: ActionOrigin, value: String, saved: () -> Unit) =
+        actions.submit(target = ActionTarget.Profile, origin = origin, completed = saved) { session ->
+            accounts.update(JSONObject().put("nickname", value.trim()), expected = session)
+        }
 
-    fun avatar(load: () -> String) =
-        action(
-            block = {
-                val image =
-                    try {
-                        load()
-                    } catch (error: SecurityException) {
-                        throw IllegalArgumentException("无法读取头像，请重新选择", error)
-                    } catch (error: IOException) {
-                        throw IllegalArgumentException("无法读取头像，请重新选择", error)
-                    }
-                accounts.update(JSONObject().put("avatar", image))
-            },
-        )
+    internal fun avatar(origin: ActionOrigin, load: () -> String) =
+        actions.submit(target = ActionTarget.Profile, origin = origin) { session ->
+            val image = try {
+                load()
+            } catch (error: SecurityException) {
+                throw IllegalArgumentException("无法读取头像，请重新选择", error)
+            } catch (error: IOException) {
+                throw IllegalArgumentException("无法读取头像，请重新选择", error)
+            }
+            accounts.update(JSONObject().put("avatar", image), expected = session)
+        }
 
     internal suspend fun findPerson(account: AccountScope, username: String): ContactLookup {
         val result = withContext(Dispatchers.IO) { chats.findPerson(username = username, session = account.session) }
@@ -975,50 +956,58 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         return result
     }
 
-    fun requestContact(peerId: String, requestId: String, account: AccountScope? = null, saved: () -> Unit) {
-        val session = account?.session ?: accounts.session ?: return
-        action(
-            block = { chats.requestContact(peerId = peerId, requestId = requestId, session = session) },
-            completed = saved,
-            expected = session,
-        )
+    internal fun requestContact(
+        origin: ActionOrigin,
+        peerId: String,
+        requestId: String,
+        account: AccountScope? = null,
+        saved: () -> Unit,
+    ) = actions.submit(
+        target = ActionTarget.Contact(peerId),
+        origin = origin,
+        expected = account?.session ?: accounts.session,
+        completed = saved,
+    ) { session ->
+        chats.requestContact(peerId = peerId, requestId = requestId, session = session)
     }
 
-    fun acceptContact(requestId: String, account: AccountScope? = null, saved: () -> Unit = {}) {
-        val session = account?.session ?: accounts.session ?: return
-        action(
-            block = { chats.acceptContact(requestId = requestId, session = session) },
-            completed = saved,
-            expected = session,
-        )
+    internal fun acceptContact(
+        origin: ActionOrigin,
+        peerId: String,
+        requestId: String,
+        account: AccountScope? = null,
+        saved: () -> Unit = {},
+    ) = actions.submit(
+        target = ActionTarget.Contact(peerId),
+        origin = origin,
+        expected = account?.session ?: accounts.session,
+        completed = saved,
+    ) { session ->
+        chats.acceptContact(requestId = requestId, session = session)
     }
 
-    fun changeContact(
+    internal fun changeContact(
+        origin: ActionOrigin,
         contact: HumanContact,
         change: ContactChange,
         remark: String = "",
         account: AccountScope? = null,
         saved: () -> Unit = {},
     ): Boolean {
-        val session = if (account != null) {
-            if (!isCurrentAccount(account)) return false
-            account.session
-        } else {
-            accounts.session ?: return false
-        }
-        return acceptAction(
-            block = {
-                accounts.requireCurrent(session)
-                chats.changeContact(contact, change, remark)
-            },
+        if (account != null && !isCurrentAccount(account)) return false
+        return actions.submit(
+            target = ActionTarget.Contact(contact.id),
+            origin = origin,
+            expected = account?.session ?: accounts.session,
             completed = saved,
-            expected = session,
-        )
+        ) { session ->
+            chats.changeContact(contact = contact, change = change, remark = remark, session = session)
+        }
     }
 
     fun logout() {
         var revoke: (() -> Unit)? = null
-        action(
+        changeConnection(
             block = { revoke = accounts.logout() },
             completed = {
                 revoke?.let { request -> viewModelScope.launch(Dispatchers.IO) {
@@ -1029,11 +1018,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 } }
             },
-            connectionChange = true,
         )
     }
 
-    fun saveCharacter(
+    internal fun saveCharacter(
+        origin: ActionOrigin,
         config: JSONObject,
         remark: String,
         roleId: String?,
@@ -1042,40 +1031,42 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         isPreset: Boolean,
         saved: (String) -> Unit,
     ) {
+        val target = if (isPreset) ActionTarget.Preset(presetId ?: requestId) else ActionTarget.Role(roleId ?: requestId)
         var result = JSONObject()
-        action(
-            block = {
-                val path =
-                    if (isPreset) "/v1/presets" + (presetId?.let { "/$it" } ?: "")
-                    else "/v1/roles" + (roleId?.let { "/$it" } ?: "")
-                val body = if (isPreset) JSONObject(config.toString())
-                    else JSONObject().put("config", config).apply { if (roleId == null) put("remark", remark) }
-                if (roleId == null && presetId == null) body.put("id", requestId)
-                result = if (isPreset) {
-                    chats.presetCommand(path, if (presetId == null) "POST" else "PUT", body)
-                } else {
-                    chats.roleCommand(path, if (roleId == null) "POST" else "PATCH", body)
-                }
-            },
-            completed = { saved(result.getString("id")) },
-        )
+        actions.submit(target = target, origin = origin, completed = { saved(result.getString("id")) }) { session ->
+            val path =
+                if (isPreset) "/v1/presets" + (presetId?.let { "/$it" } ?: "")
+                else "/v1/roles" + (roleId?.let { "/$it" } ?: "")
+            val body = if (isPreset) JSONObject(config.toString())
+            else JSONObject().put("config", config).apply { if (roleId == null) put("remark", remark) }
+            if (roleId == null && presetId == null) body.put("id", requestId)
+            result = if (isPreset) {
+                chats.presetCommand(path, if (presetId == null) "POST" else "PUT", body, session = session)
+            } else {
+                chats.roleCommand(path, if (roleId == null) "POST" else "PATCH", body, session = session)
+            }
+        }
     }
 
-    fun roleRemark(roleId: String, before: String, value: String, saved: () -> Unit) =
-        action(block = {
-            chats.roleCommand("/v1/roles/$roleId/remark", "PATCH", JSONObject().put("before", before).put("remark", value))
-        }, completed = saved)
+    internal fun roleRemark(origin: ActionOrigin, roleId: String, before: String, value: String, saved: () -> Unit) =
+        actions.submit(target = ActionTarget.Role(roleId), origin = origin, completed = saved) { session ->
+            chats.roleCommand(
+                path = "/v1/roles/$roleId/remark",
+                method = "PATCH",
+                body = JSONObject().put("before", before).put("remark", value),
+                session = session,
+            )
+        }
 
-    fun contact(roleId: String, active: Boolean) =
-        action(
-            block = {
-                chats.roleCommand(
-                    "/v1/roles/$roleId/contact",
-                    "PUT",
-                    JSONObject().put("state", if (active) "active" else "inactive"),
-                )
-            }
-        )
+    internal fun contact(origin: ActionOrigin, roleId: String, active: Boolean) =
+        actions.submit(target = ActionTarget.Role(roleId), origin = origin) { session ->
+            chats.roleCommand(
+                path = "/v1/roles/$roleId/contact",
+                method = "PUT",
+                body = JSONObject().put("state", if (active) "active" else "inactive"),
+                session = session,
+            )
+        }
 
     internal fun syncConfirmationPage(entryKey: String?) {
         if (activeConfirmationEntry == entryKey) return
@@ -1110,7 +1101,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun prepareConfirmation(
         account: AccountScope,
-        entryKey: String,
+        origin: ActionOrigin,
         actionKind: DestructiveAction,
         targetId: String,
         groupMembershipId: String? = null,
@@ -1118,8 +1109,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         request: suspend () -> JSONObject,
     ) {
         if (!isCurrentAccount(account)) return
+        val entryKey = origin.entryKey
+        val target = actionKind.target(targetId)
         val current = mutable.value
-        if (current.busy || current.accountScope !== account || activeConfirmationEntry != entryKey) return
+        if (current.isBusy(target) || activeConfirmationEntry != entryKey || !origin.isCurrent()) return
         val preparing = PendingConfirmation(
             intentId = UUID.randomUUID().toString(),
             sessionId = account.session.id,
@@ -1135,7 +1128,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             else state.copy(pendingConfirmations = state.pendingConfirmations + (entryKey to preparing))
         }
         var confirmed: PendingConfirmation? = null
-        action(
+        actions.submit(
+            target = target,
+            origin = origin,
             block = {
                 val response = request()
                 val now = SystemClock.elapsedRealtime()
@@ -1194,14 +1189,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     internal fun confirmPendingAction(
         account: AccountScope,
-        entryKey: String,
+        origin: ActionOrigin,
         intentId: String,
         token: String,
     ) {
         if (!isCurrentAccount(account)) return
+        val entryKey = origin.entryKey
         val current = mutable.value
-        if (current.busy || current.accountScope !== account || activeConfirmationEntry != entryKey) return
+        if (activeConfirmationEntry != entryKey || !origin.isCurrent()) return
         val pending = current.pendingConfirmations[entryKey] ?: return
+        val target = pending.action.target(pending.targetId)
+        if (current.isBusy(target)) return
         val readyAt = pending.readyAtElapsedMs ?: return
         if (
             pending.sessionId != account.session.id ||
@@ -1215,7 +1213,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         val expected = account.session
         val body = JSONObject().put("confirmation_id", token)
-        action(
+        actions.submit(
+            target = target,
+            origin = origin,
             block = {
                 when (pending.action) {
                     DestructiveAction.DissolveGroup -> accounts.writeConfirmed(
@@ -1233,45 +1233,32 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    internal fun requestRevocation(account: AccountScope, entryKey: String, roleId: String) =
+    internal fun requestRevocation(account: AccountScope, origin: ActionOrigin, roleId: String) =
         prepareConfirmation(
             account = account,
-            entryKey = entryKey,
+            origin = origin,
             actionKind = DestructiveAction.RevokeRole,
             targetId = roleId,
         ) {
             accounts.command(session = account.session, path = "/v1/roles/$roleId/revocation-confirmation", method = "POST")
         }
 
-    fun deletePreset(id: String, account: AccountScope? = null): Boolean {
-        val session = if (account != null) {
-            if (!isCurrentAccount(account)) return false
-            account.session
-        } else {
-            accounts.session ?: return false
+    internal fun deletePreset(origin: ActionOrigin, id: String, account: AccountScope? = null): Boolean {
+        if (account != null && !isCurrentAccount(account)) return false
+        return actions.submit(target = ActionTarget.Preset(id), origin = origin, expected = account?.session ?: accounts.session) {
+            chats.deletePreset(id = id, session = it)
         }
-        return acceptAction(
-            block = {
-                accounts.requireCurrent(session)
-                chats.deletePreset(id)
-            },
-            expected = session,
-        )
     }
 
-    fun defaults(prepare: String, reply: String, saved: () -> Unit) =
-        action(
-            block = {
-                chats.saveDefaults(JSONObject().put("prepare_model", prepare).put("reply_model", reply))
-            },
-            completed = saved,
-        )
+    internal fun defaults(origin: ActionOrigin, prepare: String, reply: String, saved: () -> Unit) =
+        actions.submit(target = ActionTarget.ModelDefaults, origin = origin, completed = saved) { session ->
+            chats.saveDefaults(JSONObject().put("prepare_model", prepare).put("reply_model", reply), session = session)
+        }
 
-    fun activityLimits(value: JSONObject, saved: () -> Unit) =
-        action(
-            block = { chats.saveActivityLimits(value) },
-            completed = saved,
-        )
+    internal fun activityLimits(origin: ActionOrigin, value: JSONObject, saved: () -> Unit) =
+        actions.submit(target = ActionTarget.ActivityLimits, origin = origin, completed = saved) { session ->
+            chats.saveActivityLimits(value, session = session)
+        }
 
     internal fun draftSelection(conversationId: String, text: String): TextRange =
         draftSelections[mutable.value.identityKey to conversationId]
@@ -1707,17 +1694,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     internal fun markRead(scope: HistoryReadScope, conversationId: String, message: ChatMessage) =
         readReceipts.submit(scope, conversationId, message)
 
-    fun retryReply(conversationId: String, roleId: String, failureId: String) = action(block = {
-        val session = accounts.current()
-        val query = "role_id=" + android.net.Uri.encode(roleId) + "&failure_id=" + android.net.Uri.encode(failureId)
-        try {
-            accounts.command(session, "/v1/conversations/$conversationId/retry?$query", "POST")
-        } catch (error: ApiException) {
-            if (error.code == "reply_failure_changed") accounts.pullAfterWrite(session)
-            throw error
+    internal fun retryReply(origin: ActionOrigin, conversationId: String, roleId: String, failureId: String) =
+        actions.submit(target = ActionTarget.Reply(conversationId), origin = origin) { session ->
+            val query = "role_id=" + android.net.Uri.encode(roleId) + "&failure_id=" + android.net.Uri.encode(failureId)
+            try {
+                accounts.command(session, "/v1/conversations/$conversationId/retry?$query", "POST")
+            } catch (error: ApiException) {
+                if (error.code == "reply_failure_changed") accounts.pullAfterWrite(session)
+                throw error
+            }
+            accounts.pullAfterWrite(session)
         }
-        accounts.pullAfterWrite(session)
-    })
 
     internal fun completedMomentDraftExits(account: AccountScope): Set<String> =
         if (isCurrentAccount(account)) {
@@ -1731,11 +1718,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         postId: String,
         draft: MomentDraft?,
     ) {
-        if (!isCurrentAccount(account)) return
-        when (mutable.value.momentDraftExits[entryKey]) {
-            MomentDraftExit.Saving, MomentDraftExit.Closed -> return
-            MomentDraftExit.Failed, null -> Unit
-        }
+        val current = mutable.value
+        if (!isCurrentAccount(account) || current.isBusy(ActionTarget.MomentEditor)) return
+        if (current.momentDraftExits[entryKey] == MomentDraftExit.Closed) return
         val session = account.session
         fun record(status: MomentDraftExit) {
             mutable.update { current ->
@@ -1785,62 +1770,54 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     internal fun publishMoment(
+        origin: ActionOrigin,
         account: AccountScope,
         draft: MomentDraft,
         sourceDraftId: String?,
         saved: () -> Unit,
     ): Boolean {
-        if (!isCurrentAccount(account)) return false
-        val session = account.session
-        return acceptAction(
-            block = {
-                try {
-                    moments.publish(session = session, draft = draft, sourceDraftId = sourceDraftId)
-                } catch (error: IOException) {
-                    if (error is DeviceCredentialLost || error is ApiException && error.status == 401) {
-                        withContext(Dispatchers.Main.immediate) {
-                            refreshOrRecover(allowStorageError = false, expected = session)
-                        }
-                    }
-                    throw error
-                }
-            },
+        val current = mutable.value
+        if (!isCurrentAccount(account) || current.isBusy(ActionTarget.MomentEditor)) return false
+        if (current.momentDraftExits[origin.entryKey] == MomentDraftExit.Closed) return false
+        return actions.submit(
+            target = ActionTarget.MomentEditor,
+            origin = origin,
+            expected = account.session,
             completed = saved,
-            expected = session,
-        )
+        ) { session ->
+            try {
+                moments.publish(session = session, draft = draft, sourceDraftId = sourceDraftId)
+            } catch (error: IOException) {
+                if (error is DeviceCredentialLost || error is ApiException && error.status == 401) {
+                    withContext(Dispatchers.Main.immediate) {
+                        refreshOrRecover(allowStorageError = false, expected = session)
+                    }
+                }
+                throw error
+            }
+        }
     }
 
-    internal fun momentLike(account: AccountScope, id: String, liked: Boolean) =
-        action(
-            block = { moments.like(session = account.session, postId = id, liked = liked) },
-            expected = account.session,
-        )
+    internal fun momentLike(origin: ActionOrigin, account: AccountScope, id: String, liked: Boolean) =
+        actions.submit(target = ActionTarget.Moment(id), origin = origin, expected = account.session) { session ->
+            moments.like(session = session, postId = id, liked = liked)
+        }
 
     internal fun momentComment(
+        origin: ActionOrigin,
         account: AccountScope,
         postId: String,
         id: String,
         text: String,
         replyTo: String?,
         mentions: Set<String>,
-    ) = action(
-        block = {
-            moments.comment(
-                session = account.session,
-                postId = postId,
-                id = id,
-                text = text,
-                replyTo = replyTo,
-                mentions = mentions,
-            )
-        },
-        completed = {
+    ) = actions.submit(
+        target = ActionTarget.Moment(postId),
+        origin = origin,
+        expected = account.session,
+        committed = {
             if (isCurrentAccount(account)) {
-                val confirmation = ConfirmedMomentComment(
-                    postId = postId,
-                    replyTo = replyTo,
-                    commentId = id,
-                )
+                val confirmation = ConfirmedMomentComment(postId = postId, replyTo = replyTo, commentId = id)
                 mutable.update { current ->
                     if (current.accountScope !== account) current
                     else current.copy(
@@ -1850,8 +1827,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         },
-        expected = account.session,
-    )
+    ) { session ->
+        moments.comment(
+            session = session, postId = postId, id = id, text = text, replyTo = replyTo, mentions = mentions,
+        )
+    }
 
     internal fun consumeConfirmedMomentComment(account: AccountScope, targetKey: String, commentId: String) {
         if (!isCurrentAccount(account)) return
@@ -1866,152 +1846,132 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     internal suspend fun momentMentionable(account: AccountScope, postId: String): Set<String> =
         withContext(Dispatchers.IO) { moments.mentionable(session = account.session, postId = postId) }
 
-    fun createGroup(requestId: String, title: String, roles: Set<String>, saved: (String) -> Unit) {
+    internal fun createGroup(
+        origin: ActionOrigin, requestId: String, title: String, roles: Set<String>, saved: (String) -> Unit,
+    ) {
         var groupId = ""
-        action(
-            block = {
-                groupId =
-                    chats
-                        .groupCommand(
-                            path = "/v1/groups",
-                            method = "POST",
-                            body = JSONObject()
-                                .put("id", requestId)
-                                .put("title", title)
-                                .put("role_ids", JSONArray(roles.toList())),
-                        )
-                        .getString("id")
-            },
-            completed = { saved(groupId) },
-        )
-    }
-
-    fun groupMembers(id: String, roles: Set<String>, saved: () -> Unit) =
-        action(
-            block = {
-                chats.groupCommand(
-                    "/v1/groups/$id/members",
-                    "PUT",
-                    JSONObject().put("role_ids", JSONArray(roles.toList())),
-                )
-            },
-            completed = saved,
-        )
-
-    fun groupField(id: String, field: String, value: String, account: AccountScope? = null): Boolean {
-        val session = if (account != null) {
-            if (!isCurrentAccount(account)) return false
-            account.session
-        } else {
-            accounts.session ?: return false
+        actions.submit(target = ActionTarget.Group(requestId), origin = origin, completed = { saved(groupId) }) { session ->
+            groupId = chats.groupCommand(
+                path = "/v1/groups",
+                method = "POST",
+                body = JSONObject().put("id", requestId).put("title", title).put("role_ids", JSONArray(roles.toList())),
+                session = session,
+            ).getString("id")
         }
-        return acceptAction(
-            block = {
-                accounts.requireCurrent(session)
-                chats.groupCommand("/v1/groups/$id", "PATCH", JSONObject().put(field, value))
-            },
-            expected = session,
-        )
     }
 
-    fun groupAutonomy(id: String, enabled: Boolean) =
-        action(
-            block = {
-                chats.groupCommand("/v1/groups/$id", "PATCH", JSONObject().put("allow_autonomy", enabled))
-            },
-        )
-
-    fun groupNickname(id: String, roleId: String, value: String, account: AccountScope? = null): Boolean {
-        val session = if (account != null) {
-            if (!isCurrentAccount(account)) return false
-            account.session
-        } else {
-            accounts.session ?: return false
+    internal fun groupMembers(origin: ActionOrigin, id: String, roles: Set<String>, saved: () -> Unit) =
+        actions.submit(target = ActionTarget.Group(id), origin = origin, completed = saved) { session ->
+            chats.groupCommand(
+                path = "/v1/groups/$id/members",
+                method = "PUT",
+                body = JSONObject().put("role_ids", JSONArray(roles.toList())),
+                session = session,
+            )
         }
-        return acceptAction(
-            block = {
-                accounts.requireCurrent(session)
-                chats.groupCommand(
-                    "/v1/groups/$id/members/$roleId/nickname",
-                    "PUT",
-                    JSONObject().put("nickname", value),
-                )
-            },
-            expected = session,
-        )
+
+    internal fun groupField(origin: ActionOrigin, id: String, field: String, value: String, account: AccountScope): Boolean {
+        if (!isCurrentAccount(account)) return false
+        return actions.submit(target = ActionTarget.Group(id), origin = origin, expected = account.session) { session ->
+            chats.groupCommand("/v1/groups/$id", "PATCH", JSONObject().put(field, value), session = session)
+        }
     }
 
-    fun groupActive(id: String, active: Boolean) =
-        action(
-            block = {
-                chats.groupCommand(
-                    "/v1/groups/$id/state",
-                    "PUT",
-                    JSONObject().put("state", if (active) "active" else "inactive"),
-                )
-            }
-        )
+    internal fun groupAutonomy(origin: ActionOrigin, id: String, enabled: Boolean) =
+        actions.submit(target = ActionTarget.Group(id), origin = origin) { session ->
+            chats.groupCommand("/v1/groups/$id", "PATCH", JSONObject().put("allow_autonomy", enabled), session = session)
+        }
 
-    internal fun requestDissolution(account: AccountScope, entryKey: String, id: String) =
+    internal fun groupNickname(
+        origin: ActionOrigin, id: String, roleId: String, value: String, account: AccountScope,
+    ): Boolean {
+        if (!isCurrentAccount(account)) return false
+        return actions.submit(target = ActionTarget.Group(id), origin = origin, expected = account.session) { session ->
+            chats.groupCommand(
+                path = "/v1/groups/$id/members/$roleId/nickname",
+                method = "PUT",
+                body = JSONObject().put("nickname", value),
+                session = session,
+            )
+        }
+    }
+
+    internal fun groupActive(origin: ActionOrigin, id: String, active: Boolean) =
+        actions.submit(target = ActionTarget.Group(id), origin = origin) { session ->
+            chats.groupCommand(
+                path = "/v1/groups/$id/state",
+                method = "PUT",
+                body = JSONObject().put("state", if (active) "active" else "inactive"),
+                session = session,
+            )
+        }
+
+    internal fun requestDissolution(account: AccountScope, origin: ActionOrigin, id: String) =
         prepareConfirmation(
             account = account,
-            entryKey = entryKey,
+            origin = origin,
             actionKind = DestructiveAction.DissolveGroup,
             targetId = id,
         ) {
             accounts.command(session = account.session, path = "/v1/groups/$id/dissolution-confirmation", method = "POST")
         }
 
-    fun createSharedGroup(id: String, title: String, friends: Set<String>, roles: Set<String>, saved: () -> Unit) =
-        action(block = { sharedGroups.create(id, title, friends, roles) }, completed = saved)
-
-    internal fun inviteShared(account: AccountScope, group: SharedGroup, id: String, friends: Set<String>, saved: () -> Unit) {
-        if (!isCurrentAccount(account)) return
-        action(
-            block = { sharedGroups.invite(group, id, friends, account.session) },
-            completed = saved,
-            expected = account.session,
-        )
+    internal fun createSharedGroup(
+        origin: ActionOrigin, id: String, title: String, friends: Set<String>, roles: Set<String>, saved: () -> Unit,
+    ) = actions.submit(target = ActionTarget.Group(id), origin = origin, completed = saved) { session ->
+        sharedGroups.create(id, title, friends, roles, session = session)
     }
 
-    fun editShared(group: SharedGroup, field: String, value: Any, saved: () -> Unit = {}) =
-        action(block = { sharedGroups.edit(group, field, value) }, completed = saved)
+    internal fun inviteShared(
+        origin: ActionOrigin, account: AccountScope, group: SharedGroup, id: String, friends: Set<String>, saved: () -> Unit,
+    ): Boolean {
+        if (!isCurrentAccount(account)) return false
+        return actions.submit(
+            target = ActionTarget.Group(group.id), origin = origin, expected = account.session, completed = saved,
+        ) { session ->
+            sharedGroups.invite(group, id, friends, session = session)
+        }
+    }
 
-    fun addSharedRoles(group: SharedGroup, roles: Set<String>, saved: () -> Unit) =
-        action(block = { sharedGroups.addRoles(group, roles) }, completed = saved)
+    internal fun editShared(origin: ActionOrigin, group: SharedGroup, field: String, value: Any, saved: () -> Unit = {}) =
+        actions.submit(target = ActionTarget.Group(group.id), origin = origin, completed = saved) { session ->
+            sharedGroups.edit(group, field, value, session = session)
+        }
 
-    fun editSharedRole(group: SharedGroup, member: SharedGroupMember, field: String, value: Any) =
-        action(block = { sharedGroups.editRole(group, member, field, value) })
+    internal fun addSharedRoles(origin: ActionOrigin, group: SharedGroup, roles: Set<String>, saved: () -> Unit) =
+        actions.submit(target = ActionTarget.Group(group.id), origin = origin, completed = saved) { session ->
+            sharedGroups.addRoles(group, roles, session = session)
+        }
 
-    fun manageShared(
+    internal fun editSharedRole(
+        origin: ActionOrigin, group: SharedGroup, member: SharedGroupMember, field: String, value: Any,
+    ) = actions.submit(target = ActionTarget.Group(group.id), origin = origin) { session ->
+        sharedGroups.editRole(group, member, field, value, session = session)
+    }
+
+    internal fun manageShared(
+        origin: ActionOrigin,
         group: SharedGroup,
         member: SharedGroupMember,
         operation: SharedMemberAction,
         account: AccountScope? = null,
     ): Boolean {
-        val session = if (account != null) {
-            if (!isCurrentAccount(account)) return false
-            account.session
-        } else {
-            accounts.session ?: return false
+        if (account != null && !isCurrentAccount(account)) return false
+        return actions.submit(
+            target = ActionTarget.Group(group.id), origin = origin, expected = account?.session ?: accounts.session,
+        ) { session ->
+            sharedGroups.manage(group, member, operation, session = session)
         }
-        return acceptAction(
-            block = {
-                accounts.requireCurrent(session)
-                sharedGroups.manage(group, member, operation)
-            },
-            expected = session,
-        )
     }
 
     internal fun requestSharedDissolution(
         account: AccountScope,
-        entryKey: String,
+        origin: ActionOrigin,
         group: SharedGroup,
         member: SharedGroupMember,
     ) = prepareConfirmation(
         account = account,
-        entryKey = entryKey,
+        origin = origin,
         actionKind = DestructiveAction.DissolveSharedGroup,
         targetId = group.id,
         groupMembershipId = group.membershipId,

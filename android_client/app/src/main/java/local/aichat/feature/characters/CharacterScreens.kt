@@ -31,6 +31,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import local.aichat.app.ActionOrigin
+import local.aichat.app.ActionTarget
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.app.DestructiveAction
@@ -94,7 +96,7 @@ internal fun PresetManager(
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f)) { Header(title = "角色预设", back = back) }
-        IconButton(onClick = create, enabled = !state.busy) {
+        IconButton(onClick = create) {
             Icon(Icons.Outlined.Add, contentDescription = "新建预设")
         }
     }
@@ -139,7 +141,7 @@ internal fun PresetManager(
             title = { Text("删除预设？") },
             confirmButton = {
                 TextButton(
-                    enabled = !state.busy,
+                    enabled = !state.isBusy(ActionTarget.Preset(intent.presetId)),
                     onClick = {
                         if (pendingDelete?.intentId != intent.intentId) return@TextButton
                         val live = model.state.value
@@ -273,6 +275,7 @@ internal fun ModelPicker(
 @Composable
 internal fun CharacterEditor(
     state: AppState,
+    busy: Boolean,
     mode: CharacterEditKind,
     seed: String,
     initialRemark: String,
@@ -328,7 +331,7 @@ internal fun CharacterEditor(
     var loadedAvatarPath by remember(mode, seed) { mutableStateOf<String?>(null) }
     var failedAvatarPath by remember(mode, seed) { mutableStateOf<String?>(null) }
     var imageError by remember { mutableStateOf(false) }
-    val latestBusy by rememberUpdatedState(state.busy)
+    val latestBusy by rememberUpdatedState(busy)
     val latestAvatarCacheChanged by rememberUpdatedState(onAvatarCacheChanged)
     val context = LocalContext.current
     LaunchedEffect(avatarPath) {
@@ -533,7 +536,7 @@ internal fun CharacterEditor(
     ) {
         Row(
             modifier =
-                Modifier.fillMaxWidth().clickable(enabled = !state.busy) {
+                Modifier.fillMaxWidth().clickable(enabled = !busy) {
                     picker.launch("image/*")
                 },
             verticalAlignment = Alignment.CenterVertically,
@@ -547,7 +550,7 @@ internal fun CharacterEditor(
                 Text("图片读取失败", Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
                 if (failedPath != null) {
                     TextButton(
-                        enabled = !state.busy,
+                        enabled = !busy,
                         onClick = {
                             if (avatarPath == failedPath) {
                                 File(failedPath).delete()
@@ -565,19 +568,19 @@ internal fun CharacterEditor(
                 }
             }
         }
-        Field(nickname, change = { nickname = it.take(64) }, label = "昵称", enabled = !state.busy)
+        Field(nickname, change = { nickname = it.take(64) }, label = "昵称", enabled = !busy)
         if (mode == CharacterEditKind.NewRole)
-            Field(remark, change = { remark = it.take(64) }, label = "备注", enabled = !state.busy)
+            Field(remark, change = { remark = it.take(64) }, label = "备注", enabled = !busy)
         OutlinedTextField(
             value = persona,
             onValueChange = { persona = it.take(12000) },
             label = { Text("角色设定") },
-            enabled = !state.busy,
+            enabled = !busy,
             minLines = 4,
             modifier = Modifier.fillMaxWidth(),
         )
         CharacterSection("模型与工具")
-        ModelPicker("准备模型", prepare, available, !state.busy) {
+        ModelPicker("准备模型", prepare, available, !busy) {
             if (prepare != it) {
                 prepare = it
                 search = false
@@ -585,18 +588,18 @@ internal fun CharacterEditor(
                 fileReading = false
             }
         }
-        ModelPicker("回复模型", reply, available, !state.busy) { reply = it }
-        if ("search" in capabilities) SwitchRow("联网搜索", search, !state.busy) { search = it }
-        if ("read_url" in capabilities) SwitchRow("网址阅读", readUrl, !state.busy) { readUrl = it }
+        ModelPicker("回复模型", reply, available, !busy) { reply = it }
+        if ("search" in capabilities) SwitchRow("联网搜索", search, !busy) { search = it }
+        if ("read_url" in capabilities) SwitchRow("网址阅读", readUrl, !busy) { readUrl = it }
         if ("files" in capabilities)
-            SwitchRow("文件解析", fileReading, !state.busy) { fileReading = it }
+            SwitchRow("文件解析", fileReading, !busy) { fileReading = it }
         if (showStt || showTts) CharacterSection("语音")
         if (showStt) {
             ModelPicker(
                 label = "语音识别",
                 selected = stt,
                 available = listOf(disabledService) + sttServices,
-                enabled = !state.busy,
+                enabled = !busy,
                 fallbackLabel = if (sttUnavailable) "当前不可用" else "请选择",
             ) { stt = it }
             if (sttUnavailable) {
@@ -612,7 +615,7 @@ internal fun CharacterEditor(
                 label = "语音合成",
                 selected = tts,
                 available = listOf(disabledService) + ttsServices,
-                enabled = !state.busy,
+                enabled = !busy,
                 fallbackLabel = if (ttsUnavailable) "当前不可用" else "请选择",
             ) { chosen ->
                 tts = chosen
@@ -636,7 +639,7 @@ internal fun CharacterEditor(
                     label = "声音",
                     selected = voice,
                     available = listOf(disabledService),
-                    enabled = !state.busy,
+                    enabled = !busy,
                     fallbackLabel = "当前不可用",
                 ) { chosen ->
                     if (chosen.isBlank()) voice = ""
@@ -651,7 +654,7 @@ internal fun CharacterEditor(
                     label = "声音",
                     selected = voice,
                     available = voices,
-                    enabled = !state.busy,
+                    enabled = !busy,
                     fallbackLabel = if (voiceUnavailable) "当前不可用" else "请选择",
                 ) { voice = it }
                 if (voiceUnavailable) {
@@ -673,21 +676,21 @@ internal fun CharacterEditor(
             },
             label = { Text("记忆检索预算（token）") },
             placeholder = { Text("服务器默认") },
-            enabled = !state.busy,
+            enabled = !busy,
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
         )
         CharacterSection("主动行为")
         Column {
-            SwitchRow("主动私聊", proactive, !state.busy) { proactive = it }
-            SwitchRow("未回应时追问", followup, !state.busy) { followup = it }
-            SwitchRow("主动浏览朋友圈", browseMoments, !state.busy) { browseMoments = it }
-            SwitchRow("主动发布朋友圈", publishMoments, !state.busy) { publishMoments = it }
-            SwitchRow("静默时段", quiet, !state.busy) { quiet = it }
+            SwitchRow("主动私聊", proactive, !busy) { proactive = it }
+            SwitchRow("未回应时追问", followup, !busy) { followup = it }
+            SwitchRow("主动浏览朋友圈", browseMoments, !busy) { browseMoments = it }
+            SwitchRow("主动发布朋友圈", publishMoments, !busy) { publishMoments = it }
+            SwitchRow("静默时段", quiet, !busy) { quiet = it }
             if (quiet) {
-                QuietTimeRow("开始", quietStart, !state.busy) { quietStart = it }
-                QuietTimeRow("结束", quietEnd, !state.busy) { quietEnd = it }
+                QuietTimeRow("开始", quietStart, !busy) { quietStart = it }
+                QuietTimeRow("结束", quietEnd, !busy) { quietEnd = it }
                 if (quietStart == quietEnd) {
                     Text("开始和结束时间应不同", color = MaterialTheme.colorScheme.error)
                 }
@@ -759,7 +762,7 @@ internal fun FriendPage(
         }
         Spacer(Modifier.height(12.dp))
         if (friend.state != "revoked") {
-            Box(Modifier.padding(horizontal = 24.dp)) { PrimaryButton("发消息", state.busy, true, chat) }
+            Box(Modifier.padding(horizontal = 24.dp)) { PrimaryButton("发消息", state.connectionBusy, true, chat) }
             Spacer(Modifier.height(12.dp))
         }
         SettingRow("添加时间", value = shortDate(friend.addedAt))
@@ -788,7 +791,7 @@ internal fun FriendPage(
 
 @Composable
 internal fun FriendSettings(
-    entryKey: String,
+    origin: ActionOrigin,
     state: AppState,
     friend: Friend,
     model: AppViewModel,
@@ -805,23 +808,23 @@ internal fun FriendSettings(
             modifier = Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 20.dp),
         ) { model.setMuted(friend.conversationId, it) }
         Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 20.dp)) {
-            SwitchRow("停用联系", friend.state == "inactive", !state.busy) {
-                model.contact(friend.id, active = !it)
+            SwitchRow("停用联系", friend.state == "inactive", !state.isBusy(ActionTarget.Role(friend.id))) {
+                model.contact(origin, friend.id, active = !it)
             }
         }
         Spacer(Modifier.height(18.dp))
         TextButton(
             onClick = {
-                state.accountScope?.let { model.requestRevocation(it, entryKey, friend.id) }
+                state.accountScope?.let { model.requestRevocation(it, origin, friend.id) }
             },
-            enabled = !state.busy,
+            enabled = !state.isBusy(ActionTarget.Role(friend.id)),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text("彻底删除角色", color = MaterialTheme.colorScheme.error)
         }
     }
     PendingDestructiveDialog(
-        state = state, model = model, entryKey = entryKey,
+        state = state, model = model, origin = origin,
         action = DestructiveAction.RevokeRole, targetId = friend.id,
         title = "彻底删除角色？", text = "注销后将隐藏私聊，角色无法再次添加。",
         confirmLabel = "确认注销",
@@ -845,6 +848,7 @@ private fun resolveDefaultModels(
 
 @Composable
 internal fun DefaultModelsPage(state: AppState, back: () -> Unit, save: (String, String) -> Unit) {
+    val busy = state.isBusy(ActionTarget.ModelDefaults)
     val identity = state.identityKey
     val defaults = state.chat.defaults
     val available = models(state)
@@ -853,7 +857,7 @@ internal fun DefaultModelsPage(state: AppState, back: () -> Unit, save: (String,
     val latestIdentity by rememberUpdatedState(identity)
     val latestDefaults by rememberUpdatedState(defaults)
     val latestAvailable by rememberUpdatedState(available)
-    val latestBusy by rememberUpdatedState(state.busy)
+    val latestBusy by rememberUpdatedState(busy)
     val latestSave by rememberUpdatedState(save)
 
     val prepare = prepareOverride ?: defaults.optString("prepare_model")
@@ -869,13 +873,13 @@ internal fun DefaultModelsPage(state: AppState, back: () -> Unit, save: (String,
         Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        ModelPicker("准备模型", prepare, available, !state.busy) {
+        ModelPicker("准备模型", prepare, available, !busy) {
             if (!latestBusy && latestIdentity == identity) prepareOverride = it
         }
-        ModelPicker("回复模型", reply, available, !state.busy) {
+        ModelPicker("回复模型", reply, available, !busy) {
             if (!latestBusy && latestIdentity == identity) replyOverride = it
         }
-        PrimaryButton(text = "保存", busy = state.busy, enabled = canSave && !state.busy) {
+        PrimaryButton(text = "保存", busy = busy, enabled = canSave && !busy) {
             if (latestBusy || latestIdentity != identity) return@PrimaryButton
             val selected = resolveDefaultModels(
                 defaults = latestDefaults,

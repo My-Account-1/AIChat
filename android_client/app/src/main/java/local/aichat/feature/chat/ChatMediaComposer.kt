@@ -34,6 +34,8 @@ import androidx.core.content.FileProvider
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
+import local.aichat.app.ActionOrigin
+import local.aichat.app.ActionTarget
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.app.LocalPageMedia
@@ -480,9 +482,9 @@ internal fun rememberChatAttachmentOwner(
 
     fun deliverSticker(pending: PendingStickerImport, uri: String) {
         val liveAccount = validatedStickerAccount(pending) ?: return
-        if (model.state.value.busy) return
+        val origin = ActionOrigin(entryKey = pending.entryKey) { validatedStickerAccount(pending) === liveAccount }
         val parsedUri = Uri.parse(uri)
-        model.importSticker(account = liveAccount) { mediaInput(resolver, parsedUri, "表情.png") }
+        model.importSticker(origin = origin, account = liveAccount) { mediaInput(resolver, parsedUri, "表情.png") }
     }
 
     fun handleStickerResult(pending: PendingStickerImport, uri: String) {
@@ -612,7 +614,7 @@ internal fun rememberChatAttachmentOwner(
                 request != null &&
                 pendingSticker == null &&
                 deferredSticker == null &&
-                !model.state.value.busy &&
+                !model.state.value.isBusy(ActionTarget.Stickers) &&
                 validatedStickerAccount(request) != null
             ) {
                 pendingSticker = request
@@ -653,6 +655,7 @@ internal fun ChatMediaPanels(
     model: AppViewModel,
     personal: List<MediaAsset>,
     busy: Boolean,
+    importingSticker: Boolean,
     onPickImage: () -> Unit,
     onTakePhoto: () -> Unit,
     onPickFile: () -> Unit,
@@ -702,6 +705,7 @@ internal fun ChatMediaPanels(
                 model = model,
                 personal = personal,
                 busy = busy,
+                importing = importingSticker,
                 add = onImportSticker,
                 send = { asset ->
                     sendSticker(asset)
@@ -718,6 +722,7 @@ private fun StickerPicker(
     model: AppViewModel,
     personal: List<MediaAsset>,
     busy: Boolean,
+    importing: Boolean,
     add: () -> Unit,
     send: (MediaAsset) -> Unit,
 ) {
@@ -745,7 +750,7 @@ private fun StickerPicker(
     val items =
         if (tab == 0) (personal + catalog.filterNot { it.public }).distinctBy { it.id }
         else catalog.filter { it.public }
-    if (loading || busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+    if (loading || importing) LinearProgressIndicator(Modifier.fillMaxWidth())
     if (tab == 1 && items.isEmpty() && !loading) {
         Column(
             Modifier.fillMaxWidth().padding(24.dp),
@@ -767,7 +772,7 @@ private fun StickerPicker(
                     Column(
                         Modifier.height(66.dp).clip(RoundedCornerShape(10.dp))
                             .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(10.dp))
-                            .clickable(enabled = !busy, role = Role.Button, onClick = add),
+                            .clickable(enabled = !busy && !importing, role = Role.Button, onClick = add),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
                     ) {

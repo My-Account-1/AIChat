@@ -26,6 +26,8 @@ import java.time.ZoneId
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import local.aichat.app.ActionOrigin
+import local.aichat.app.ActionTarget
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.data.ChatDraft
@@ -139,7 +141,7 @@ internal fun ConversationPage(
     state: AppState,
     target: ConversationTarget,
     model: AppViewModel,
-    entryKey: String,
+    origin: ActionOrigin,
     attachmentOwner: ChatAttachmentOwner,
     voiceSubmission: VoiceSubmission,
     back: () -> Unit,
@@ -149,6 +151,7 @@ internal fun ConversationPage(
     memberProfile: (String, String, Boolean) -> Unit = { _, _, _ -> },
     paging: ChatPaging,
 ) {
+    val entryKey = origin.entryKey
     val conversationId = target.id
     val group = (target as? ConversationTarget.Group)?.group
     val direct = (target as? ConversationTarget.Direct)?.friend
@@ -527,14 +530,22 @@ internal fun ConversationPage(
                     Modifier.weight(1f),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                if (target.state == "inactive" && (human == null || human.stoppedByMe)) {
+                val resumeTarget = when {
+                    group != null -> ActionTarget.Group(group.id)
+                    direct != null -> ActionTarget.Role(direct.id)
+                    human?.stoppedByMe == true -> ActionTarget.Contact(human.id)
+                    else -> null
+                }
+                if (target.state == "inactive" && resumeTarget != null) {
                     TextButton(
                         onClick = {
-                            if (group != null) model.groupActive(group.id, true)
-                            else if (direct != null) model.contact(direct.id, true)
-                            else if (human != null) model.changeContact(human, ContactChange.Resume)
+                            when {
+                                group != null -> model.groupActive(origin = origin, id = group.id, active = true)
+                                direct != null -> model.contact(origin = origin, roleId = direct.id, active = true)
+                                human != null -> model.changeContact(origin = origin, contact = human, change = ContactChange.Resume)
+                            }
                         },
-                        enabled = !state.busy,
+                        enabled = !state.isBusy(resumeTarget),
                     ) {
                         Text("取消停用")
                     }
@@ -669,8 +680,12 @@ internal fun ConversationPage(
                 }
             }
         }
-        ReplyStatus(summary?.replyFailures.orEmpty(), state.busy || !access.canSend, ::name) { role, failure ->
-            model.retryReply(conversationId, role, failure)
+        ReplyStatus(
+            summary?.replyFailures.orEmpty(),
+            state.isBusy(ActionTarget.Reply(conversationId)) || !access.canSend,
+            ::name,
+        ) { role, failure ->
+            model.retryReply(origin = origin, conversationId = conversationId, roleId = role, failureId = failure)
         }
         if (access.canSend) {
             draft.reference?.let { id ->
@@ -694,7 +709,7 @@ internal fun ConversationPage(
                 }
             }
             MessageComposer(
-                busy = state.busy || recovery.pending,
+                busy = state.connectionBusy || recovery.pending,
                 toggleVoice = {
                     keyboard?.hide()
                     focusManager.clearFocus()
@@ -718,7 +733,7 @@ internal fun ConversationPage(
                             ChatVoiceInput(
                                 model = model,
                                 submission = voiceSubmission,
-                                busy = state.busy,
+                                busy = state.connectionBusy,
                                 maxSeconds = maxSeconds,
                             ) { file, done ->
                                 upload("voice", { file.voiceInput() }, done)
@@ -733,7 +748,8 @@ internal fun ConversationPage(
                 close = { mediaPanel = null },
                 model = model,
                 personal = state.chat.stickers,
-                busy = state.busy,
+                busy = state.connectionBusy,
+                importingSticker = state.isBusy(ActionTarget.Stickers),
                 onPickImage = {
                     if (model.isCurrentAccount(draftAccount)) {
                         attachmentOwner.pickImage(
@@ -771,7 +787,7 @@ internal fun ConversationPage(
                     }
                 },
                 onImportSticker = {
-                    if (model.isCurrentAccount(draftAccount) && !state.busy) {
+                    if (model.isCurrentAccount(draftAccount) && !state.isBusy(ActionTarget.Stickers)) {
                         attachmentOwner.importSticker(
                             account = draftAccount,
                             identityKey = state.identityKey,

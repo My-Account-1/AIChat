@@ -158,8 +158,19 @@ internal fun AppNavigation(
     val memorySearches = remember(navIdentity, state.chat.snapshotEpoch) { mutableMapOf<String, MemorySearchState>() }
     val chatSearches = remember(navIdentity, state.chat.snapshotEpoch) { mutableMapOf<String, ChatSearchState>() }
     val snackbar = remember { SnackbarHostState() }
+    var navigationActive by remember { mutableStateOf(true) }
+    // Activity 重建时 ViewModel 中仍可能有旧页面发出的请求。
+    DisposableEffect(Unit) {
+        onDispose { navigationActive = false }
+    }
     val entry = stack.last()
     val page = entry.page
+    val actionOrigin = remember(entry, state.accountScope) {
+        val account = state.accountScope
+        ActionOrigin(entryKey = entry.key) {
+            navigationActive && stack.lastOrNull() == entry && account != null && model.isCurrentAccount(account)
+        }
+    }
     val visiblePage = state.initialized && navIdentity == state.identityKey && page.available(state)
     SideEffect {
         model.syncConfirmationPage(
@@ -175,6 +186,7 @@ internal fun AppNavigation(
             val currentEntry = stack.lastOrNull()
             val currentPage = currentEntry?.page
             val currentConversation = if (
+                navigationActive &&
                 currentEntry != null &&
                 currentPage != null &&
                 liveState.initialized &&
@@ -273,10 +285,22 @@ internal fun AppNavigation(
     LaunchedEffect(state.signedIn) {
         if (state.signedIn) requestNotifications()
     }
-    LaunchedEffect(state.errorNotice) {
-        val notice = state.errorNotice ?: return@LaunchedEffect
-        snackbar.showSnackbar(notice.message)
-        model.clearError(notice)
+    val actionError = state.actionError?.takeIf {
+        visiblePage && it.origin.entryKey == entry.key && it.origin.isCurrent()
+    }
+    val globalError = state.errorNotice
+    LaunchedEffect(globalError, actionError.takeIf { globalError == null }) {
+        if (globalError != null) {
+            snackbar.showSnackbar(globalError.message)
+            model.clearError(globalError)
+        } else if (actionError != null) {
+            snackbar.showSnackbar(actionError.message)
+            model.clearActionError(actionError)
+        }
+    }
+    LaunchedEffect(state.actionError, actionError) {
+        val hidden = state.actionError
+        if (hidden != null && hidden !== actionError) model.clearActionError(hidden)
     }
     LaunchedEffect(state.initialized, state.identityKey) {
         if (!state.initialized || navIdentity == state.identityKey) return@LaunchedEffect
@@ -407,6 +431,7 @@ internal fun AppNavigation(
                             Page.Moments -> MomentsPage(
                                 state = state,
                                 model = model,
+                                origin = actionOrigin,
                                 back = ::back,
                                 publish = { push(Page.PublishMoment) },
                                 openAuthor = { id ->
@@ -416,15 +441,15 @@ internal fun AppNavigation(
                             Page.PublishMoment -> PublishMomentPage(
                                 state = state,
                                 model = model,
-                                entryKey = entry.key,
+                                origin = actionOrigin,
                                 back = ::back,
                                 saved = { if (stack.last().key == entry.key) back() },
                             )
-                            Page.Profile -> ProfilePage(state, model, nickname = { push(Page.Nickname) }, back = ::back)
+                            Page.Profile -> ProfilePage(state, model, actionOrigin, nickname = { push(Page.Nickname) }, back = ::back)
                             Page.Nickname -> NicknamePage(
                                 state = state,
                                 save = { value ->
-                                    model.nickname(value) { if (stack.last().key == entry.key) back() }
+                                    model.nickname(actionOrigin, value) { if (stack.last().key == entry.key) back() }
                                 },
                                 back = ::back,
                             )
@@ -443,13 +468,13 @@ internal fun AppNavigation(
                                 state,
                                 back = ::back,
                                 save = { prepare, reply ->
-                                    model.defaults(prepare, reply) { if (stack.last().key == entry.key) back() }
+                                    model.defaults(actionOrigin, prepare, reply) { if (stack.last().key == entry.key) back() }
                                 },
                             )
                             Page.Limits -> ActivityLimitsPage(
                                 state,
                                 save = { value, saved ->
-                                    model.activityLimits(value) { if (stack.last().key == entry.key) saved() }
+                                    model.activityLimits(actionOrigin, value) { if (stack.last().key == entry.key) saved() }
                                 },
                                 back = ::back,
                             )
@@ -462,32 +487,33 @@ internal fun AppNavigation(
                                 back = ::back,
                             )
                             is Page.FindPerson -> FindPersonPage(
-                                state, model, back = ::back, open = { push(Page.HumanProfile(it)) },
+                                state, model, actionOrigin, back = ::back, open = { push(Page.HumanProfile(it)) },
                                 initialAccount = page.account,
                             )
                             Page.ContactRequests -> ContactRequestsPage(
                                 state = state,
                                 accept = { contact ->
-                                    model.acceptContact(checkNotNull(contact.requestId)) {
+                                    model.acceptContact(actionOrigin, contact.id, checkNotNull(contact.requestId)) {
                                         if (stack.last().key == entry.key) push(Page.HumanProfile(contact.id))
                                     }
                                 },
                                 find = { push(Page.FindPerson()) },
                                 back = ::back,
                             )
-                            Page.StoppedContacts -> StoppedContactsPage(state, model, back = ::back)
+                            Page.StoppedContacts -> StoppedContactsPage(state, model, actionOrigin, back = ::back)
                             is Page.HumanProfile -> HumanProfilePage(
                                 contact = state.chat.contacts.first { it.id == page.peerId },
                                 state = state,
                                 model = model,
+                                origin = actionOrigin,
                                 back = ::back,
                                 chat = { open(Page.HumanChat(page.peerId)) },
                                 remark = { push(Page.HumanRemark(page.peerId)) },
                             )
                             is Page.HumanRemark -> {
                                 val contact = state.chat.contacts.first { it.id == page.peerId }
-                                ContactRemarkPage(contact.remark, busy = state.busy, back = ::back, save = { value ->
-                                    model.changeContact(contact, ContactChange.Remark, remark = value) {
+                                ContactRemarkPage(contact.remark, busy = state.isBusy(ActionTarget.Contact(contact.id)), back = ::back, save = { value ->
+                                    model.changeContact(actionOrigin, contact, ContactChange.Remark, remark = value) {
                                         if (stack.last().key == entry.key) back()
                                     }
                                 })
@@ -498,10 +524,14 @@ internal fun AppNavigation(
                                 back = ::back,
                                 create = { edit(CharacterEditKind.NewPreset, state.chat.defaults) },
                                 edit = { edit(CharacterEditKind.EditPreset, it.config, id = it.id) },
-                                delete = { account, id -> model.deletePreset(id = id, account = account) },
+                                delete = { account, id -> model.deletePreset(actionOrigin, id = id, account = account) },
                             )
                             is Page.Editor -> CharacterEditor(
                                 state = state,
+                                busy = state.isBusy(
+                                    if (page.kind.preset) ActionTarget.Preset(page.entityId ?: entry.key)
+                                    else ActionTarget.Role(page.entityId ?: entry.key),
+                                ),
                                 mode = page.kind,
                                 seed = page.seed,
                                 initialRemark = page.remark,
@@ -519,6 +549,7 @@ internal fun AppNavigation(
                                 },
                                 save = { config, remark ->
                                     model.saveCharacter(
+                                        origin = actionOrigin,
                                         config = config,
                                         remark = remark,
                                         roleId = page.entityId?.takeIf { page.kind == CharacterEditKind.EditRole },
@@ -551,9 +582,9 @@ internal fun AppNavigation(
                                 )
                             }
                             is Page.RoleRemark -> ContactRemarkPage(
-                                initial = page.before, busy = state.busy, back = ::back,
+                                initial = page.before, busy = state.isBusy(ActionTarget.Role(page.roleId)), back = ::back,
                                 save = { value ->
-                                    model.roleRemark(page.roleId, page.before, value) {
+                                    model.roleRemark(actionOrigin, page.roleId, page.before, value) {
                                         if (stack.last().key == entry.key) back()
                                     }
                                 },
@@ -561,7 +592,7 @@ internal fun AppNavigation(
                             is Page.FriendSettings -> {
                                 val friend = state.chat.friends.first { it.id == page.roleId }
                                 FriendSettings(
-                                    entryKey = entry.key,
+                                    origin = actionOrigin,
                                     state = state,
                                     friend = friend,
                                     model = model,
@@ -593,8 +624,10 @@ internal fun AppNavigation(
                                 personal = { push(Page.NewGroup) },
                                 shared = { push(Page.NewSharedGroup()) },
                             )
-                            Page.NewGroup -> SelectGroupMembers(state, group = null, back = ::back) { title, roles ->
-                                model.createGroup(requestId = entry.key, title = title, roles = roles) { id ->
+                            Page.NewGroup -> SelectGroupMembers(
+                                state = state, busy = state.isBusy(ActionTarget.Group(entry.key)), group = null, back = ::back,
+                            ) { title, roles ->
+                                model.createGroup(origin = actionOrigin, requestId = entry.key, title = title, roles = roles) { id ->
                                     if (stack.last().key == entry.key) {
                                         back()
                                         back()
@@ -603,10 +636,10 @@ internal fun AppNavigation(
                                 }
                             }
                             is Page.NewSharedGroup -> SelectSharedFriends(
-                                state = state, group = null, back = ::back,
+                                state = state, targetId = entry.key, group = null, back = ::back,
                                 source = state.chat.groups.firstOrNull { it.id == page.source },
                             ) { title, friends, roles ->
-                                model.createSharedGroup(entry.key, title, friends, roles) {
+                                model.createSharedGroup(actionOrigin, entry.key, title, friends, roles) {
                                     if (stack.last().key == entry.key) {
                                         if (page.source == null) {
                                             back()
@@ -620,7 +653,7 @@ internal fun AppNavigation(
                                 state = state,
                                 target = ConversationTarget.Shared(state.chat.sharedGroups.first { it.id == page.id }),
                                 model = model,
-                                entryKey = entry.key,
+                                origin = actionOrigin,
                                 attachmentOwner = attachmentOwner,
                                 voiceSubmission = voiceSubmission,
                                 anchor = page.anchor,
@@ -632,7 +665,7 @@ internal fun AppNavigation(
                                 latest = { if (stack.last().key == entry.key) replace(page.copy(anchor = null), reset = true) },
                             )
                             is Page.SharedInfo -> SharedGroupSettings(
-                                entryKey = entry.key,
+                                origin = actionOrigin,
                                 state = state,
                                 group = state.chat.sharedGroups.first { it.id == page.id },
                                 model = model,
@@ -645,12 +678,12 @@ internal fun AppNavigation(
                                 roles = { push(Page.SharedRoles(page.id)) },
                             )
                             is Page.SharedRoster -> SharedRosterPage(
-                                state, state.chat.sharedGroups.first { it.id == page.id }, model, back = ::back,
+                                state, state.chat.sharedGroups.first { it.id == page.id }, model, actionOrigin, back = ::back,
                                 profile = { member -> push(sharedPerson(page.id, member.id, member.displayName, member.isRole)) },
                             )
                             is Page.SharedPerson -> SharedPersonPage(
                                 state = state, group = state.chat.sharedGroups.first { it.id == page.id },
-                                memberId = page.member, name = page.name, role = page.role, model = model, back = ::back,
+                                memberId = page.member, name = page.name, role = page.role, model = model, origin = actionOrigin, back = ::back,
                                 add = { push(Page.FindPerson(it)) },
                                 openContact = {
                                     if (stack.last().key == entry.key) replace(Page.HumanProfile(page.member))
@@ -660,13 +693,14 @@ internal fun AppNavigation(
                                 val group = state.chat.sharedGroups.first { it.id == page.id }
                                 SelectSharedFriends(
                                     state = state,
+                                    targetId = group.id,
                                     group = group,
                                     back = ::back,
                                     settled = { if (stack.last().key == entry.key) back() },
                                     model = model,
                                     invite = { targetGroup, inviteId, friends, onCompleted ->
                                         state.accountScope?.let { account ->
-                                            model.inviteShared(account, targetGroup, inviteId, friends, onCompleted)
+                                            model.inviteShared(actionOrigin, account, targetGroup, inviteId, friends, onCompleted)
                                         }
                                     },
                                 )
@@ -679,29 +713,30 @@ internal fun AppNavigation(
                             is Page.SharedRolePicker -> {
                                 val group = state.chat.sharedGroups.first { it.id == page.id }
                                 SelectSharedRoles(state, group, back = ::back) { roles ->
-                                    model.addSharedRoles(group, roles) {
+                                    model.addSharedRoles(actionOrigin, group, roles) {
                                         if (stack.last().key == entry.key) back()
                                     }
                                 }
                             }
                             is Page.SharedRole -> {
                                 val group = state.chat.sharedGroups.first { it.id == page.id }
-                                SharedRolePage(state, group, group.members.first { it.id == page.roleId }, model, back = ::back)
+                                SharedRolePage(state, group, group.members.first { it.id == page.roleId }, model, actionOrigin, back = ::back)
                             }
                             is Page.SharedEdit -> {
                                 val group = state.chat.sharedGroups.first { it.id == page.id }
                                 val initial = if (page.field == "title") group.title else
                                     group.members.firstOrNull { it.id == state.profile?.id }?.nickname.orEmpty()
-                                SharedGroupEdit(page.field, initial, state.busy, back = ::back) { value ->
-                                    model.editShared(group, page.field, value) { if (stack.last().key == entry.key) back() }
+                                SharedGroupEdit(page.field, initial, state.isBusy(ActionTarget.Group(group.id)), back = ::back) { value ->
+                                    model.editShared(actionOrigin, group, page.field, value) { if (stack.last().key == entry.key) back() }
                                 }
                             }
                             is Page.GroupMembers -> {
                                 val group = state.chat.groups.first { it.id == page.id }
                                 SelectGroupMembers(
-                                    state, group = group, model = model, back = ::back,
+                                    state, busy = state.isBusy(ActionTarget.Group(group.id)), group = group, model = model, back = ::back,
                                     rename = { account, role, name ->
                                         model.groupNickname(
+                                            origin = actionOrigin,
                                             id = group.id,
                                             roleId = role,
                                             value = name,
@@ -709,11 +744,11 @@ internal fun AppNavigation(
                                         )
                                     },
                                 ) { _, roles ->
-                                    model.groupMembers(group.id, roles) { if (stack.last().key == entry.key) back() }
+                                    model.groupMembers(actionOrigin, group.id, roles) { if (stack.last().key == entry.key) back() }
                                 }
                             }
                             is Page.GroupInfo -> GroupSettings(
-                                entryKey = entry.key,
+                                origin = actionOrigin,
                                 state = state,
                                 group = state.chat.groups.first { it.id == page.id },
                                 model = model,
@@ -728,7 +763,7 @@ internal fun AppNavigation(
                                 state = state,
                                 target = ConversationTarget.Group(state.chat.groups.first { it.id == page.id }),
                                 model = model,
-                                entryKey = entry.key,
+                                origin = actionOrigin,
                                 attachmentOwner = attachmentOwner,
                                 voiceSubmission = voiceSubmission,
                                 back = ::back,
@@ -774,7 +809,7 @@ internal fun AppNavigation(
                                 state = state,
                                 target = ConversationTarget.Direct(state.chat.friends.first { it.id == page.roleId }),
                                 model = model,
-                                entryKey = entry.key,
+                                origin = actionOrigin,
                                 attachmentOwner = attachmentOwner,
                                 voiceSubmission = voiceSubmission,
                                 back = ::back,
@@ -793,7 +828,7 @@ internal fun AppNavigation(
                                     state = state,
                                     target = ConversationTarget.Human(contact),
                                     model = model,
-                                    entryKey = entry.key,
+                                    origin = actionOrigin,
                                     attachmentOwner = attachmentOwner,
                                     voiceSubmission = voiceSubmission,
                                     back = ::back,
