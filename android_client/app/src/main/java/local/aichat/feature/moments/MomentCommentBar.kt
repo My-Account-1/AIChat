@@ -34,7 +34,6 @@ import local.aichat.data.ApiException
 import local.aichat.data.ChatDraft
 import local.aichat.data.DeviceCredentialLost
 import local.aichat.data.Friend
-import local.aichat.data.MomentComment
 import local.aichat.data.SessionChanged
 import local.aichat.ui.MentionPicker
 import local.aichat.ui.MentionOption
@@ -61,8 +60,7 @@ internal fun MomentCommentBar(
     account: AccountScope,
     postId: String,
     replyTo: String?,
-    authorId: String,
-    comments: List<MomentComment>,
+    snapshot: Long,
     confirmedCommentId: String?,
     target: String?,
     friends: List<Friend>,
@@ -92,7 +90,6 @@ internal fun MomentCommentBar(
     val latestPostId by rememberUpdatedState(postId)
     val latestBusy by rememberUpdatedState(busy)
     val latestSend by rememberUpdatedState(send)
-    val latestComments by rememberUpdatedState(comments)
     val latestOnConfirmed by rememberUpdatedState(onConfirmed)
     val latestOnStaleConfirmation by rememberUpdatedState(onStaleConfirmation)
 
@@ -142,19 +139,19 @@ internal fun MomentCommentBar(
         pick = true
     }
 
-    val visibleConfirmed = remember(comments, id, authorId, replyTo) {
-        comments.any { item ->
-            item.id == id && item.author.id == authorId && item.replyTo == replyTo
-        }
+    val observedId = id
+    val visibleConfirmed = key(account, snapshot, postId, observedId, replyTo) {
+        val confirmation = remember {
+            model.momentBrowse.observeComment(account.session, snapshot, postId, observedId, replyTo)
+        }.collectAsState(initial = null)
+        confirmation.value?.getOrNull() == true
     }
     LaunchedEffect(account, postId, replyTo, confirmedCommentId, visibleConfirmed) {
         if (confirmedCommentId == null && !visibleConfirmed) return@LaunchedEffect
         committedDraft()
         val currentId = id
         val matchesVm = confirmedCommentId != null && confirmedCommentId == currentId
-        val matchesProjection = latestComments.any { item ->
-            item.id == currentId && item.author.id == authorId && item.replyTo == replyTo
-        }
+        val matchesProjection = visibleConfirmed && currentId == observedId
         when {
             matchesVm || matchesProjection -> {
                 resetSubmittedDraft()

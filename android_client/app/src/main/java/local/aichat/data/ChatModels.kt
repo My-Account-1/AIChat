@@ -146,7 +146,6 @@ data class ChatData(
     val catalog: JSONObject = JSONObject(),
     val groups: List<GroupInfo> = emptyList(),
     val stickers: List<MediaAsset> = emptyList(),
-    val momentFeed: MomentFeed = MomentFeed(),
     val contacts: List<HumanContact> = emptyList(),
     val sharedGroups: List<SharedGroup> = emptyList(),
     val memoryRevisions: Map<String, Long> = emptyMap(),

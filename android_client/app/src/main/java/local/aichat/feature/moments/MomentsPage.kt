@@ -6,8 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.relocation.BringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
@@ -23,14 +22,9 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.flow.filter
 import local.aichat.app.ActionOrigin
 import local.aichat.app.ActionTarget
 import local.aichat.app.AppState
@@ -40,6 +34,9 @@ import local.aichat.app.momentCommentTargetKey
 import local.aichat.data.Friend
 import local.aichat.data.MediaAsset
 import local.aichat.data.MomentPerson
+import local.aichat.data.MomentFeed
+import local.aichat.data.MomentDiscussion
+import local.aichat.data.MomentLikers
 import local.aichat.data.MomentPost
 import local.aichat.ui.AssetImage
 import local.aichat.ui.ImagePreview
@@ -57,8 +54,31 @@ internal fun MomentsPage(
     openAuthor: (String) -> Unit,
 ) {
     val account = state.accountScope ?: return
-    val feed = state.chat.momentFeed
-    val loading = rememberMomentFeedLoading(account, state.chat.snapshotEpoch, feed, state.connected, model)
+    val browse = model.momentBrowse
+    val snapshot = state.chat.snapshotEpoch
+    val (feedResult, retryFeed) = observeMomentContent(account to snapshot) {
+        browse.observeFeed(account.session, snapshot)
+    }
+    val feed = feedResult?.getOrNull() ?: MomentFeed()
+    val loading = rememberMomentFeedLoading(
+        account = account,
+        snapshot = snapshot,
+        feed = feed,
+        connected = state.connected && feedResult?.isSuccess == true,
+        browse = browse,
+    )
+    val feedScroll = rememberLazyListState()
+    var discussionPost by rememberSaveable { mutableStateOf<String?>(null) }
+    var likersOpen by rememberSaveable { mutableStateOf(false) }
+    val selectedDiscussion = discussionPost?.let { id -> feed.posts.firstOrNull { it.id == id } }
+    val discussionId = selectedDiscussion?.id
+    val discussionKey = Triple(account, snapshot, discussionId)
+    val comments = if (discussionId != null && !likersOpen) observeMomentContent(discussionKey) {
+        browse.observeComments(account.session, snapshot, discussionId)
+    } else null
+    val likers = if (discussionId != null && likersOpen) observeMomentContent(discussionKey) {
+        browse.observeLikers(account.session, snapshot, discussionId)
+    } else null
     val commentDrafts = rememberSaveableStateHolder()
     var actionPost by remember { mutableStateOf<String?>(null) }
     var commentPost by rememberSaveable { mutableStateOf<String?>(null) }
@@ -81,8 +101,10 @@ internal fun MomentsPage(
     }
 
     val post = feed.posts.firstOrNull { it.id == commentPost }
-    val checkingCommentPost = !feed.loaded || commentPost in feed.refresh
-    val parent = post?.comments?.firstOrNull { it.id == replyTo }
+    val knownComments = comments?.first?.getOrNull()
+    val checkingCommentPost = !feed.loaded || commentPost in feed.refresh ||
+        post != null && replyTo != null && (knownComments == null || !knownComments.loaded || knownComments.nextAfter != null)
+    val parent = knownComments?.comments?.firstOrNull { it.id == replyTo }
     val commentAvailable = post != null && (replyTo == null || parent != null)
     val activeTargetKey = if (post != null && commentAvailable) {
         momentCommentTargetKey(post.id, replyTo)
@@ -110,23 +132,131 @@ internal fun MomentsPage(
             actionPost = null
         }
     }
+    fun openComment(postId: String, reply: String?) {
+        val clickedKey = momentCommentTargetKey(postId, reply)
+        if (clickedKey in pendingDraftRemovals && clickedKey != activeTargetKey) {
+            commentDrafts.removeState(clickedKey)
+            pendingDraftRemovals = ArrayList(pendingDraftRemovals - clickedKey)
+        }
+        keepOpenAfterCleanup = clickedKey.takeIf {
+            !state.isBusy(ActionTarget.Moment(postId)) && it != activeTargetKey
+        }
+        actionPost = null
+        replyTo = reply
+        commentPost = postId
+    }
+
+    fun openDiscussion(postId: String, likes: Boolean) {
+        actionPost = null
+        closeComment()
+        discussionPost = postId
+        likersOpen = likes
+    }
+
+    val discussionHidden = discussionPost != null && discussionId == null && feed.loaded && discussionPost !in feed.refresh
+    LaunchedEffect(discussionHidden) {
+        if (discussionHidden) {
+            discussionPost = null
+            closeComment()
+            model.showError("这条动态已不可见")
+        }
+    }
+
     fun goBack() {
         when {
             visibleActionPost != null -> actionPost = null
             commentPost != null -> closeComment()
+            discussionPost != null -> discussionPost = null
             else -> back()
         }
     }
-    BackHandler(enabled = commentPost != null || visibleActionPost != null) { goBack() }
-    Header(title = "朋友圈", back = ::goBack) {
-        IconButton(onClick = publish, enabled = !state.isBusy(ActionTarget.MomentEditor)) {
-            Icon(Icons.Outlined.CameraAlt, contentDescription = "发布动态")
+    BackHandler(enabled = commentPost != null || visibleActionPost != null || discussionPost != null) { goBack() }
+    val title = when {
+        discussionPost == null -> "朋友圈"
+        likersOpen -> "点赞"
+        else -> "评论"
+    }
+    Header(title = title, back = ::goBack) {
+        if (discussionPost == null) {
+            IconButton(onClick = publish, enabled = !state.isBusy(ActionTarget.MomentEditor)) {
+                Icon(Icons.Outlined.CameraAlt, contentDescription = "发布动态")
+            }
         }
     }
     Column(Modifier.fillMaxSize().imePadding()) {
-        val density = LocalDensity.current
-        val ime = WindowInsets.ime
-        LazyColumn(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.surface)) {
+        val body = Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.surface)
+        if (feedResult?.isFailure == true) {
+            Box(body) { MomentReadError(retryFeed) }
+        } else if (discussionPost != null) {
+            when {
+                discussionId == null -> Box(body) {
+                    when {
+                        !state.connected -> Text("连接后加载", Modifier.padding(16.dp))
+                        loading.hasFailedRefresh(feed) && loading.failedRefresh[discussionPost] == feed.refresh[discussionPost] ->
+                            TextButton(onClick = { loading.refreshRetry++ }) { Text("重试更新动态") }
+                        else -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                }
+                likers != null -> key(discussionId) {
+                    val page = likers.first?.getOrNull() ?: MomentLikers()
+                    LazyColumn(body) {
+                        if (likers.first?.isFailure == true) {
+                            item { MomentReadError(likers.second) }
+                        } else {
+                            items(page.people, key = MomentPerson::id) { person ->
+                                Text(
+                                    personName(person),
+                                    Modifier.fillMaxWidth().clickable { openAuthor(person.id) }
+                                        .heightIn(min = 48.dp).padding(horizontal = 16.dp, vertical = 12.dp),
+                                )
+                                HorizontalDivider()
+                            }
+                            item {
+                                MomentPageFooter(
+                                    loaded = page.loaded,
+                                    after = page.nextAfter,
+                                    connected = state.connected,
+                                    moreLabel = "更多点赞",
+                                    emptyLabel = "暂无点赞".takeIf { page.people.isEmpty() },
+                                ) { after -> browse.loadLikers(account.session, snapshot, discussionId, after) }
+                            }
+                        }
+                    }
+                }
+                comments != null -> key(discussionId) {
+                    val page = knownComments ?: MomentDiscussion()
+                    val enabled = !state.isBusy(ActionTarget.Moment(discussionId))
+                    LazyColumn(body) {
+                        if (comments.first?.isFailure == true) {
+                            item { MomentReadError(comments.second) }
+                        } else {
+                            items(page.comments, key = { it.id }) { row ->
+                                MomentCommentRow(
+                                    comment = row,
+                                    personName = ::personName,
+                                    enabled = enabled,
+                                    reply = { openComment(discussionId, row.id) },
+                                )
+                            }
+                            item {
+                                MomentPageFooter(
+                                    loaded = page.loaded,
+                                    after = page.nextAfter,
+                                    connected = state.connected,
+                                    moreLabel = "更多评论",
+                                    emptyLabel = "暂无评论".takeIf { page.comments.isEmpty() },
+                                ) { after -> browse.loadComments(account.session, snapshot, discussionId, after) }
+                            }
+                        }
+                    }
+                    TextButton(
+                        onClick = { openComment(discussionId, null) },
+                        enabled = enabled,
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                    ) { Text("写评论") }
+                }
+            }
+        } else LazyColumn(modifier = body, state = feedScroll) {
             item(key = "profile") {
                 Row(
                     Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.tertiaryContainer)
@@ -152,8 +282,6 @@ internal fun MomentsPage(
                     avatar = if (item.author.id == profile.id) profile.avatar else friends[item.author.id]?.avatar,
                     model = model,
                     enabled = !state.isBusy(ActionTarget.Moment(item.id)),
-                    replyTo = replyTo.takeIf { commentPost == item.id },
-                    keyboardInset = { ime.getBottom(density) },
                     actionsOpen = visibleActionPost == item.id,
                     toggleActions = { actionPost = if (actionPost == item.id) null else item.id },
                     openAuthor = { openAuthor(item.author.id) },
@@ -165,17 +293,9 @@ internal fun MomentsPage(
                         actionPost = null
                         model.momentLike(origin = origin, account = account, id = item.id, liked = !item.liked)
                     },
-                    comment = { id ->
-                        val clickedKey = momentCommentTargetKey(item.id, id)
-                        if (clickedKey in pendingDraftRemovals && clickedKey != activeTargetKey) {
-                            commentDrafts.removeState(clickedKey)
-                            pendingDraftRemovals = ArrayList(pendingDraftRemovals - clickedKey)
-                        }
-                        keepOpenAfterCleanup = clickedKey.takeIf { !state.isBusy(ActionTarget.Moment(item.id)) && it != activeTargetKey }
-                        actionPost = null
-                        replyTo = id
-                        commentPost = item.id
-                    },
+                    comment = { openComment(item.id, null) },
+                    openComments = { openDiscussion(item.id, likes = false) },
+                    openLikers = { openDiscussion(item.id, likes = true) },
                 )
                 HorizontalDivider()
             }
@@ -194,8 +314,7 @@ internal fun MomentsPage(
                     limit = state.chat.momentTextLimit ?: Int.MAX_VALUE,
                     postId = post.id,
                     replyTo = parent?.id,
-                    authorId = profile.id,
-                    comments = post.comments,
+                    snapshot = snapshot,
                     confirmedCommentId = confirmedCommentId,
                     target = parent?.let { personName(it.author) },
                     friends = state.chat.friends.filter { it.state == "active" },
@@ -262,14 +381,14 @@ private fun MomentCard(
     avatar: String?,
     model: AppViewModel,
     enabled: Boolean,
-    replyTo: String?,
-    keyboardInset: () -> Int,
     actionsOpen: Boolean,
     toggleActions: () -> Unit,
     openAuthor: () -> Unit,
     preview: (MediaAsset) -> Unit,
     like: () -> Unit,
-    comment: (String?) -> Unit,
+    comment: () -> Unit,
+    openComments: () -> Unit,
+    openLikers: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
@@ -314,11 +433,28 @@ private fun MomentCard(
                     expanded = actionsOpen,
                     toggle = toggleActions,
                     like = like,
-                    comment = { comment(null) },
+                    comment = comment,
                 )
             }
-            if (post.likes.isNotEmpty() || post.comments.isNotEmpty()) {
-                MomentInteractions(post, authorName, enabled, replyTo, keyboardInset, comment)
+            if (post.likeCount > 0 || post.hasComments) {
+                Column(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(colors.surfaceContainer),
+                ) {
+                    if (post.likeCount > 0) {
+                        Text(
+                            text = "${post.likeCount} 人点赞 · ${post.likes.joinToString("、", transform = authorName)}",
+                            modifier = Modifier.fillMaxWidth().clickable(onClickLabel = "查看点赞", onClick = openLikers)
+                                .heightIn(min = 48.dp).padding(horizontal = 10.dp, vertical = 10.dp),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.tertiary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (post.hasComments) {
+                        TextButton(onClick = openComments) { Text("查看评论") }
+                    }
+                }
             }
         }
     }
@@ -368,64 +504,6 @@ private fun MomentActions(
             contentAlignment = Alignment.Center,
         ) {
             Icon(Icons.Outlined.MoreHoriz, "动态操作", tint = colors.tertiary)
-        }
-    }
-}
-
-@Composable
-private fun MomentInteractions(
-    post: MomentPost,
-    authorName: (MomentPerson) -> String,
-    enabled: Boolean,
-    replyTo: String?,
-    keyboardInset: () -> Int,
-    comment: (String) -> Unit,
-) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    val colors = MaterialTheme.colorScheme
-    val commentAnchor = remember { BringIntoViewRequester() }
-    LaunchedEffect(replyTo) {
-        if (replyTo == null) return@LaunchedEffect
-        snapshotFlow { keyboardInset() }.filter { it > 0 }.collect {
-            commentAnchor.bringIntoView()
-        }
-    }
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(colors.surfaceContainer)) {
-        if (post.likes.isNotEmpty()) {
-            Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-                Icon(Icons.Outlined.FavoriteBorder, "${post.likes.size} 人点赞", Modifier.size(17.dp), tint = colors.tertiary)
-                Spacer(Modifier.width(7.dp))
-                Text(post.likes.joinToString("、", transform = authorName),
-                    style = MaterialTheme.typography.bodyMedium, color = colors.tertiary)
-            }
-            if (post.comments.isNotEmpty()) HorizontalDivider(Modifier.padding(horizontal = 9.dp))
-        }
-        val comments = remember(post.comments) { post.comments.associateBy { it.id } }
-        for (row in if (expanded) post.comments else post.comments.take(4)) {
-            val who = SpanStyle(color = colors.tertiary, fontWeight = FontWeight.Medium)
-            val content = buildAnnotatedString {
-                withStyle(who) { append(authorName(row.author)) }
-                row.replyTo?.let { target ->
-                    append(" 回复 ")
-                    withStyle(who) { append(authorName(comments.getValue(target).author)) }
-                }
-                append("：")
-                append(row.text)
-            }
-            Box(
-                Modifier.fillMaxWidth()
-                    .then(if (row.id == replyTo) Modifier.bringIntoViewRequester(commentAnchor) else Modifier)
-                    .clickable(onClickLabel = "回复评论", enabled = enabled) { comment(row.id) }
-                    .heightIn(min = 48.dp).padding(horizontal = 10.dp, vertical = 7.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                Text(content, style = MaterialTheme.typography.bodyMedium)
-            }
-        }
-        if (post.comments.size > 4) {
-            TextButton(onClick = { expanded = !expanded }) {
-                Text(if (expanded) "收起评论" else "查看全部 ${post.comments.size} 条评论")
-            }
         }
     }
 }

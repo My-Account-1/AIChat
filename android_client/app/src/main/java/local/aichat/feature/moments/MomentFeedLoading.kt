@@ -13,6 +13,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -25,10 +26,11 @@ import androidx.compose.ui.unit.dp
 import java.io.IOException
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
-import local.aichat.app.AppViewModel
 import local.aichat.data.AccountScope
+import local.aichat.data.MomentBrowse
 import local.aichat.data.MomentFeed
 import local.aichat.data.ProjectionChanged
+import org.json.JSONException
 
 /** 分页失败可重新请求，单帖补读依序执行以免角色变动时同时发出大量请求。 */
 internal class MomentFeedLoading(
@@ -38,7 +40,9 @@ internal class MomentFeedLoading(
         private set
     var pageFailed by mutableStateOf(false)
         private set
-    var refreshFailed by mutableStateOf(false)
+    val failedRefresh = mutableStateMapOf<String, Long>()
+    fun pendingRefresh(feed: MomentFeed) = feed.refresh.any { (id, mark) -> failedRefresh[id] != mark }
+    fun hasFailedRefresh(feed: MomentFeed) = feed.refresh.any { (id, mark) -> failedRefresh[id] == mark }
     var refreshRetry by mutableIntStateOf(0)
     var nextPage: (Long?) -> Unit = {}
 
@@ -54,6 +58,8 @@ internal class MomentFeedLoading(
             pageFailed = true
         } catch (_: SQLiteException) {
             pageFailed = true
+        } catch (_: JSONException) {
+            pageFailed = true
         } finally {
             pageLoading = false
         }
@@ -66,10 +72,10 @@ internal fun rememberMomentFeedLoading(
     snapshot: Long,
     feed: MomentFeed,
     connected: Boolean,
-    model: AppViewModel,
+    browse: MomentBrowse,
 ): MomentFeedLoading {
     val loading = remember(account, snapshot) {
-        MomentFeedLoading { before -> model.loadMomentPage(account, snapshot, before) }
+        MomentFeedLoading { before -> browse.loadPage(account.session, snapshot, before) }
     }
     val scope = rememberCoroutineScope()
     val currentFeed by rememberUpdatedState(feed)
@@ -84,17 +90,24 @@ internal fun rememberMomentFeedLoading(
     }
     LaunchedEffect(loading, connected, loading.refreshRetry) {
         if (!connected) return@LaunchedEffect
-        loading.refreshFailed = false
-        try {
-            snapshotFlow { currentFeed.refresh.minByOrNull { it.value }?.toPair() }
-                .filterNotNull()
-                .collect { (id, mark) -> model.refreshMomentPost(account, snapshot, id, mark) }
-        } catch (_: ProjectionChanged) {
-            // 新快照清除了旧帖和补读标记。
-        } catch (_: IOException) {
-            loading.refreshFailed = true
-        } catch (_: SQLiteException) {
-            loading.refreshFailed = true
+        loading.failedRefresh.clear()
+        snapshotFlow {
+            currentFeed.refresh.entries
+                .filter { (id, mark) -> loading.failedRefresh[id] != mark }
+                .minByOrNull { it.value }?.toPair()
+        }.filterNotNull().collect { (id, mark) ->
+            try {
+                browse.refreshPost(account.session, snapshot, id, mark)
+                loading.failedRefresh.remove(id)
+            } catch (_: ProjectionChanged) {
+                loading.failedRefresh[id] = mark
+            } catch (_: IOException) {
+                loading.failedRefresh[id] = mark
+            } catch (_: SQLiteException) {
+                loading.failedRefresh[id] = mark
+            } catch (_: JSONException) {
+                loading.failedRefresh[id] = mark
+            }
         }
     }
     return loading
@@ -107,7 +120,7 @@ internal fun MomentFeedFooter(feed: MomentFeed, connected: Boolean, loading: Mom
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        val refreshingPosts = connected && feed.refresh.isNotEmpty() && !loading.refreshFailed
+        val refreshingPosts = connected && loading.pendingRefresh(feed)
         if (loading.pageLoading || connected && !feed.loaded && !loading.pageFailed || refreshingPosts) {
             LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 12.dp))
         } else if (loading.pageFailed && connected) {
@@ -119,7 +132,7 @@ internal fun MomentFeedFooter(feed: MomentFeed, connected: Boolean, loading: Mom
         } else if (feed.posts.isEmpty() && feed.refresh.isEmpty()) {
             Text("暂无动态", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        if (connected && feed.refresh.isNotEmpty() && loading.refreshFailed) {
+        if (connected && loading.hasFailedRefresh(feed)) {
             TextButton(onClick = { loading.refreshRetry++ }) { Text("重试更新动态") }
         }
     }

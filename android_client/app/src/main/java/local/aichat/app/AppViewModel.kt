@@ -1867,17 +1867,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    internal suspend fun loadMomentPage(account: AccountScope, snapshot: Long, before: Long?) {
-        if (!isCurrentAccount(account)) return
-        withContext(Dispatchers.IO) { moments.loadPage(account.session, snapshot = snapshot, before = before) }
-        refreshProjection(expected = account.session)
-    }
-
-    internal suspend fun refreshMomentPost(account: AccountScope, snapshot: Long, id: String, mark: Long) {
-        if (!isCurrentAccount(account)) return
-        withContext(Dispatchers.IO) { moments.refreshPost(account.session, snapshot = snapshot, postId = id, mark = mark) }
-        refreshProjection(expected = account.session)
-    }
+    internal val momentBrowse get() = moments.browse
 
     internal suspend fun momentMentionable(account: AccountScope, postId: String): Set<String> =
         withContext(Dispatchers.IO) { moments.mentionable(session = account.session, postId = postId) }

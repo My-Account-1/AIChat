@@ -10,7 +10,12 @@ class MomentRecord(Base):
     """动态和评论共用序号，关系截止值同时约束两类记录。"""
 
     __tablename__ = 'moment_records'
-    __table_args__ = (Index('moment_account_post_seq', 'account_id', 'post_id', 'seq'), {'sqlite_autoincrement': True})
+    __table_args__ = (
+        Index('moment_account_post_seq', 'account_id', 'post_id', 'seq'),
+        Index('moment_comment_authors', 'account_id', 'post_id', 'author_id'),
+        Index('moment_comment_replies', 'reply_to_comment_id'),
+        {'sqlite_autoincrement': True},
+    )
     seq: Mapped[int] = mapped_column(primary_key = True)
     id: Mapped[str] = mapped_column(unique = True)
     account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
@@ -24,6 +29,7 @@ class MomentRecord(Base):
     mentions: Mapped[list] = mapped_column(JSON, default = list)
     created_at: Mapped[str]
     task_id: Mapped[str | None] = mapped_column(ForeignKey('reply_tasks.id'))
+    like_cursor: Mapped[int] = mapped_column(default = 0)
 
 
 class MomentLike(Base):

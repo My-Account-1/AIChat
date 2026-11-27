@@ -6,6 +6,9 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
@@ -55,6 +58,12 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
     private var verified: Verified? = null
     private val eventsLock = Mutex()
     private var baseline = 0L
+    private val momentRevision = MutableStateFlow(0L)
+    internal val momentChanges = momentRevision.asStateFlow()
+
+    internal fun momentFeedChanged() {
+        momentRevision.update { it + 1 }
+    }
     private val replaced = MutableSharedFlow<SessionChanged>(extraBufferCapacity = 1)
     internal val identityChanges = replaced.asSharedFlow()
     private val failures = MutableSharedFlow<RequestFailure>(extraBufferCapacity = 64)
@@ -265,6 +274,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
     private fun applyPage(expected: Session, page: SyncPage, replace: Boolean = false) =
         commit(expected) {
             if (local.applyPage(expected, page, replace)) baseline++
+            if (replace || page.events.any { it.kind.entity == "moment" }) momentFeedChanged()
         }
 
     @Synchronized

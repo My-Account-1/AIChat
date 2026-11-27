@@ -95,7 +95,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
     override fun onOpen(db: SQLiteDatabase) {
         super.onOpen(db)
         val current = db.rawQuery(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'moment_feed_windows'",
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'moment_comments'",
             null,
         ).use { it.moveToFirst() }
         if (!current) throw LocalSchemaMismatch("请清除应用数据后重新登录")

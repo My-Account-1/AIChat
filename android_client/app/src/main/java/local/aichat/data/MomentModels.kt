@@ -13,7 +13,8 @@ data class MomentPost(
     val images: List<MediaAsset>,
     val liked: Boolean,
     val likes: List<MomentPerson>,
-    val comments: List<MomentComment>,
+    val likeCount: Int,
+    val hasComments: Boolean,
     val audience: Set<String>?,
 ) {
     companion object {
@@ -28,14 +29,8 @@ data class MomentPost(
             likes = value.getJSONArray("likes").objects {
                 MomentPerson(it.getString("id"), it.getString("name"))
             },
-            comments = value.getJSONArray("comments").objects {
-                MomentComment(
-                    id = it.getString("id"),
-                    author = MomentPerson(it.getString("author_id"), it.getString("author_name")),
-                    text = it.getString("text"),
-                    replyTo = it.optionalString("reply_to_comment_id"),
-                )
-            },
+            likeCount = value.getInt("like_count"),
+            hasComments = value.getBoolean("has_comments"),
             audience = value.optJSONArray("audience")?.let { ids ->
                 List(ids.length()) { ids.getString(it) }.toSet()
             },
@@ -50,7 +45,20 @@ data class MomentComment(
     val author: MomentPerson,
     val text: String,
     val replyTo: String?,
-)
+    val replyAuthor: MomentPerson?,
+) {
+    companion object {
+        fun from(value: JSONObject) = MomentComment(
+            id = value.getString("id"),
+            author = MomentPerson(value.getString("author_id"), value.getString("author_name")),
+            text = value.getString("text"),
+            replyTo = value.optionalString("reply_to_comment_id"),
+            replyAuthor = value.optionalString("reply_to_author_id")?.let {
+                MomentPerson(it, value.getString("reply_to_author_name"))
+            },
+        )
+    }
+}
 
 private inline fun <T> JSONArray.objects(read: (JSONObject) -> T): List<T> =
     List(length()) { read(getJSONObject(it)) }

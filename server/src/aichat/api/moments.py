@@ -9,6 +9,7 @@ from starlette.concurrency import run_in_threadpool
 
 from aichat.api.dependencies import ApiServices, CurrentAccount
 from aichat.contract import MOMENT_AUDIENCE_LIMIT, MOMENT_IMAGE_LIMIT, MOMENT_TEXT_LIMIT
+from aichat.modules.moments.interactions import COMMENT_PAGE_LIMIT, LIKE_PAGE_LIMIT
 
 Text = Annotated[str, StringConstraints(strip_whitespace = True, max_length = MOMENT_TEXT_LIMIT)]
 
@@ -70,6 +71,20 @@ def publication(post_id: UUID, account_id: CurrentAccount, service: ApiServices)
     return service.moments.publication(account_id = account_id, post_id = str(post_id))
 
 
+@router.get('/{post_id}/likes')
+def likes(
+    post_id: UUID, account_id: CurrentAccount, service: ApiServices,
+    after: UUID | None = None,
+    limit: Annotated[int, Query(ge = 1, le = LIKE_PAGE_LIMIT)] = LIKE_PAGE_LIMIT,
+):
+    return service.moments.likes(
+        account_id = account_id,
+        post_id = str(post_id),
+        after = str(after) if after is not None else None,
+        limit = limit,
+    )
+
+
 @router.put('/{post_id}/like')
 async def like(post_id: UUID, body: Like, account_id: CurrentAccount, service: ApiServices):
     value = await run_in_threadpool(service.moments.user_like,
@@ -80,6 +95,20 @@ async def like(post_id: UUID, body: Like, account_id: CurrentAccount, service: A
 @router.get('/{post_id}/mentionable')
 def mentionable(post_id: UUID, account_id: CurrentAccount, service: ApiServices):
     return {'role_ids': service.moments.mentionable(account_id = account_id, post_id = str(post_id))}
+
+
+@router.get('/{post_id}/comments')
+def comments(
+    post_id: UUID, account_id: CurrentAccount, service: ApiServices,
+    after: Annotated[int | None, Query(ge = 0)] = None,
+    limit: Annotated[int, Query(ge = 1, le = COMMENT_PAGE_LIMIT)] = COMMENT_PAGE_LIMIT,
+):
+    return service.moments.comments(
+        account_id = account_id,
+        post_id = str(post_id),
+        after = after,
+        limit = limit,
+    )
 
 
 @router.post('/{post_id}/comments', status_code = 201)

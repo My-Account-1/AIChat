@@ -30,7 +30,7 @@ internal class MomentsRepository(
 ) {
     private val local = accounts.local
     private val editor = local.momentEditor
-    private val feed = local.momentFeed
+    val browse = MomentBrowse(accounts)
     private val photos = MomentPhotos(resolver = resolver, root = draftFiles)
     private val editorFiles = Mutex()
 
@@ -228,52 +228,6 @@ internal class MomentsRepository(
         }
     }
 
-    /** 已确认的页面不追着同步游标等锁，只在入库时核对页面和同步读点。 */
-    suspend fun loadPage(session: Session, snapshot: Long, before: Long?) {
-        val scope = accounts.projectionScope(session)
-        val suffix = before?.let { "?before=$it" }.orEmpty()
-        loadCurrent(scope = scope, snapshot = snapshot, path = "/v1/moments$suffix") { value ->
-            feed.savePage(session = session, before = before, value = value)
-        }
-    }
-
-    suspend fun refreshPost(session: Session, snapshot: Long, postId: String, mark: Long) {
-        val scope = accounts.projectionScope(session)
-        try {
-            loadCurrent(scope = scope, snapshot = snapshot, path = "/v1/moments/$postId") { value ->
-                feed.saveDetail(session = session, id = postId, expected = mark, value = value)
-            }
-        } catch (error: ApiException) {
-            if (error.code != "moment_not_visible") throw error
-            accounts.commitProjection(scope) {
-                requireSnapshot(session, snapshot)
-                feed.finishHiddenRefresh(session, postId, mark)
-            }
-        }
-    }
-
-    private fun requireSnapshot(session: Session, expected: Long) {
-        if (local.snapshotVersion(session) != expected) throw ProjectionChanged()
-    }
-
-    private suspend fun loadCurrent(
-        scope: ProjectionScope,
-        snapshot: Long,
-        path: String,
-        apply: (JSONObject) -> Boolean,
-    ) {
-        val session = scope.session
-        repeat(3) {
-            var applied = false
-            accounts.projectionCommand(scope = scope, path = path, method = "GET") { value ->
-                requireSnapshot(session, snapshot)
-                applied = apply(value)
-            }
-            if (applied) return
-        }
-        throw IOException("朋友圈有更新，请重试")
-    }
-
     private suspend fun write(session: Session, path: String, method: String, body: JSONObject) {
         accounts.projectionCommand(
             scope = accounts.projectionScope(session),
@@ -284,13 +238,20 @@ internal class MomentsRepository(
         accounts.pullAfterWrite(session)
     }
 
+    /** 点赞回执包含当前已确认状态，由专属版本与随后到达的同步对账。 */
     suspend fun like(session: Session, postId: String, liked: Boolean) {
-        write(
-            session = session,
+        val scope = accounts.projectionScope(session)
+        val feed = local.momentFeed
+        val access = accounts.commitProjection(scope) { feed.accessCursor(session, postId) }
+        accounts.projectionCommand(
+            scope = scope,
             path = "/v1/moments/$postId/like",
             method = "PUT",
             body = JSONObject().put("liked", liked),
-        )
+        ) { receipt ->
+            feed.applyLikeReceipt(session = session, id = postId, access = access, value = receipt)
+            accounts.momentFeedChanged()
+        }
     }
 
     suspend fun comment(session: Session, postId: String, id: String, text: String, replyTo: String?, mentions: Set<String>) {
