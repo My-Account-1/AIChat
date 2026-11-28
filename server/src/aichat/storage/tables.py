@@ -93,6 +93,7 @@ class RolePreset(Base):
     id: Mapped[str] = mapped_column(primary_key = True)
     account_id: Mapped[str] = mapped_column(ForeignKey('accounts.id'))
     config: Mapped[dict] = mapped_column(JSON)
+    avatar_id: Mapped[str | None] = mapped_column(ForeignKey('shared_avatars.id'))
     creation_fingerprint: Mapped[str]
     updated_at: Mapped[str]
 

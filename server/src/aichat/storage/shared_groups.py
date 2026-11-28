@@ -1,7 +1,9 @@
 """真人共享群及成员的历史截止位置。"""
 
-from sqlalchemy import JSON, ForeignKey
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from collections.abc import Iterable
+
+from sqlalchemy import JSON, ForeignKey, select
+from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
 from aichat.storage.groups import GroupRoom
 from aichat.storage.tables import Base
@@ -46,11 +48,21 @@ class SharedInvitation(Base):
 
 
 class SharedAvatar(Base):
-    """群头像正文按内容地址只保存一次。"""
+    """角色、预设和群名单引用同一份头像正文。"""
 
     __tablename__ = 'shared_avatars'
     id: Mapped[str] = mapped_column(primary_key = True)
     data: Mapped[str]
+
+
+def avatar_contents(*, session: Session, ids: Iterable[str | None]) -> dict[str, str]:
+    """按调用方已经筛好的引用读取正文，同一头像在本次响应中只返回一次。"""
+    keys = {avatar_id for avatar_id in ids if avatar_id is not None}
+    if not keys:
+        return {}
+    return dict(session.execute(statement = select(SharedAvatar.id, SharedAvatar.data).where(
+        SharedAvatar.id.in_(keys),
+    )).tuples().all())
 
 
 class SharedRosterSnapshot(Base):

@@ -25,11 +25,11 @@ data class Friend(
         get() = if (config.isNull("avatar")) null else config.getString("avatar")
 
     companion object {
-        fun from(value: JSONObject) =
+        fun from(value: JSONObject, config: JSONObject) =
             Friend(
                 id = value.getString("id"),
                 conversationId = value.getString("conversation_id"),
-                config = value.getJSONObject("config"),
+                config = config,
                 remark = value.getString("remark"),
                 state = value.getString("state"),
                 addedAt = value.getString("added_at"),

@@ -19,7 +19,8 @@ from aichat.modules.chat.conversations import ChatStore, now_text
 from aichat.config import Catalog, Settings
 from aichat.contract import SyncKind
 from aichat.storage.database import Database
-from aichat.modules.sync import current_projection, emit, projection_value
+from aichat.modules.sync import AVATAR_ATTACHED, current_projection, emit, projection_value
+from aichat.storage.shared_groups import SharedAvatar, avatar_contents
 from aichat.storage.tables import (
     Account, AccountDefaults, Conversation, ConversationKind, ReplyTask, Role, RoleName, RolePreset, SyncProjection,
 )
@@ -40,6 +41,7 @@ def role_payload(*, session: Session, role: Role) -> dict:
         'id': role.id,
         'conversation_id': role.conversation_id,
         'config': role.config,
+        'avatar_id': role.avatar_id,
         'remark': role.remark,
         'state': role.state,
         'added_at': role.added_at,
@@ -51,6 +53,18 @@ def role_payload(*, session: Session, role: Role) -> dict:
             )
         ),
     }
+
+
+def preset_payload(preset: RolePreset) -> dict:
+    return {'id': preset.id, 'config': preset.config, 'avatar_id': preset.avatar_id}
+
+
+def character_receipt(*, session: Session, value: dict) -> dict:
+    """直接读取和确认回执附上当前头像，供客户端立即保存。"""
+    avatar_id = value['avatar_id']
+    if avatar_id is None:
+        return value
+    return value | {'character_avatars': avatar_contents(session = session, ids = [avatar_id])}
 
 
 class Characters:
@@ -144,9 +158,9 @@ class Characters:
                 payload = config | {'id': account_id},
             )
 
-    def list_roles(self, *, account_id: str) -> list[dict]:
+    def list_roles(self, *, account_id: str) -> dict:
         with self.database.session() as session:
-            return [
+            roles = [
                 role_payload(session = session, role = role)
                 for role in session.scalars(
                     statement = select(Role)
@@ -154,13 +168,15 @@ class Characters:
                     .order_by(Role.added_at)
                 )
             ]
+            return {
+                'roles': roles,
+                'character_avatars': avatar_contents(session = session, ids = (row['avatar_id'] for row in roles)),
+            }
 
     def get(self, *, account_id: str, role_id: str) -> dict:
         with self.database.session() as session:
-            return role_payload(
-                session = session,
-                role = require_role(session = session, account_id = account_id, role_id = role_id),
-            )
+            role = require_role(session = session, account_id = account_id, role_id = role_id)
+            return character_receipt(session = session, value = role_payload(session = session, role = role))
 
     def create(self, *, account_id: str, value: RoleWrite, role_id: str | None = None) -> dict:
         """按首次提交创建角色和私聊，原样重试返回同一角色。"""
@@ -186,7 +202,7 @@ class Characters:
                 id = role_id,
                 account_id = account_id,
                 conversation_id = conversation_id,
-                config = config,
+                config = value.config.model_dump(exclude = {'avatar'}),
                 creation_fingerprint = fingerprint,
                 remark = value.remark,
                 avatar_id = store_avatar(session = session, avatar = value.config.avatar),
@@ -204,7 +220,7 @@ class Characters:
                     id = conversation_id, account_id = account_id, kind = ConversationKind.PRIVATE, role_id = role_id,
                 )
             )
-            return self._publish_change(session = session, role = role)
+            return self._publish_change(session = session, role = role, avatar_attached = True)
 
     def update(self, *, account_id: str, role_id: str, value: RolePatch) -> dict:
         """替换本次编辑的字段，其余字段沿用事务内的当前值。"""
@@ -214,7 +230,10 @@ class Characters:
                 raise AccountError(message = '该账号已注销', status = 410)
             changes = {}
             for key, edit in value.config.items():
-                current = role.config.get(key)
+                if key == 'avatar' and role.avatar_id is not None:
+                    current = session.get(entity = SharedAvatar, ident = role.avatar_id).data
+                else:
+                    current = role.config.get(key)
                 if current == edit.value:
                     continue
                 if current != edit.before:
@@ -233,13 +252,13 @@ class Characters:
                 ))
             if 'avatar' in changes:
                 role.avatar_id = store_avatar(session = session, avatar = config.avatar)
-            role.config = config.model_dump()
+            role.config = config.model_dump(exclude = {'avatar'})
             session.execute(statement = update(ReplyTask).where(
                 ReplyTask.role_id == role.id, ReplyTask.status == 'queued',
             ).values(claim_after = 0))
             if changes.keys() & {'nickname', 'avatar'} and self.shared:
                 self.shared.role_changed(session = session, role = role)
-            return self._publish_change(session = session, role = role)
+            return self._publish_change(session = session, role = role, avatar_attached = 'avatar' in changes)
 
     def remark(self, *, account_id: str, role_id: str, value: RoleRemark) -> dict:
         """更新备注，保留角色身份和模型配置。"""
@@ -255,21 +274,24 @@ class Characters:
             return self._publish_change(session = session, role = role)
 
     def _confirmed_role(self, *, session: Session, role: Role) -> dict:
-        return current_projection(
+        value = current_projection(
             session = session, account_id = role.account_id, kind = SyncKind.ROLE, entity_id = role.id,
         )
+        return character_receipt(session = session, value = value)
 
-    def _emit_role(self, *, session: Session, role: Role) -> dict:
-        return emit(
+    def _emit_role(self, *, session: Session, role: Role, avatar_attached: bool = False) -> dict:
+        value = emit(
             session = session,
             account_id = role.account_id,
             kind = 'role.upsert',
             entity_id = role.id,
             payload = role_payload(session = session, role = role),
+            event_fields = {AVATAR_ATTACHED: True} if avatar_attached and role.avatar_id is not None else None,
         )
+        return character_receipt(session = session, value = value)
 
-    def _publish_change(self, *, session: Session, role: Role) -> dict:
-        result = self._emit_role(session = session, role = role)
+    def _publish_change(self, *, session: Session, role: Role, avatar_attached: bool = False) -> dict:
+        result = self._emit_role(session = session, role = role, avatar_attached = avatar_attached)
         self.chat.emit_conversation(session = session, conversation_id = role.conversation_id)
         return result
 
@@ -311,16 +333,20 @@ class Characters:
             'wait_seconds': self.settings.chat.revocation_wait_seconds,
         }
 
-    def presets(self, *, account_id: str) -> list[dict]:
+    def presets(self, *, account_id: str) -> dict:
         with self.database.session() as session:
-            return [
-                {'id': row.id, 'config': row.config}
+            presets = [
+                preset_payload(row)
                 for row in session.scalars(
                     statement = select(RolePreset)
                     .where(RolePreset.account_id == account_id)
                     .order_by(RolePreset.updated_at.desc())
                 )
             ]
+            return {
+                'presets': presets,
+                'character_avatars': avatar_contents(session = session, ids = (row['avatar_id'] for row in presets)),
+            }
 
     def save_preset(
         self,
@@ -343,9 +369,10 @@ class Characters:
                         requested = creation_fingerprint(content = configuration),
                         edit_location = '角色预设列表',
                     )
-                    return current_projection(
+                    value = current_projection(
                         session = session, account_id = account_id, kind = SyncKind.PRESET, entity_id = existing.id,
                     )
+                    return character_receipt(session = session, value = value)
                 marker = self._preset_marker(session = session, account_id = account_id, preset_id = create_id)
                 if marker is not None:
                     raise AccountError(message = '该预设已删除', status = 409)
@@ -354,7 +381,7 @@ class Characters:
                 preset = RolePreset(
                     id = create_id or str(uuid4()),
                     account_id = account_id,
-                    config = configuration,
+                    config = config.model_dump(exclude = {'avatar'}),
                     creation_fingerprint = creation_fingerprint(content = configuration),
                     updated_at = now_text(),
                 )
@@ -367,15 +394,20 @@ class Characters:
                 )
                 if preset is None:
                     raise AccountError(message = '预设不存在', status = 404)
-                preset.config = configuration
+                preset.config = config.model_dump(exclude = {'avatar'})
                 preset.updated_at = now_text()
-            return emit(
+            previous_avatar = preset.avatar_id
+            preset.avatar_id = store_avatar(session = session, avatar = config.avatar)
+            avatar_attached = preset.avatar_id is not None and preset.avatar_id != previous_avatar
+            value = emit(
                 session = session,
                 account_id = account_id,
                 kind = 'preset.upsert',
                 entity_id = preset.id,
-                payload = {'id': preset.id, 'config': preset.config},
+                payload = preset_payload(preset),
+                event_fields = {AVATAR_ATTACHED: True} if avatar_attached else None,
             )
+            return character_receipt(session = session, value = value)
 
     def _preset_marker(self, *, session: Session, account_id: str, preset_id: str) -> SyncProjection | None:
         marker = session.get(entity = SyncProjection, ident = (account_id, SyncKind.PRESET.family, preset_id))

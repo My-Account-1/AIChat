@@ -59,6 +59,7 @@ class SyncPageView(BaseModel):
     has_more: bool
     recent_unread: list[RecoveredMessage] = []
     base_settings: BaseSettingsView | None = None
+    character_avatars: dict[str, str]
 
 
 class LiveNotice(BaseModel):

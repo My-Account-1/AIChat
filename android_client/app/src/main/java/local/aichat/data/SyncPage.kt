@@ -18,6 +18,7 @@ internal data class SyncPage(
     @SerialName("has_more") val hasMore: Boolean,
     @SerialName("recent_unread") val recentUnread: List<RecoveredMessage> = emptyList(),
     @SerialName("base_settings") val baseSettings: BaseSettings? = null,
+    @SerialName("character_avatars") val characterAvatars: Map<String, String> = emptyMap(),
 ) {
     companion object {
         fun from(value: JSONObject): SyncPage = try {

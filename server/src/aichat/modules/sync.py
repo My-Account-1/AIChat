@@ -11,7 +11,10 @@ from sqlalchemy.orm import Session
 
 from aichat.contract import SyncKind
 from aichat.storage.database import Database
+from aichat.storage.shared_groups import avatar_contents
 from aichat.storage.tables import Conversation, Message, SyncEvent, SyncFloor, SyncProjection
+
+AVATAR_ATTACHED = '_avatar_attached'
 
 
 def projection_value(*, kind: SyncKind, payload: dict, seq: int) -> dict:
@@ -36,16 +39,21 @@ def current_projection(
     return projection_value(kind = SyncKind(value.kind), payload = value.payload, seq = value.seq)
 
 
-def emit(*, session: Session, account_id: str, kind: str, entity_id: str, payload: dict) -> dict:
+def emit(
+    *, session: Session, account_id: str, kind: str, entity_id: str, payload: dict, event_fields: dict | None = None,
+) -> dict:
     """业务实体、轻量收件事件和当前投影共用一次事务。"""
     kind = SyncKind(kind)
     family = kind.family
+    event_payload = {} if kind.replays_current else payload
+    if event_fields is not None:
+        event_payload = event_payload | event_fields
     event = SyncEvent(
         id = str(uuid4()),
         account_id = account_id,
         kind = kind,
         entity_id = entity_id,
-        payload = {} if kind.replays_current else payload,
+        payload = event_payload,
         created_at = datetime.now(tz = timezone.utc).isoformat(),
     )
     session.add(instance = event)
@@ -109,6 +117,9 @@ class SyncLog:
                 'events': self._page(session = session, account_id = account_id, selected = selected),
                 'cursor': selected[-1].seq if selected else after,
                 'has_more': len(rows) > self.page_size,
+                'character_avatars': avatar_contents(session = session, ids = (
+                    row.payload['avatar_id'] for row in selected if row.payload.get(AVATAR_ATTACHED)
+                )),
             }
 
     def snapshot(self, *, account_id: str, recover_unread: bool = False) -> dict:
@@ -119,7 +130,15 @@ class SyncLog:
                 SyncProjection.account_id == account_id,
             ).order_by(SyncProjection.seq)))
             recent = self._recent_unread(session = session, account_id = account_id, rows = rows) if recover_unread else []
-            return {'events': [self._value(row) for row in rows], 'cursor': cursor, 'has_more': False, 'recent_unread': recent}
+            return {
+                'events': [self._value(row) for row in rows],
+                'cursor': cursor,
+                'has_more': False,
+                'recent_unread': recent,
+                'character_avatars': avatar_contents(session = session, ids = (
+                    row.payload['avatar_id'] for row in rows if row.kind in (SyncKind.ROLE, SyncKind.PRESET)
+                )),
+            }
 
     def _recent_unread(self, *, session: Session, account_id: str, rows: list[SyncProjection]) -> list[dict]:
         """过期游标按会话保留一条仍可访问的未读消息，用于恢复通知。"""
@@ -151,8 +170,11 @@ class SyncLog:
     @staticmethod
     def _value(row: SyncProjection | SyncEvent) -> dict:
         fields = ('seq', 'id', 'account_id', 'kind', 'entity_id', 'payload', 'created_at')
+        payload = row.payload
+        if AVATAR_ATTACHED in payload:
+            payload = {key: value for key, value in payload.items() if key != AVATAR_ATTACHED}
         return {key: getattr(row, key) for key in fields} | {
-            'payload': projection_value(kind = SyncKind(row.kind), payload = row.payload, seq = row.seq),
+            'payload': projection_value(kind = SyncKind(row.kind), payload = payload, seq = row.seq),
         }
 
     def _page(self, *, session: Session, account_id: str, selected: list[SyncEvent]) -> list[dict]:

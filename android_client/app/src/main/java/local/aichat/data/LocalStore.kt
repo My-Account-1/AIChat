@@ -38,6 +38,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
     internal val momentEditor = MomentEditorStore(store = this)
     internal val momentFeed = MomentFeedStore(store = this)
     internal val messages = LocalMessageStore(store = this)
+    internal val characterAvatars = CharacterAvatarStore(local = this)
 
     val deviceId: String =
         preferences.getString("device", null)
@@ -304,6 +305,15 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         kind: SyncKind,
         value: JSONObject,
         replace: Boolean = false,
+    ) = characterAvatars.applyReceipt(session, value) { projection ->
+        saveProjectionValue(session = session, kind = kind, value = projection, replace = replace)
+    }
+
+    private fun saveProjectionValue(
+        session: Session,
+        kind: SyncKind,
+        value: JSONObject,
+        replace: Boolean,
     ) {
         val id = value.getString("id")
         val isProfile = kind == SyncKind.Profile
@@ -388,7 +398,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             .rawQuery(
                 """SELECT kind, id, payload FROM entities
                    WHERE server_id = ? AND account_id = ? AND revision > ? AND revision <= ?
-                     AND kind NOT IN ('message', 'shared_avatar') ORDER BY revision""",
+                     AND kind NOT IN ('message', 'shared_avatar', '$CharacterAvatarEntity') ORDER BY revision""",
                 arrayOf(session.serverId, session.accountId, after.toString(), through.toString()),
             )
             .use {
@@ -466,6 +476,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                     saveConfirmedProjection(session, SyncKind.ActivityLimits, JSONObject(it.activityLimits.toString()))
                 }
             }
+            characterAvatars.applyPage(session, page.characterAvatars)
             val appliedThrough = if (replace) 0 else cursor(session)
             val timelineEpoch = snapshotVersion(session)
             val timelines = mutableSetOf<String>()

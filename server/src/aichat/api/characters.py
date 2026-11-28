@@ -60,7 +60,7 @@ async def update_defaults(body: ModelDefaults, account_id: CurrentAccount, servi
 
 @router.get('/roles')
 def roles(account_id: CurrentAccount, service: ApiServices):
-    return {'roles': service.characters.list_roles(account_id = account_id)}
+    return service.characters.list_roles(account_id = account_id)
 
 
 @router.post('/roles', status_code = 201)
@@ -136,7 +136,7 @@ async def revoke(
 
 @router.get('/presets')
 def presets(account_id: CurrentAccount, service: ApiServices):
-    return {'presets': service.characters.presets(account_id = account_id)}
+    return service.characters.presets(account_id = account_id)
 
 
 @router.post('/presets', status_code = 201)

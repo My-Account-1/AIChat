@@ -44,14 +44,16 @@ internal class ChatProjection(private val store: LocalStore) {
             else recentDeliveries[id] = receipts
         }
         chat = chat.copy(
-            friends = merge(chat.friends, delta("role"), Friend::id, Friend::from),
+            friends = merge(chat.friends, delta("role"), Friend::id) {
+                Friend.from(value = it, config = store.characterAvatars.configuration(session, it))
+            },
             contacts = merge(chat.contacts, delta("contact"), HumanContact::id, HumanContact::from),
             conversations = merge(chat.conversations, delta("conversation"), ChatSummary::id, ChatSummary::from),
             messagesByConversation = if (timelines.isEmpty()) chat.messagesByConversation
                 else chat.messagesByConversation + changedTimelines,
             recentDeliveries = recentDeliveries,
             presets = merge(chat.presets, delta("preset"), CharacterPreset::id) {
-                CharacterPreset(it.getString("id"), it.getJSONObject("config"))
+                CharacterPreset(id = it.getString("id"), config = store.characterAvatars.configuration(session, it))
             },
             drafts = store.chatSubmissions.drafts(session),
             outbox = store.chatSubmissions.outbox(session),
