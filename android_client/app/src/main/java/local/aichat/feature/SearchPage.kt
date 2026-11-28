@@ -1,6 +1,5 @@
 package local.aichat.feature
 
-import android.database.sqlite.SQLiteException
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -32,13 +31,9 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
-import java.io.IOException
 import java.text.BreakIterator
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 import local.aichat.app.AppState
 import local.aichat.app.AppViewModel
 import local.aichat.data.ChatData
@@ -47,7 +42,6 @@ import local.aichat.data.Friend
 import local.aichat.data.GroupInfo
 import local.aichat.data.HistoryReadScope
 import local.aichat.data.HumanContact
-import local.aichat.data.MessageSearch
 import local.aichat.data.matchesText
 import local.aichat.data.searchFold
 import local.aichat.ui.Avatar
@@ -102,112 +96,6 @@ private fun excerpt(source: String, term: String): Triple<String, String, String
     return Triple(prefix, source.substring(first, last), suffix)
 }
 
-/** 会话权限或快照变化时，原查询的分页失效。 */
-internal data class ChatSearchQuery(
-    val text: String,
-    val scope: HistoryReadScope,
-)
-
-/** 缓存和服务端维护各自的分页进度，返回搜索页继续使用同一次查询。 */
-internal class ChatSearchState {
-    private var query: ChatSearchQuery? = null
-    private var results = ChatSearchResults()
-
-    fun resultsFor(request: ChatSearchQuery): ChatSearchResults {
-        if (query != request) {
-            query = request
-            results = ChatSearchResults()
-        }
-        return results
-    }
-}
-
-internal class ChatSearchResults {
-    val remote = SearchResultPages()
-    val cached = SearchResultPages()
-    var remoteEpoch by mutableLongStateOf(-1L)
-}
-
-private data class RemoteRefreshTarget(
-    val query: ChatSearchQuery,
-    val enabled: Boolean,
-    val connected: Boolean,
-    val epoch: Long,
-)
-
-internal enum class SearchFailure { Network, Storage }
-
-internal class SearchResultPages {
-    var rows by mutableStateOf(emptyList<ChatMessage>())
-        private set
-    var nextBefore by mutableStateOf<Long?>(null)
-        private set
-    var loaded by mutableStateOf(false)
-        private set
-    var loading by mutableStateOf(false)
-        private set
-    var failure by mutableStateOf<SearchFailure?>(null)
-        private set
-    val failed: Boolean
-        get() = failure != null
-    var failedBefore by mutableStateOf<Long?>(null)
-        private set
-    private var paged = false
-    private val gate = Mutex()
-
-    /** 首屏刷新与已翻页结果重叠时保留后面的页。 */
-    suspend fun load(
-        before: Long?,
-        waitForIdle: Boolean = false,
-        canStart: () -> Boolean = { true },
-        canCommit: () -> Boolean = { true },
-        fetch: suspend (Long?) -> MessageSearch,
-    ): Boolean {
-        if (waitForIdle) {
-            gate.lock()
-        } else if (!gate.tryLock()) {
-            return false
-        }
-        try {
-            currentCoroutineContext().ensureActive()
-            if (!canStart()) return false
-            loading = true
-            failure = null
-            val page = fetch(before)
-            currentCoroutineContext().ensureActive()
-            if (!canCommit()) return false
-            val oldHead = rows.firstOrNull()
-            val newTail = page.messages.lastOrNull()
-            val hasOverlap = before == null && paged && page.nextBefore != null &&
-                oldHead != null && newTail != null && newTail.seq <= oldHead.seq
-            rows = when {
-                hasOverlap -> (page.messages + rows).distinctBy(ChatMessage::id)
-                before != null -> (rows + page.messages).distinctBy(ChatMessage::id)
-                else -> page.messages
-            }
-            if (!hasOverlap) nextBefore = page.nextBefore
-            paged = before != null || hasOverlap
-            loaded = true
-            return true
-        } catch (_: IOException) {
-            currentCoroutineContext().ensureActive()
-            if (!canCommit()) return false
-            failedBefore = before
-            failure = SearchFailure.Network
-            return false
-        } catch (_: SQLiteException) {
-            currentCoroutineContext().ensureActive()
-            if (!canCommit()) return false
-            failedBefore = before
-            failure = SearchFailure.Storage
-            return false
-        } finally {
-            loading = false
-            gate.unlock()
-        }
-    }
-}
-
 @Composable
 internal fun SearchPage(
     state: AppState,
@@ -245,54 +133,41 @@ internal fun SearchPage(
     val remote = result.remote
     val cached = result.cached
     val epoch = state.connection.httpEpoch
+    val connected = state.connected
     val cachedReady = !remoteSearch || cached.loaded || cached.failed
-    val remoteReady = !remoteSearch || !state.connected || remote.failed ||
-        (remote.loaded && result.remoteEpoch == epoch)
+    val remoteReady = !remoteSearch || !connected || remote.failed || result.remotePoint?.epoch == epoch
     val jobs = key(searchKey) { rememberCoroutineScope() }
     val list = key(searchKey) { rememberLazyListState() }
-    val refreshTarget = RemoteRefreshTarget(
-        query = searchKey,
-        enabled = remoteSearch,
-        connected = state.connected,
-        epoch = epoch,
-    )
-    val latestRefreshTarget by rememberUpdatedState(refreshTarget)
     val latestSearchKey by rememberUpdatedState(searchKey)
+    val latestConnection by rememberUpdatedState(connected to epoch)
     fun isCurrentSearch(): Boolean =
         model.isCurrentAccount(account) && latestSearchKey == searchKey && query.trim() == term
-    suspend fun fetch(position: Long?) {
+    fun isCurrentServer(): Boolean = isCurrentSearch() && latestConnection == (true to epoch)
+
+    if (remoteSearch) {
+        SideEffect { result.recordMessages(searchKey, folded, state.chat.messagesByConversation) }
+    }
+
+    suspend fun fetch(position: Long?, automatic: Boolean = false) {
+        val point = SearchRefreshPoint(epoch = epoch, messages = result.messageChanges)
         val loaded = remote.load(
             before = position,
-            canStart = ::isCurrentSearch,
-            canCommit = ::isCurrentSearch,
+            waitForIdle = automatic,
+            canStart = { isCurrentServer() && (!automatic || result.remotePoint != point) },
+            canCommit = ::isCurrentServer,
             fetch = { model.searchMessages(readScope, conversationId, term, it) },
         )
-        if (position == null && loaded && isCurrentSearch()) result.remoteEpoch = epoch
+        if (position == null && loaded) result.remotePoint = point
     }
-    suspend fun refreshHead(target: RemoteRefreshTarget) {
-        val valid = {
-            model.isCurrentAccount(target.query.scope.account) &&
-                latestRefreshTarget == target &&
-                query.trim() == target.query.text &&
-                result.remoteEpoch != target.epoch
-        }
-        val loaded = remote.load(
-            before = null,
-            waitForIdle = true,
-            canStart = valid,
-            canCommit = valid,
-            fetch = { model.searchMessages(readScope, conversationId, term, it) },
-        )
-        if (loaded && model.isCurrentAccount(target.query.scope.account) &&
-            latestRefreshTarget == target && query.trim() == target.query.text
-        ) {
-            result.remoteEpoch = target.epoch
-        }
-    }
-    LaunchedEffect(searchKey, remoteSearch, state.connected, epoch) {
-        if (remoteSearch && state.connected && result.remoteEpoch != epoch) {
-            delay(250)
-            refreshHead(refreshTarget)
+
+    LaunchedEffect(searchKey, remoteSearch, connected, epoch) {
+        if (remoteSearch && connected) {
+            snapshotFlow { result.messageChanges }.collect { messages ->
+                if (result.remotePoint != SearchRefreshPoint(epoch = epoch, messages = messages)) {
+                    delay(250)
+                    fetch(position = null, automatic = true)
+                }
+            }
         }
     }
     val friends = remember(index, term, conversationId) {
@@ -311,18 +186,26 @@ internal fun SearchPage(
         if (term.isEmpty() || conversationId != null) emptyList()
         else index.humanChats.values.filter { (it.active || !contactsOnly) && it.matchesName(term) }.sortedBy(HumanContact::displayName)
     }
-    suspend fun fetchCached(position: Long?) {
-        cached.load(
+    suspend fun fetchCached(position: Long?, automatic: Boolean = false) {
+        val point = result.messageChanges
+        val loaded = cached.load(
             before = position,
-            canStart = ::isCurrentSearch,
+            waitForIdle = automatic,
+            canStart = { isCurrentSearch() && (!automatic || result.cachedPoint != point) },
             canCommit = ::isCurrentSearch,
             fetch = { model.cachedSearchMessages(readScope, conversationId, term, it) },
         )
+        if (position == null && loaded) result.cachedPoint = point
     }
+
     LaunchedEffect(searchKey, remoteSearch) {
-        if (remoteSearch && !cached.loaded) {
-            delay(250)
-            fetchCached(null)
+        if (remoteSearch) {
+            snapshotFlow { result.messageChanges }.collect { messages ->
+                if (result.cachedPoint != messages) {
+                    delay(250)
+                    fetchCached(position = null, automatic = true)
+                }
+            }
         }
     }
     val visibleMatches = remember(cached.rows, remote.rows, index, term, state.connected) {
