@@ -959,7 +959,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     internal fun nickname(origin: ActionOrigin, value: String, saved: () -> Unit) =
         actions.submit(target = ActionTarget.Profile, origin = origin, completed = saved) { session ->
-            accounts.update(JSONObject().put("nickname", value.trim()), expected = session)
+            accounts.update(changes = ProfileEdit.nickname(value.trim()), expected = session)
         }
 
     internal fun avatar(origin: ActionOrigin, load: () -> String) =
@@ -971,7 +971,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: IOException) {
                 throw IllegalArgumentException("无法读取头像，请重新选择", error)
             }
-            accounts.update(JSONObject().put("avatar", image), expected = session)
+            accounts.update(changes = ProfileEdit.avatar(image), expected = session)
         }
 
     internal suspend fun findPerson(account: AccountScope, username: String): ContactLookup {
@@ -2117,7 +2117,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             if (timezone in ZoneId.getAvailableZoneIds() &&
                 accounts.local.cache(expected).profile?.timezone != timezone
             ) {
-                accounts.update(changes = JSONObject().put("timezone", timezone), expected = expected)
+                accounts.update(changes = ProfileEdit.timezone(timezone), expected = expected)
             }
         }
         refresh()

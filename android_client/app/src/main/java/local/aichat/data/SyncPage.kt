@@ -19,15 +19,7 @@ internal data class SyncPage(
     @SerialName("recent_unread") val recentUnread: List<RecoveredMessage> = emptyList(),
     @SerialName("base_settings") val baseSettings: BaseSettings? = null,
     @SerialName("character_avatars") val characterAvatars: Map<String, String> = emptyMap(),
-) {
-    companion object {
-        fun from(value: JSONObject): SyncPage = try {
-            wireJson.decodeFromString(value.toString())
-        } catch (error: SerializationException) {
-            throw IOException("同步响应格式不正确", error)
-        }
-    }
-}
+)
 
 /** 快照重建时用部署默认值填补未显式保存的设置。 */
 @Serializable

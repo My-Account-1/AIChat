@@ -129,34 +129,30 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
             val generation = networkGeneration.get()
             val alias = "aichat.device.${UUID.randomUUID()}"
             try {
-                val result =
-                    remote.request(
-                        address = address,
-                        path = "/v1/auth/login",
-                        method = "POST",
-                        body =
-                            JSONObject()
-                                .put("username", username.trim())
-                                .put("password", password)
-                                .put("device_id", local.deviceId)
-                                .put("server_id", server.id)
-                                .put("instance", server.instance)
-                                .put("public_key", DeviceKeys.create(alias)),
-                    )
-                if (result.getString("server_id") != server.id) {
+                val credentials = AccountLogin(
+                    username = username.trim(),
+                    password = password,
+                    deviceId = local.deviceId,
+                    serverId = server.id,
+                    instance = server.instance,
+                    publicKey = DeviceKeys.create(alias),
+                )
+                val result = remote.http.request(address = address, api = AccountHttp::class.java) {
+                    login(credentials)
+                }
+                if (result.serverId != server.id) {
                     throw SessionChanged("服务器身份已变化，请重新连接")
                 }
-                val account = result.getJSONObject("account")
                 val signedIn = Session(
                     serverId = server.id,
-                    accountId = account.getString("id"),
+                    accountId = result.account.id,
                     address = address,
-                    id = result.getString("session_id"),
+                    id = result.sessionId,
                     keyAlias = alias,
                 )
                 synchronized(this) {
                     checkSelection(attempt)
-                    val previous = local.saveSession(session = signedIn, profile = account)
+                    val previous = local.saveSession(session = signedIn, profile = result.account)
                     session = signedIn
                     verified = Verified(signedIn, generation, server)
                     ownership = SessionOwnership.TakenOver
@@ -245,8 +241,9 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
     suspend fun pullEvents(current: Session = current()) = eventsLock.withLock {
         var cursor = local.cursor(current)
         suspend fun snapshot(recoverUnread: Boolean): Long {
-            val path = if (recoverUnread) "/v1/snapshot?recover_unread=true" else "/v1/snapshot"
-            val page = SyncPage.from(command(session = current, path = path, method = "GET"))
+            val page = command(session = current, api = AccountHttp::class.java) { proof ->
+                snapshot(proof = proof, recoverUnread = recoverUnread.takeIf { it })
+            }
             applyPage(current, page, replace = true)
             return page.cursor
         }
@@ -255,11 +252,9 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         }
         while (true) {
             val page = try {
-                SyncPage.from(command(
-                    session = current,
-                    path = "/v1/sync?after=$cursor",
-                    method = "GET",
-                ))
+                command(session = current, api = AccountHttp::class.java) { proof ->
+                    sync(proof = proof, after = cursor)
+                }
             } catch (error: ApiException) {
                 if (error.code != "snapshot_required") throw error
                 cursor = snapshot(recoverUnread = true)
@@ -309,6 +304,18 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         apply = apply,
     )
 
+    /** 类型化回执沿用发起请求时的投影基线。 */
+    internal suspend fun <Api : Any, T : Any> projectionCommand(
+        scope: ProjectionScope,
+        api: Class<Api>,
+        request: suspend Api.(SignedHttpRequest) -> Response<T>,
+        apply: (T) -> Unit,
+    ): T = projectionResponse(
+        scope = scope,
+        request = { server -> requestWithProof(scope.session, server, api, request) },
+        apply = apply,
+    )
+
     /** JSON 与文件请求共用数据基线，过期响应的成功与失败均由当前投影裁决。 */
     internal suspend fun <T> projectionResponse(
         scope: ProjectionScope,
@@ -355,8 +362,16 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         }
     }
 
-    internal suspend fun update(changes: JSONObject, expected: Session = current()) =
-        writeConfirmed(path = "/v1/me", method = "PATCH", kind = SyncKind.Profile, body = changes, expected = expected)
+    internal suspend fun update(changes: ProfileEdit, expected: Session = current()): Profile {
+        val result = projectionCommand(
+            scope = projectionScope(expected),
+            api = AccountHttp::class.java,
+            request = { proof -> editProfile(proof = proof, changes = changes) },
+            apply = { profile -> local.saveProfile(expected, profile) },
+        )
+        pullAfterWrite(expected)
+        return result
+    }
 
     /** 设置保存优先应用服务器确认值，再独立补收其他受影响的投影。 */
     internal suspend fun writeConfirmed(
@@ -428,8 +443,15 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
         api: Class<Api>,
         request: suspend Api.(SignedHttpRequest) -> Response<T>,
     ): T = authenticated(session) { server ->
-        remote.http.request(address = session.address, api = api) {
-            request(SignedHttpRequest(session = session, server = server))
-        }
+        requestWithProof(session, server, api, request)
+    }
+
+    private suspend fun <Api : Any, T : Any> requestWithProof(
+        session: Session,
+        server: ServerIdentity,
+        api: Class<Api>,
+        request: suspend Api.(SignedHttpRequest) -> Response<T>,
+    ): T = remote.http.request(address = session.address, api = api) {
+        request(SignedHttpRequest(session = session, server = server))
     }
 }

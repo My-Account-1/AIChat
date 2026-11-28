@@ -11,6 +11,7 @@ import java.io.Closeable
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.Callable
+import kotlinx.serialization.SerializationException
 import org.json.JSONObject
 
 /** 本机登录状态未保存时保留原会话，由上层提示重试。 */
@@ -115,9 +116,9 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") : Closeab
     }
 
     /** 登录凭据、所选账号和登录回执中的资料一起写入，返回被替换的会话。 */
-    internal fun saveSession(session: Session, profile: JSONObject): Session? = persistConnection {
+    internal fun saveSession(session: Session, profile: Profile): Session? = persistConnection {
         val previous = findSession(serverId = session.serverId, accountId = session.accountId)
-        saveConfirmedProjection(session, SyncKind.Profile, profile, replace = true)
+        saveProfile(session, profile, replace = true)
         save(
             StoredSession(
                 serverId = session.serverId,
@@ -184,7 +185,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") : Closeab
             .use {
                 if (!it.moveToFirst()) return CachedAccount(null, 0, null)
                 return CachedAccount(
-                    profile = it.getString(0)?.let { value -> Profile.from(JSONObject(value)) },
+                    profile = it.getString(0)?.let { value -> wireJson.decodeFromString<Profile>(value) },
                     catalog = it.getString(1)?.let(::JSONObject),
                     cursor = it.getLong(2),
                 )
@@ -216,7 +217,30 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") : Closeab
         )
     }
 
-    /** 回执与同步都按同一资料版本更新，增量游标由整页同步维护。 */
+    /** 登录、资料回执及同步页共用同一个账号资料投影。 */
+    internal fun saveProfile(session: Session, profile: Profile, replace: Boolean = false) {
+        val account = arrayOf(session.serverId, session.accountId)
+        if (!replace) {
+            val current = readableDatabase.query(
+                "SELECT profile FROM accounts WHERE server_id = ? AND account_id = ?",
+                account,
+            ).use { row ->
+                if (row.moveToFirst()) row.getString(0)?.let { wireJson.decodeFromString<Profile>(it) }
+                else null
+            }
+            if (current != null && skipsProjection(profile.projectionSeq, current.projectionSeq) { profile == current }) return
+        }
+        ensureAccount(session)
+        writableDatabase.update(
+            "accounts",
+            SQLiteDatabase.CONFLICT_NONE,
+            ContentValues().apply { put("profile", wireJson.encodeToString(Profile.serializer(), profile)) },
+            "server_id = ? AND account_id = ?",
+            account,
+        )
+    }
+
+    /** 实体回执和同步共用资料版本，增量游标由整页同步维护。 */
     internal fun saveConfirmedProjection(
         session: Session,
         kind: SyncKind,
@@ -233,33 +257,17 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") : Closeab
         replace: Boolean,
     ) {
         val id = value.getString("id")
-        val isProfile = kind == SyncKind.Profile
-        val account = arrayOf(session.serverId, session.accountId)
-        val current = if (isProfile) {
-            readableDatabase.query(
-                "SELECT profile FROM accounts WHERE server_id = ? AND account_id = ?", account,
-            ).use { row -> if (row.moveToFirst()) row.getString(0)?.let(::JSONObject) else null }
-        } else {
-            entity(session, kind.entity, id)
-        }
+        val current = entity(session, kind.entity, id)
         if (!replace && current != null) {
             val version = value.getLong("projection_seq")
             val previous = current.optLong("projection_seq")
-            if (version < previous || (version == previous && (version > 0 || current.toString() == value.toString()))) return
+            if (skipsProjection(version, previous) { current.toString() == value.toString() }) return
         }
-        if (isProfile) {
-            ensureAccount(session)
-            writableDatabase.update(
-                "accounts",
-                SQLiteDatabase.CONFLICT_NONE,
-                ContentValues().apply { put("profile", value.toString()) },
-                "server_id = ? AND account_id = ?",
-                account,
-            )
-        } else {
-            saveEntity(session, kind.entity, id, value)
-        }
+        saveEntity(session, kind.entity, id, value)
     }
+
+    private inline fun skipsProjection(version: Long, previous: Long, unchanged: () -> Boolean): Boolean =
+        version < previous || version == previous && (version > 0 || unchanged())
 
     private fun ensureAccount(session: Session) {
         writableDatabase.execSQL(
@@ -402,6 +410,14 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") : Closeab
                 val kind = event.kind
                 when {
                     kind.entity == "moment" -> momentFeed.applyEvent(session, event)
+                    kind == SyncKind.Profile -> {
+                        val profile = try {
+                            wireJson.decodeFromJsonElement(Profile.serializer(), event.payload)
+                        } catch (error: SerializationException) {
+                            throw IOException("同步响应格式不正确", error)
+                        }
+                        saveProfile(session, profile, replace = rewind)
+                    }
                     "projection_seq" in event.payload -> saveConfirmedProjection(
                         session = session,
                         kind = kind,
