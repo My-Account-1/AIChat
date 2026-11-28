@@ -7,7 +7,15 @@ import android.database.sqlite.SQLiteTableLockedException
 import android.net.Uri
 import java.io.IOException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 import org.json.JSONObject
+import retrofit2.Response
+import retrofit2.http.GET
+import retrofit2.http.Path
+import retrofit2.http.Query
+import retrofit2.http.Tag
 
 data class MessageWindow(
     val messages: List<ChatMessage>,
@@ -26,15 +34,6 @@ data class MessageWindow(
         if (towardNewer) page.copy(
             messages = mergeMessageRows(messages, page.messages), older = older, confirmed = confirmed,
         ) else copy(messages = mergeMessageRows(page.messages, messages), older = page.older)
-
-    companion object {
-        fun from(value: JSONObject) = MessageWindow(
-            messages = value.historyMessages(),
-            older = value.getBoolean("has_older"),
-            newer = value.getBoolean("has_newer"),
-            latestSeq = value.getLong("latest_seq"),
-        )
-    }
 }
 
 data class MessageSearch(val messages: List<ChatMessage>, val nextBefore: Long?)
@@ -59,6 +58,52 @@ private fun JSONObject.historyMessages(): List<ChatMessage> {
     val rows = getJSONArray("messages")
     return (0 until rows.length()).map { ChatMessage.from(rows.getJSONObject(it)) }
 }
+
+/** 历史、搜索与现有同步缓存沿用同一份消息正文，直到同步和缓存共用新的消息类型。 */
+private inline fun <reified T> T.legacyMessagePage() = JSONObject(wireJson.encodeToString(this))
+
+internal interface ConversationReadHttp {
+    @GET("v1/conversations/{conversationId}/messages")
+    suspend fun history(
+        @Tag proof: SignedHttpRequest,
+        @Path("conversationId") conversationId: String,
+        @Query("limit") limit: Int,
+        @Query("before") before: Long?,
+        @Query("after") after: Long?,
+        @Query("anchor_id") anchor: String?,
+    ): Response<ConversationHistoryPage>
+
+    @GET("v1/conversations/search")
+    suspend fun searchVisible(
+        @Tag proof: SignedHttpRequest,
+        @Query("query") query: String,
+        @Query("before") before: Long?,
+    ): Response<ConversationSearchPage>
+
+    @GET("v1/conversations/{conversationId}/messages/search")
+    suspend fun searchConversation(
+        @Tag proof: SignedHttpRequest,
+        @Path("conversationId") conversationId: String,
+        @Query("query") query: String,
+        @Query("before") before: Long?,
+    ): Response<ConversationSearchPage>
+}
+
+/** 服务端给出历史窗口及其两侧和最新消息的位置。 */
+@Serializable
+internal data class ConversationHistoryPage(
+    val messages: List<JsonObject>,
+    @SerialName("has_older") val older: Boolean,
+    @SerialName("has_newer") val newer: Boolean,
+    @SerialName("latest_seq") val latestSeq: Long,
+)
+
+/** 两种搜索范围使用同一种向前翻页位置。 */
+@Serializable
+internal data class ConversationSearchPage(
+    val messages: List<JsonObject>,
+    @SerialName("next_before") val nextBefore: Long? = null,
+)
 
 /** 按会话授权读取带游标的历史窗口和搜索结果。 */
 internal class ChatHistory(
@@ -181,17 +226,32 @@ internal class ChatHistory(
     suspend fun history(
         scope: HistoryReadScope, id: String, before: Long?, after: Long?, anchor: String?,
     ): MessageWindow {
+        val newerThan = after.takeIf { before == null }
+        val anchorId = anchor.takeIf { before == null && after == null }
         val position = when {
             before != null -> "&before=$before"
-            after != null -> "&after=$after"
-            anchor != null -> "&anchor_id=${Uri.encode(anchor)}"
-            else -> ""
+            newerThan != null -> "&after=$newerThan"
+            anchorId != null -> "&anchor_id=${Uri.encode(anchorId)}"
+            else -> "head"
         }
         val session = read(scope, id) { it }
-        val value = accounts.command(
-            session = session, path = "/v1/conversations/$id/messages?limit=40$position", method = "GET",
+        val page = accounts.command(session = session, api = ConversationReadHttp::class.java) { proof ->
+            history(
+                proof = proof,
+                conversationId = id,
+                limit = 40,
+                before = before,
+                after = newerThan,
+                anchor = anchorId,
+            )
+        }
+        val cached = page.legacyMessagePage()
+        val result = MessageWindow(
+            messages = cached.historyMessages(),
+            older = page.older,
+            newer = page.newer,
+            latestSeq = page.latestSeq,
         )
-        val result = MessageWindow.from(value)
         val range = scope.ranges.getValue(id)
         if (!range.allows(result.latestSeq) || result.messages.any { !range.allows(it.seq) }) throw HistoryChanged()
         var verified = false
@@ -203,8 +263,8 @@ internal class ChatHistory(
                     local.messages.saveWindow(
                         session = session,
                         conversation = id,
-                        requestKey = position.ifEmpty { "head" },
-                        value = value,
+                        requestKey = position,
+                        value = cached,
                     )
                 }
             }
@@ -215,15 +275,16 @@ internal class ChatHistory(
     }
 
     suspend fun search(scope: HistoryReadScope, id: String?, query: String, before: Long?): MessageSearch {
-        val position = before?.let { "&before=$it" }.orEmpty()
-        val path = if (id == null) "/v1/conversations/search" else "/v1/conversations/$id/messages/search"
-        val value = accounts.command(
-            session = read(scope, id) { it }, path = "$path?query=${Uri.encode(query)}$position", method = "GET",
-        )
+        val session = read(scope, id) { it }
+        val page = accounts.command(session = session, api = ConversationReadHttp::class.java) { proof ->
+            if (id == null) searchVisible(proof = proof, query = query, before = before)
+            else searchConversation(proof = proof, conversationId = id, query = query, before = before)
+        }
         return read(scope, id) {
             MessageSearch(
-                messages = value.historyMessages().filter { scope.ranges[it.conversationId]?.allows(it.seq) == true },
-                nextBefore = if (value.isNull("next_before")) null else value.getLong("next_before"),
+                messages = page.legacyMessagePage().historyMessages()
+                    .filter { scope.ranges[it.conversationId]?.allows(it.seq) == true },
+                nextBefore = page.nextBefore,
             )
         }
     }
