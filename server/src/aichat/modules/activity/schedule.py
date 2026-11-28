@@ -23,19 +23,28 @@ from aichat.storage.tables import (
     OPEN_REPLY_STATES, RUNNING_REPLY_STATES, Account, Appointment, Conversation, Message, ReplyRound, ReplyTask, Role,
 )
 
+ACTIVE_WAKES = ('scheduled', 'waiting')
+
 
 def cancel_wakes(
-    *, session: Session, conversation_id: str, role_id: str | None = None, group_default: bool = False,
+    *,
+    session: Session,
+    conversation_id: str,
+    role_id: str | None = None,
+    group_default: bool = False,
+    keep_wait: bool = False,
 ) -> None:
     """输入或关系变化可替代相关的预约。"""
     change = update(Appointment).where(
         Appointment.conversation_id == conversation_id,
-        Appointment.status.in_(('scheduled', 'waiting')),
+        Appointment.status.in_(ACTIVE_WAKES),
     )
     if group_default:
         change = change.where(Appointment.role_id.is_(None))
     elif role_id is not None:
         change = change.where(Appointment.role_id == role_id)
+    if keep_wait:
+        change = change.where(Appointment.decision['kind'].as_string() != 'wait')
     session.execute(statement = change.values(status = 'cancelled'))
 
 
@@ -140,7 +149,15 @@ class ActivitySchedule:
         if role_id is not None:
             queued = queued.where(ReplyTask.role_id == role_id)
         if not enabled:
-            cancel_wakes(session = session, conversation_id = group_id, role_id = role_id)
+            cancel_wakes(session = session, conversation_id = group_id, role_id = role_id, keep_wait = True)
+            timeouts = update(Appointment).where(
+                Appointment.conversation_id == group_id,
+                Appointment.status == 'scheduled',
+                Appointment.decision['kind'].as_string() == 'wait',
+            )
+            if role_id is not None:
+                timeouts = timeouts.where(Appointment.role_id == role_id)
+            session.execute(statement = timeouts.values(status = 'waiting', due_at = None, deferred_until = 0))
         now = time.time()
         for task in session.scalars(statement = queued):
             task.claim_after = now + self.spread(key = task.id) if enabled else 0
@@ -319,7 +336,7 @@ class ActivitySchedule:
         )
         positions = select(Appointment.id).where(
             Appointment.conversation_id == Conversation.id,
-            Appointment.status.in_(('scheduled', 'waiting')),
+            Appointment.status.in_(ACTIVE_WAKES),
         )
         pending_user = select(Message.id).where(
             Message.conversation_id == Conversation.id,
@@ -514,6 +531,8 @@ class ActivitySchedule:
             direct = session.scalar(statement = pending_messages(conversation_id = task.conversation_id).limit(1)) is not None
         if task.manual_retry or direct or (inputs and user is not None and now - user.received_at <= self.participation_seconds):
             task.claim_after = 0
+            if direct or inputs:
+                self._claim_input_wait(session = session, task = task)
             if wake and wake.status == 'scheduled':
                 wake.status = 'cancelled'
             task.wake_id = None
@@ -601,9 +620,37 @@ class ActivitySchedule:
             task.wake_id = None
         task.autonomous = True if task.autonomous is None else task.autonomous
         task.claim_after = 0
+        if inputs and self._claim_input_wait(session = session, task = task):
+            if wake and wake.status == 'scheduled':
+                wake.status = 'cancelled'
+            return True
         if task.wake_id is not None:
-            task.trigger = self._trigger(wake = wake)
+            if kind == 'wait':
+                self._use_wait(task = task, wake = wake, by_input = False)
+            else:
+                task.trigger = self._trigger(wake = wake)
         return True
+
+    def _claim_input_wait(self, *, session: Session, task: ReplyTask) -> bool:
+        """真实输入和超时通过同一个预约交接意图。"""
+        if task.config_snapshot is not None or task.manual_retry:
+            return False
+        wake = session.scalar(statement = select(Appointment).where(
+            Appointment.conversation_id == task.conversation_id,
+            Appointment.role_id == task.role_id,
+            Appointment.status.in_(ACTIVE_WAKES),
+            Appointment.decision['kind'].as_string() == 'wait',
+        ))
+        if wake is None:
+            return False
+        self._use_wait(task = task, wake = wake, by_input = True)
+        return True
+
+    def _use_wait(self, *, task: ReplyTask, wake: Appointment, by_input: bool) -> None:
+        """执行资格取得后，将一次性等待交给已领取的任务。"""
+        task.trigger = self._trigger(wake = wake) | {'by_input': by_input}
+        task.wake_id = None
+        wake.status = 'used'
 
     @staticmethod
     def _trigger(*, wake: Appointment) -> dict:
@@ -631,6 +678,7 @@ class ActivitySchedule:
             'kind': trigger['kind'],
             'intent': trigger['intent'] if trigger['intent_revision'] == memory_revision else '',
             'intent_revision': trigger['intent_revision'],
+            'by_input': trigger.get('by_input', False),
             'followup': task.config_snapshot['role'].get('unanswered_followup', False),
         }
 
@@ -691,24 +739,27 @@ class ActivitySchedule:
         if decision is None or pending:
             return
         scene = task.scene
+        kind = decision['kind']
+        delay = decision.get('delay_seconds')
         cancel_wakes(session = session, conversation_id = task.conversation_id, role_id = task.role_id)
         if scene == 'group':
             room = session.get(entity = GroupRoom, ident = task.conversation_id)
             member = session.get(entity = GroupMember, ident = (room.id, task.role_id))
             if not (room.allow_autonomy and member.allow_autonomy):
-                return
-        kind = decision['kind']
-        if scene == 'private' and not (kind == 'wait' and decision.get('delay_seconds') is None):
+                if kind != 'wait':
+                    return
+                delay = None
+        if scene == 'private' and not (kind == 'wait' and delay is None):
             role = session.get(entity = Role, ident = task.role_id)
             unanswered = self._unanswered(session = session, conversation_id = task.conversation_id)
             setting = 'unanswered_followup' if unanswered and kind in ('continue', 'wait') else 'proactive_private'
             if not role.config.get(setting):
                 return
-        when = now + decision['delay_seconds'] if kind != 'end' and decision.get('delay_seconds') else None
+        when = now + delay if kind != 'end' and delay is not None else None
         if scene == 'private' and kind == 'end':
             when = now + self.interval(scene = scene, unanswered = unanswered)
             decision = {'kind': 'private_default'}
-        if scene == 'private' or when is not None:
+        if scene == 'private' or when is not None or kind == 'wait':
             self._new_wake(
                 session = session, conversation_id = task.conversation_id, account_id = task.account_id,
                 role_id = task.role_id, source_task = task.id, decision = decision, when = when,

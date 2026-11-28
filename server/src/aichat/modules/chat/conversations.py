@@ -391,6 +391,7 @@ class ChatStore:
             cancel_wakes(
                 session = session, conversation_id = conversation_id,
                 group_default = conversation.kind == ConversationKind.GROUP,
+                keep_wait = conversation.kind == ConversationKind.PRIVATE,
             )
             if conversation.kind == ConversationKind.PRIVATE:
                 conversation.failed_task_id = None

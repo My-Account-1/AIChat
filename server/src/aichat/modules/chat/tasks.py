@@ -122,11 +122,17 @@ class ReplyStore:
         ).correlate(ReplyTask).exists()
         unfrozen_moment_input = and_(ReplyTask.config_snapshot.is_(None), moment_input)
         direct_moment_input = and_(ReplyTask.autonomous.is_not(True), moment_input)
-        continuation = select(Appointment.id).where(
+        scheduled_continuation = select(Appointment.id).where(
             Appointment.id == ReplyTask.wake_id,
             Appointment.status == 'scheduled',
             Appointment.decision['kind'].as_string().in_(('continue', 'wait')),
         ).correlate(ReplyTask).exists()
+        resumed_timeout = and_(
+            ReplyTask.config_snapshot.is_not(None),
+            ReplyTask.manual_retry.is_(False),
+            ReplyTask.trigger['kind'].as_string() == 'wait',
+            ReplyTask.trigger['by_input'].as_boolean().is_(False),
+        )
         with self.database.session() as session:
             return list(
                 session.scalars(
@@ -150,7 +156,7 @@ class ReplyStore:
                     .order_by(
                         case(
                             (or_(private_input, priority == USER_DIRECT, direct_moment_input), USER_DIRECT),
-                            (continuation, CONTINUATION),
+                            (or_(scheduled_continuation, resumed_timeout), CONTINUATION),
                             else_ = func.coalesce(priority, DEFAULT_ACTIVITY),
                         ),
                         ReplyTask.created_at,
