@@ -9,8 +9,6 @@ import android.database.sqlite.SQLiteOpenHelper
 import java.io.IOException
 import java.util.UUID
 import java.util.WeakHashMap
-import kotlin.coroutines.CoroutineContext
-import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 
 private const val SchemaVersion = 1
@@ -39,6 +37,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
     internal val chatSubmissions = ChatSubmissionStore(database = this)
     internal val momentEditor = MomentEditorStore(store = this)
     internal val momentFeed = MomentFeedStore(store = this)
+    internal val messages = LocalMessageStore(store = this)
 
     val deviceId: String =
         preferences.getString("device", null)
@@ -67,13 +66,13 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         db.execSQL(
             """CREATE TABLE entities(revision INTEGER PRIMARY KEY AUTOINCREMENT,
                server_id TEXT, account_id TEXT, kind TEXT, id TEXT, payload TEXT,
-               conversation_id TEXT, message_seq INTEGER,
+               conversation_id TEXT, message_seq INTEGER, in_timeline INTEGER NOT NULL DEFAULT 0,
                UNIQUE(server_id, account_id, kind, id))"""
         )
         db.execSQL(
             "CREATE INDEX entity_revisions ON entities(server_id, account_id, revision)"
         )
-        db.execSQL("CREATE INDEX recent_messages ON entities(server_id, account_id, conversation_id, message_seq DESC)")
+        messages.createTables(db)
         chatSubmissions.createTables(db)
         momentFeed.createTable(db)
         db.execSQL(
@@ -95,9 +94,13 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
     override fun onOpen(db: SQLiteDatabase) {
         super.onOpen(db)
         val current = db.rawQuery(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'moment_comments'",
+            """SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+               AND name IN ('moment_comments', 'chat_history_items')""",
             null,
-        ).use { it.moveToFirst() }
+        ).use { row ->
+            row.moveToFirst()
+            row.getInt(0) == 2
+        }
         if (!current) throw LocalSchemaMismatch("请清除应用数据后重新登录")
     }
 
@@ -347,10 +350,6 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                 put("kind", kind)
                 put("id", id)
                 put("payload", value?.toString())
-                if (kind == "message" && value != null) {
-                    put("conversation_id", value.getString("conversation_id"))
-                    put("message_seq", value.getLong("seq"))
-                }
             },
             SQLiteDatabase.CONFLICT_REPLACE,
         )
@@ -361,18 +360,6 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             "SELECT payload FROM entities WHERE server_id = ? AND account_id = ? AND kind = ? AND id = ?",
             arrayOf(session.serverId, session.accountId, kind, id),
         ).use { row -> if (row.moveToFirst()) row.getString(0)?.let(::JSONObject) else null }
-
-    internal fun historyWindows(session: Session, conversationId: String?): List<Pair<String, JSONObject>> {
-        val scope = if (conversationId == null) "" else " AND id = ?"
-        val arguments = listOfNotNull(session.serverId, session.accountId, conversationId).toTypedArray()
-        return readableDatabase.rawQuery(
-            """SELECT id, payload FROM entities WHERE server_id = ? AND account_id = ?
-               AND kind = 'chat_window'$scope""",
-            arguments,
-        ).use { rows ->
-            buildList { while (rows.moveToNext()) add(rows.getString(0) to JSONObject(rows.getString(1))) }
-        }
-    }
 
     /** 写入回执可能先于较旧的同步页到达，采用服务端较新的投影。 */
     internal fun saveRevisionedEntity(session: Session, kind: String, value: JSONObject) {
@@ -401,7 +388,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             .rawQuery(
                 """SELECT kind, id, payload FROM entities
                    WHERE server_id = ? AND account_id = ? AND revision > ? AND revision <= ?
-                     AND kind NOT IN ('message', 'chat_window', 'shared_avatar') ORDER BY revision""",
+                     AND kind NOT IN ('message', 'shared_avatar') ORDER BY revision""",
                 arrayOf(session.serverId, session.accountId, after.toString(), through.toString()),
             )
             .use {
@@ -424,66 +411,14 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         row.getLong(0)
     }
 
-    internal fun changedTimelines(session: Session, after: Long, through: Long): List<String> = readableDatabase.rawQuery(
-        """SELECT DISTINCT conversation_id FROM entities
-           WHERE server_id = ? AND account_id = ? AND kind = 'message' AND revision > ? AND revision <= ?""",
-        arrayOf(session.serverId, session.accountId, after.toString(), through.toString()),
-    ).use { rows -> buildList { while (rows.moveToNext()) add(rows.getString(0)) } }
-
-    internal fun recentMessages(
-        session: Session, conversation: String, cutoff: Long? = null, limit: Int = 40,
-    ): List<ChatMessage> = timelineRows(session, conversation, cutoff, limit).map(ChatMessage::from)
-
-    internal fun timelineRows(
-        session: Session, conversation: String, cutoff: Long?, limit: Int,
-    ): List<JSONObject> = readableDatabase.rawQuery(
-        """SELECT payload FROM entities WHERE server_id = ? AND account_id = ? AND conversation_id = ?
-           AND message_seq <= ?
-           ORDER BY message_seq DESC LIMIT ?""",
-        arrayOf(session.serverId, session.accountId, conversation, (cutoff ?: Long.MAX_VALUE).toString(), limit.toString()),
-    ).use { rows ->
-        buildList { while (rows.moveToNext()) add(JSONObject(rows.getString(0))) }.asReversed()
-    }
-
-    /** 批量扫描当前分区，以会话截止位过滤后再解码消息。 */
-    internal fun searchTimeline(
-        session: Session,
-        conversationId: String?,
-        scopes: Map<String, HistoryAccess>,
-        term: String,
-        before: Long,
-        limit: Int,
-        context: CoroutineContext,
-    ): List<ChatMessage> {
-        val scope = if (conversationId == null) "" else " AND conversation_id = ?"
-        val arguments = listOfNotNull(session.serverId, session.accountId, before.toString(), conversationId).toTypedArray()
-        return readableDatabase.rawQuery(
-            """SELECT conversation_id, message_seq, payload FROM entities
-               WHERE server_id = ? AND account_id = ? AND kind = 'message' AND message_seq < ?$scope
-               ORDER BY message_seq DESC""",
-            arguments,
-        ).use { rows ->
-            buildList {
-                while (size < limit && rows.moveToNext()) {
-                    context.ensureActive()
-                    if (scopes[rows.getString(0)]?.allows(rows.getLong(1)) == true) {
-                        val payload = rows.getString(2)
-                        if (cachedTextMatches(payload, term)) add(ChatMessage.from(JSONObject(payload)))
-                    }
-                }
-            }
-        }
-    }
-
     /** 发送应答已持久化，后续增量可以独立推进游标。 */
     internal fun confirmSent(session: Session, message: JSONObject) {
         val db = writableDatabase
         db.beginTransaction()
         try {
-            val id = message.getString("id")
-            if (entity(session, "message", id) == null) saveEntity(session, "message", id, message)
-            chatSubmissions.removeDelivered(session, id)
-            trimTimeline(session, message.getString("conversation_id"))
+            messages.confirmSent(session, message)
+            chatSubmissions.removeDelivered(session, message.getString("id"))
+            messages.trimTimeline(session, message.getString("conversation_id"))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -505,17 +440,6 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         saveEntity(session, "conversation", id, current)
     }
 
-    private fun trimTimeline(session: Session, conversationId: String) {
-        writableDatabase.execSQL(
-            """DELETE FROM entities WHERE server_id = ? AND account_id = ?
-               AND kind = 'message' AND conversation_id = ? AND message_seq < (
-                 SELECT message_seq FROM entities WHERE server_id = ? AND account_id = ?
-                   AND kind = 'message' AND conversation_id = ? ORDER BY message_seq DESC LIMIT 1 OFFSET 159
-               )""",
-            arrayOf(session.serverId, session.accountId, conversationId, session.serverId, session.accountId, conversationId),
-        )
-    }
-
     /** 返回本次快照是否建立了回退后的新数据基线。 */
     internal fun applyPage(session: Session, page: SyncPage, replace: Boolean = false): Boolean {
         val db = writableDatabase
@@ -526,14 +450,17 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             val rewind = replace && page.cursor < cursor(session)
             if (replace) {
                 momentFeed.reset(session)
-                val retained = if (rewind) "" else " AND kind NOT IN ('message', 'chat_window')"
+                val retained = if (rewind) "" else " AND kind != 'message'"
                 db.delete(
                     "entities",
                     "server_id = ? AND account_id = ?$retained",
                     account,
                 )
                 db.execSQL("UPDATE accounts SET snapshot = snapshot + 1 WHERE server_id = ? AND account_id = ?", account)
-                if (rewind) chatSubmissions.restageUploads(session)
+                if (rewind) {
+                    messages.clearWindows(session)
+                    chatSubmissions.restageUploads(session)
+                }
                 page.baseSettings?.let {
                     saveConfirmedProjection(session, SyncKind.Defaults, JSONObject(it.defaults.toString()))
                     saveConfirmedProjection(session, SyncKind.ActivityLimits, JSONObject(it.activityLimits.toString()))
@@ -567,10 +494,8 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                         val message = JSONObject(event.payload.toString())
                         if (message.has("delivery_membership_id")) {
                             message.put("sync_snapshot", timelineEpoch)
-                        } else {
-                            preserveDelivery(session, event.id, message)
                         }
-                        saveEntity(session, kind.entity, event.id, message)
+                        messages.applySynced(session, message)
                         chatSubmissions.removeDelivered(session, event.id)
                         timelines.add(message.getString("conversation_id"))
                     }
@@ -584,25 +509,14 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                     }
                 }
             }
-            if (replace) {
-                db.execSQL(
-                    """DELETE FROM entities WHERE server_id = ? AND account_id = ?
-                       AND kind IN ('message', 'chat_window')
-                       AND CASE WHEN kind = 'message' THEN conversation_id ELSE id END NOT IN (
-                           SELECT id FROM entities WHERE server_id = ? AND account_id = ?
-                           AND kind = 'conversation' AND payload IS NOT NULL
-                       )""",
-                    account + account,
-                )
-            }
+            if (replace) messages.retainVisible(session)
             for (recent in page.recentUnread) {
                 val message = recent.payload()
-                preserveDelivery(session, recent.id, message)
-                saveEntity(session, "message", recent.id, message)
+                messages.applySynced(session, message)
                 chatSubmissions.removeDelivered(session, recent.id)
                 timelines.add(recent.conversationId)
             }
-            for (conversationId in timelines) trimTimeline(session, conversationId)
+            for (conversationId in timelines) messages.trimTimeline(session, conversationId)
             db.update(
                 "accounts",
                 ContentValues().apply {
@@ -615,14 +529,6 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             return rewind
         } finally {
             db.endTransaction()
-        }
-    }
-
-    private fun preserveDelivery(session: Session, id: String, payload: JSONObject) {
-        val existing = entity(session, "message", id) ?: return
-        if (existing.has("sync_snapshot") && existing.has("delivery_membership_id")) {
-            payload.put("sync_snapshot", existing.getLong("sync_snapshot"))
-            payload.put("delivery_membership_id", existing.get("delivery_membership_id"))
         }
     }
 }

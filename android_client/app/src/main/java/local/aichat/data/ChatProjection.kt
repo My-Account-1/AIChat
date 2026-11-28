@@ -30,8 +30,10 @@ internal class ChatProjection(private val store: LocalStore) {
         val changes = store.changes(session, after = revision, through = through)
         val byKind = changes.groupBy { it.kind }
         fun delta(kind: String) = byKind[kind].orEmpty()
-        val timelines = store.changedTimelines(session, after = revision, through = through)
-        val changedTimelines = timelines.associateWith { store.recentMessages(session, it) }
+        val timelines = store.messages.changedTimelines(session, after = revision, through = through)
+        val changedTimelines = timelines.associateWith { id ->
+            store.messages.recentRows(session, id, cutoff = null, limit = 40).map(ChatMessage::from)
+        }
         val previousOutbox = chat.outbox.mapTo(hashSetOf(), ChatMessage::id)
         val recentDeliveries = chat.recentDeliveries.toMutableMap()
         for ((id, rows) in changedTimelines) {
