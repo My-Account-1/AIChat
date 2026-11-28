@@ -31,6 +31,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import local.aichat.app.ActionOrigin
 import local.aichat.app.ActionTarget
 import local.aichat.app.AppState
@@ -47,6 +48,7 @@ import java.util.UUID
 import local.aichat.data.AccountScope
 import org.json.JSONObject
 
+@Serializable
 internal enum class CharacterEditKind(val preset: Boolean) {
     NewRole(false),
     EditRole(false),

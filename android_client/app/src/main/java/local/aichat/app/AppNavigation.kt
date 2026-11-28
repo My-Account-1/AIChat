@@ -1,18 +1,28 @@
 package local.aichat.app
 
-import androidx.activity.compose.BackHandler
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.saveable.rememberSerializable
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
+import androidx.navigation3.runtime.NavBackStack
+import androidx.navigation3.runtime.NavEntry
+import androidx.navigation3.runtime.NavKey
+import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
+import androidx.navigation3.runtime.serialization.NavBackStackSerializer
+import androidx.navigation3.ui.NavDisplay
 import java.io.File
-import java.io.Serializable
 import java.util.UUID
+import kotlinx.serialization.Serializable
 import local.aichat.feature.HomePage
 import local.aichat.feature.ChatSearchState
 import local.aichat.feature.SearchPage
@@ -36,47 +46,89 @@ import local.aichat.platform.MessageDestination
 import local.aichat.ui.ChatTheme
 import org.json.JSONObject
 
-private sealed interface Page : Serializable {
+@Serializable
+private sealed interface Page {
+    @Serializable
     data object Home : Page
+    @Serializable
     data object Server : Page
+    @Serializable
     data object Profile : Page
+    @Serializable
     data object Nickname : Page
+    @Serializable
     data object Settings : Page
+    @Serializable
     data object Defaults : Page
+    @Serializable
     data object Limits : Page
+    @Serializable
     data object ChoosePreset : Page
+    @Serializable
     data object AddContact : Page
+    @Serializable
     data class FindPerson(val account: String = "") : Page
+    @Serializable
     data object ContactRequests : Page
+    @Serializable
     data object StoppedContacts : Page
+    @Serializable
     data object Presets : Page
+    @Serializable
     data object NewGroup : Page
+    @Serializable
     data object GroupKind : Page
+    @Serializable
     data class NewSharedGroup(val source: String? = null) : Page
+    @Serializable
     data object Moments : Page
+    @Serializable
     data object PublishMoment : Page
+    @Serializable
     data class Search(val contactsOnly: Boolean = false, val conversationId: String? = null) : Page
+    @Serializable
     data class Role(val id: String, val fromGroup: Boolean = false) : Page
+    @Serializable
     data class RoleRemark(val roleId: String, val before: String) : Page
+    @Serializable
     data class FriendSettings(val roleId: String) : Page
+    @Serializable
     data class PrivateChat(val roleId: String, val anchor: String? = null) : Page
+    @Serializable
     data class HumanChat(val peerId: String, val anchor: String? = null) : Page
+    @Serializable
     data class HumanProfile(val peerId: String) : Page
+    @Serializable
     data class HumanRemark(val peerId: String) : Page
+    @Serializable
     data class GroupChat(val id: String, val anchor: String? = null) : Page
+    @Serializable
     data class GroupInfo(val id: String) : Page
+    @Serializable
     data class GroupMembers(val id: String) : Page
+    @Serializable
     data class SharedChat(val id: String, val anchor: String? = null) : Page
+    @Serializable
     data class SharedInfo(val id: String) : Page
+    @Serializable
     data class SharedRoster(val id: String) : Page
+    @Serializable
     data class SharedPerson(val id: String, val member: String, val name: String, val role: Boolean) : Page
+    @Serializable
     data class SharedInvite(val id: String) : Page
+    @Serializable
     data class SharedEdit(val id: String, val field: String) : Page
+    @Serializable
     data class SharedRoles(val id: String) : Page
+    @Serializable
     data class SharedRolePicker(val id: String) : Page
+    @Serializable
     data class SharedRole(val id: String, val roleId: String) : Page
+    @Serializable
     data class CommonGroups(val roleId: String? = null) : Page
+    @Serializable
     data class Memory(val roleId: String, val source: String? = null, val anchor: String? = null) : Page
+    @Serializable
     data class Editor(
         val kind: CharacterEditKind,
         val seed: String,
@@ -134,7 +186,11 @@ private sealed interface Page : Serializable {
 }
 
 /** 相同页面可以从不同来源打开，各返回层独立保留身份和滚动状态。 */
-private data class Entry(val page: Page, val key: String = UUID.randomUUID().toString()) : Serializable
+@Serializable
+private data class Entry(
+    val page: Page,
+    val key: String = UUID.randomUUID().toString(),
+) : NavKey
 
 @Composable
 internal fun AppNavigation(
@@ -146,9 +202,15 @@ internal fun AppNavigation(
     notificationSettings: () -> Unit,
 ) {
     var navIdentity by rememberSaveable { mutableStateOf(state.identityKey) }
-    var stack by rememberSaveable { mutableStateOf<List<Entry>>(arrayListOf(Entry(Page.Home))) }
+    val stack = rememberSerializable(serializer = NavBackStackSerializer(Entry.serializer())) {
+        NavBackStack(Entry(Page.Home))
+    }
+    val entries = stack.toList()
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    val holder = rememberSaveableStateHolder()
+    val entryDecorators = listOf(
+        rememberSaveableStateHolderNavEntryDecorator<Entry>(),
+        rememberViewModelStoreNavEntryDecorator<Entry>(),
+    )
     var editorAvatarPaths by rememberSaveable(
         stateSaver = listSaver<Map<String, String>, String>(
             save = { paths -> paths.entries.flatMap { listOf(it.key, it.value) } },
@@ -163,12 +225,15 @@ internal fun AppNavigation(
     DisposableEffect(Unit) {
         onDispose { navigationActive = false }
     }
-    val entry = stack.last()
+    val entry = entries.last()
     val page = entry.page
+    fun isCurrentEntry(expected: Entry): Boolean = navigationActive && stack.lastOrNull() == expected
     val actionOrigin = remember(entry, state.accountScope) {
         val account = state.accountScope
         ActionOrigin(entryKey = entry.key) {
-            navigationActive && stack.lastOrNull() == entry && account != null && model.isCurrentAccount(account)
+            val live = model.state.value
+            isCurrentEntry(entry) && live.initialized && navIdentity == live.identityKey &&
+                page.available(live) && account != null && model.isCurrentAccount(account)
         }
     }
     val visiblePage = state.initialized && navIdentity == state.identityKey && page.available(state)
@@ -211,19 +276,18 @@ internal fun AppNavigation(
         access = conversationId?.let { state.chat.historyAccess[it] },
     )
 
-    fun removeEntryState(key: String) {
-        holder.removeState(key)
+    fun removeEditorAvatar(key: String) {
         editorAvatarPaths[key]?.let { path ->
             editorAvatarPaths = editorAvatarPaths - key
             File(path).delete()
         }
     }
 
-    LaunchedEffect(stack, memorySearches, chatSearches, editorAvatarPaths) {
-        val entries = stack.map { it.key }.toSet()
-        memorySearches.keys.retainAll(entries)
-        chatSearches.keys.retainAll(entries)
-        val activeEditorKeys = stack.filter { it.page is Page.Editor }.mapTo(hashSetOf()) { it.key }
+    LaunchedEffect(entries, memorySearches, chatSearches, editorAvatarPaths) {
+        val entryKeys = entries.mapTo(hashSetOf(), Entry::key)
+        memorySearches.keys.retainAll(entryKeys)
+        chatSearches.keys.retainAll(entryKeys)
+        val activeEditorKeys = entries.filter { it.page is Page.Editor }.mapTo(hashSetOf(), Entry::key)
         val staleKeys = editorAvatarPaths.keys - activeEditorKeys
         if (staleKeys.isNotEmpty()) {
             val stalePaths = staleKeys.mapNotNull { editorAvatarPaths[it] }
@@ -234,19 +298,20 @@ internal fun AppNavigation(
 
     fun push(next: Page) {
         model.syncConfirmationPage(null)
-        stack = ArrayList(stack + Entry(next))
+        stack.add(Entry(next))
     }
+
     fun back() {
         if (stack.size <= 1) return
         model.syncConfirmationPage(null)
-        removeEntryState(stack.last().key)
-        stack = ArrayList(stack.dropLast(1))
+        removeEditorAvatar(stack.removeAt(stack.lastIndex).key)
     }
+
     fun replace(next: Page, reset: Boolean = false) {
-        if (reset || next != entry.page) model.syncConfirmationPage(null)
-        if (reset) removeEntryState(entry.key)
-        val replacement = if (reset) Entry(next) else entry.copy(page = next)
-        stack = ArrayList(stack.dropLast(1) + replacement)
+        val previous = stack.last()
+        if (reset || next != previous.page) model.syncConfirmationPage(null)
+        stack[stack.lastIndex] = if (reset) Entry(next) else previous.copy(page = next)
+        if (reset) removeEditorAvatar(previous.key)
     }
     fun edit(kind: CharacterEditKind, config: JSONObject, id: String? = null, remark: String = "") {
         push(Page.Editor(kind = kind, seed = config.toString(), entityId = id, remark = remark))
@@ -304,27 +369,37 @@ internal fun AppNavigation(
     }
     LaunchedEffect(state.initialized, state.identityKey) {
         if (!state.initialized || navIdentity == state.identityKey) return@LaunchedEffect
-        stack.forEach { removeEntryState(it.key) }
-        navIdentity = state.identityKey
-        tab = 0
-        stack = arrayListOf(Entry(Page.Home))
+        stack.forEach { removeEditorAvatar(it.key) }
+        Snapshot.withMutableSnapshot {
+            navIdentity = state.identityKey
+            tab = 0
+            stack.clear()
+            stack.add(Entry(Page.Home))
+        }
     }
-    LaunchedEffect(state.accountScope, state.momentDraftExits, navIdentity, stack) {
+    LaunchedEffect(state.accountScope, state.momentDraftExits, navIdentity, entries) {
         val account = state.accountScope ?: return@LaunchedEffect
         if (navIdentity != state.identityKey) return@LaunchedEffect
         val closed = model.completedMomentDraftExits(account)
         val removed = stack.filter { it.page == Page.PublishMoment && it.key in closed }
-        if (removed.isNotEmpty()) {
-            removed.forEach { removeEntryState(it.key) }
-            stack = ArrayList(stack - removed.toSet())
-        }
+        stack.removeAll(removed.toSet())
     }
-    LaunchedEffect(state.chat.friends, state.chat.groups, state.chat.presets, state.chat.contacts, state.chat.sharedGroups,
-        state.chat.conversations.map { it.id to it.state },
+    LaunchedEffect(
+        entries,
+        navIdentity,
+        state.identityKey,
+        state.signedIn,
+        state.profile?.id,
+        state.chat.friends,
+        state.chat.groups,
+        state.chat.presets,
+        state.chat.contacts,
+        state.chat.sharedGroups,
+        state.chat.historyAccess,
     ) {
         if (!state.signedIn || navIdentity != state.identityKey) return@LaunchedEffect
         val prefix = stack.takeWhile { it.page.available(state) }
-        stack.drop(prefix.size).forEach { removeEntryState(it.key) }
+        stack.drop(prefix.size).forEach { removeEditorAvatar(it.key) }
         val valid = prefix.map { item ->
             val memory = item.page
             if (memory is Page.Memory && memory.source != null &&
@@ -333,9 +408,13 @@ internal fun AppNavigation(
                 !state.chat.sharedGroups.any { it.id == memory.source }
             ) item.copy(page = memory.copy(source = null, anchor = null)) else item
         }
-        if (stack != valid) stack = ArrayList(valid)
+        if (stack.toList() != valid) {
+            Snapshot.withMutableSnapshot {
+                stack.clear()
+                stack.addAll(valid)
+            }
+        }
     }
-    BackHandler(enabled = state.initialized && stack.size > 1, onBack = ::back)
     ChatTheme {
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
@@ -387,13 +466,14 @@ internal fun AppNavigation(
                     }
                     return@Column
                 }
-                if (!visiblePage) return@Column
-                holder.SaveableStateProvider(entry.key) {
+                // 导航条目按栈缓存，渲染时读取当前页面及最新投影。
+                val renderEntry by rememberUpdatedState<@Composable (Entry) -> Unit> { displayed ->
+                    if (displayed != entry || !visiblePage) return@rememberUpdatedState
                     when {
                         page == Page.Server -> ServerPage(
                             state = state,
                             save = { address ->
-                                model.selectServer(address) { if (stack.last().key == entry.key) back() }
+                                model.selectServer(address) { if (isCurrentEntry(entry)) back() }
                             },
                             back = ::back,
                         )
@@ -446,13 +526,13 @@ internal fun AppNavigation(
                                 model = model,
                                 origin = actionOrigin,
                                 back = ::back,
-                                saved = { if (stack.last().key == entry.key) back() },
+                                saved = { if (isCurrentEntry(entry)) back() },
                             )
                             Page.Profile -> ProfilePage(state, model, actionOrigin, nickname = { push(Page.Nickname) }, back = ::back)
                             Page.Nickname -> NicknamePage(
                                 state = state,
                                 save = { value ->
-                                    model.nickname(actionOrigin, value) { if (stack.last().key == entry.key) back() }
+                                    model.nickname(actionOrigin, value) { if (isCurrentEntry(entry)) back() }
                                 },
                                 back = ::back,
                             )
@@ -471,13 +551,13 @@ internal fun AppNavigation(
                                 state,
                                 back = ::back,
                                 save = { prepare, reply ->
-                                    model.defaults(actionOrigin, prepare, reply) { if (stack.last().key == entry.key) back() }
+                                    model.defaults(actionOrigin, prepare, reply) { if (isCurrentEntry(entry)) back() }
                                 },
                             )
                             Page.Limits -> ActivityLimitsPage(
                                 state,
                                 save = { value, saved ->
-                                    model.activityLimits(actionOrigin, value) { if (stack.last().key == entry.key) saved() }
+                                    model.activityLimits(actionOrigin, value) { if (isCurrentEntry(entry)) saved() }
                                 },
                                 back = ::back,
                             )
@@ -497,7 +577,7 @@ internal fun AppNavigation(
                                 state = state,
                                 accept = { contact ->
                                     model.acceptContact(actionOrigin, contact.id, checkNotNull(contact.requestId)) {
-                                        if (stack.last().key == entry.key) push(Page.HumanProfile(contact.id))
+                                        if (isCurrentEntry(entry)) push(Page.HumanProfile(contact.id))
                                     }
                                 },
                                 find = { push(Page.FindPerson()) },
@@ -517,7 +597,7 @@ internal fun AppNavigation(
                                 val contact = state.chat.contacts.first { it.id == page.peerId }
                                 ContactRemarkPage(contact.remark, busy = state.isBusy(ActionTarget.Contact(contact.id)), back = ::back, save = { value ->
                                     model.changeContact(actionOrigin, contact, ContactChange.Remark, remark = value) {
-                                        if (stack.last().key == entry.key) back()
+                                        if (isCurrentEntry(entry)) back()
                                     }
                                 })
                             }
@@ -560,7 +640,7 @@ internal fun AppNavigation(
                                         requestId = entry.key,
                                         isPreset = page.kind.preset,
                                     ) { id ->
-                                        if (stack.last().key == entry.key) {
+                                        if (isCurrentEntry(entry)) {
                                             back()
                                             if (page.kind == CharacterEditKind.NewRole) {
                                                 back()
@@ -588,7 +668,7 @@ internal fun AppNavigation(
                                 initial = page.before, busy = state.isBusy(ActionTarget.Role(page.roleId)), back = ::back,
                                 save = { value ->
                                     model.roleRemark(actionOrigin, page.roleId, page.before, value) {
-                                        if (stack.last().key == entry.key) back()
+                                        if (isCurrentEntry(entry)) back()
                                     }
                                 },
                             )
@@ -631,7 +711,7 @@ internal fun AppNavigation(
                                 state = state, busy = state.isBusy(ActionTarget.Group(entry.key)), group = null, back = ::back,
                             ) { title, added, _ ->
                                 model.createGroup(origin = actionOrigin, requestId = entry.key, title = title, roles = added) { id ->
-                                    if (stack.last().key == entry.key) {
+                                    if (isCurrentEntry(entry)) {
                                         back()
                                         back()
                                         push(Page.GroupChat(id))
@@ -643,12 +723,12 @@ internal fun AppNavigation(
                                 source = state.chat.groups.firstOrNull { it.id == page.source },
                             ) { title, friends, roles ->
                                 model.createSharedGroup(actionOrigin, entry.key, title, friends, roles) {
-                                    if (stack.last().key == entry.key) {
+                                    if (isCurrentEntry(entry)) {
                                         if (page.source == null) {
                                             back()
                                             back()
                                             push(Page.SharedChat(entry.key))
-                                        } else replace(Page.SharedChat(entry.key))
+                                        } else replace(Page.SharedChat(entry.key), reset = true)
                                     }
                                 }
                             }
@@ -665,7 +745,7 @@ internal fun AppNavigation(
                                 search = { push(Page.Search(conversationId = page.id)) },
                                 locate = { push(Page.SharedChat(page.id, it)) },
                                 memberProfile = { id, name, role -> push(sharedPerson(page.id, id, name, role)) },
-                                latest = { if (stack.last().key == entry.key) replace(page.copy(anchor = null), reset = true) },
+                                latest = { if (isCurrentEntry(entry)) replace(page.copy(anchor = null), reset = true) },
                             )
                             is Page.SharedInfo -> SharedGroupSettings(
                                 origin = actionOrigin,
@@ -689,7 +769,7 @@ internal fun AppNavigation(
                                 memberId = page.member, name = page.name, role = page.role, model = model, origin = actionOrigin, back = ::back,
                                 add = { push(Page.FindPerson(it)) },
                                 openContact = {
-                                    if (stack.last().key == entry.key) replace(Page.HumanProfile(page.member))
+                                    if (isCurrentEntry(entry)) replace(Page.HumanProfile(page.member), reset = true)
                                 },
                             )
                             is Page.SharedInvite -> {
@@ -699,7 +779,7 @@ internal fun AppNavigation(
                                     targetId = group.id,
                                     group = group,
                                     back = ::back,
-                                    settled = { if (stack.last().key == entry.key) back() },
+                                    settled = { if (isCurrentEntry(entry)) back() },
                                     model = model,
                                     invite = { targetGroup, inviteId, friends, onCompleted ->
                                         state.accountScope?.let { account ->
@@ -717,7 +797,7 @@ internal fun AppNavigation(
                                 val group = state.chat.sharedGroups.first { it.id == page.id }
                                 SelectSharedRoles(state, group, back = ::back) { roles ->
                                     model.addSharedRoles(actionOrigin, group, roles) {
-                                        if (stack.last().key == entry.key) back()
+                                        if (isCurrentEntry(entry)) back()
                                     }
                                 }
                             }
@@ -730,7 +810,7 @@ internal fun AppNavigation(
                                 val initial = if (page.field == "title") group.title else
                                     group.members.firstOrNull { it.id == state.profile?.id }?.nickname.orEmpty()
                                 SharedGroupEdit(page.field, initial, state.isBusy(ActionTarget.Group(group.id)), back = ::back) { value ->
-                                    model.editShared(actionOrigin, group, page.field, value) { if (stack.last().key == entry.key) back() }
+                                    model.editShared(actionOrigin, group, page.field, value) { if (isCurrentEntry(entry)) back() }
                                 }
                             }
                             is Page.GroupMembers -> {
@@ -749,7 +829,7 @@ internal fun AppNavigation(
                                 ) { _, added, removed ->
                                     model.groupMembers(
                                         origin = actionOrigin, id = group.id, added = added, removed = removed,
-                                    ) { if (stack.last().key == entry.key) back() }
+                                    ) { if (isCurrentEntry(entry)) back() }
                                 }
                             }
                             is Page.GroupInfo -> GroupSettings(
@@ -776,7 +856,7 @@ internal fun AppNavigation(
                                 search = { push(Page.Search(conversationId = page.id)) },
                                 anchor = page.anchor,
                                 locate = { push(page.copy(anchor = it)) },
-                                latest = { if (stack.last().key == entry.key) replace(page.copy(anchor = null), reset = true) },
+                                latest = { if (isCurrentEntry(entry)) replace(page.copy(anchor = null), reset = true) },
                                 memberProfile = { id, _, _ -> push(Page.Role(id, fromGroup = true)) },
                             )
                             is Page.Memory -> {
@@ -825,7 +905,7 @@ internal fun AppNavigation(
                                 },
                                 anchor = page.anchor,
                                 locate = { push(page.copy(anchor = it)) },
-                                latest = { if (stack.last().key == entry.key) replace(page.copy(anchor = null), reset = true) },
+                                latest = { if (isCurrentEntry(entry)) replace(page.copy(anchor = null), reset = true) },
                             )
                             is Page.HumanChat -> {
                                 val contact = state.chat.contacts.first { it.id == page.peerId }
@@ -841,13 +921,28 @@ internal fun AppNavigation(
                                     search = { push(Page.Search(conversationId = contact.conversationId)) },
                                     anchor = page.anchor,
                                     locate = { push(page.copy(anchor = it)) },
-                                    latest = { if (stack.last().key == entry.key) replace(page.copy(anchor = null), reset = true) },
+                                    latest = { if (isCurrentEntry(entry)) replace(page.copy(anchor = null), reset = true) },
                                 )
                             }
                             Page.Server -> Unit
                         }
                     }
                 }
+                NavDisplay(
+                    backStack = stack,
+                    onBack = ::back,
+                    entryDecorators = entryDecorators,
+                    transitionSpec = { EnterTransition.None togetherWith ExitTransition.None },
+                    popTransitionSpec = { EnterTransition.None togetherWith ExitTransition.None },
+                    predictivePopTransitionSpec = { EnterTransition.None togetherWith ExitTransition.None },
+                    entryProvider = { displayed ->
+                        NavEntry(key = displayed, contentKey = displayed.key) { current ->
+                            Column(Modifier.fillMaxSize()) {
+                                renderEntry(current)
+                            }
+                        }
+                    },
+                )
             }
         }
     }
