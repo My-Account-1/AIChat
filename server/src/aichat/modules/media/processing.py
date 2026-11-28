@@ -32,6 +32,7 @@ from aichat.adapters.request_scope import (
 from aichat.config import PLAIN_FORMATS, ModelService, Settings
 from aichat.modules.accounts import AccountError
 from aichat.modules.chat.access import message_delivery
+from aichat.modules.chat.reply_history import reply_attachments
 from aichat.modules.media.assets import Assets, attached, sticker_event
 from aichat.modules.memory.text import HAN, terms
 from aichat.modules.sync import emit
@@ -65,6 +66,11 @@ def frames(*, path: Path, maximum: int) -> list[dict]:
 
 def text_block(value: str) -> dict:
     return {'type': 'text', 'text': value}
+
+
+def reads_documents(*, role: dict, model: ModelService) -> bool:
+    """准备模型只有同时取得角色授权和文件能力才读取原件。"""
+    return bool(role.get('file_reading') and 'files' in model.capabilities)
 
 
 class MediaProcessor:
@@ -387,23 +393,10 @@ class MediaProcessor:
         blocks = {}
         transcripts = previous.copy() if previous else {}
         image_count = file_count = 0
-        inputs = set(context['input_ids'])
-        readable = inputs | {
-            message['reference_id'] for message in context['messages'] if message['id'] in inputs
-        }
-        requested_voices = {
-            message['asset']['id']
-            for message in context['messages']
-            if message['id'] in readable
-            and message['sender_kind'] == 'user'
-            and message['asset'] is not None
-            and message['asset']['kind'] == 'voice'
-        }
+        parse_files = preparing and reads_documents(role = role, model = model)
         async with AsyncExitStack() as stack:
-            for message in reversed(context['messages']):
-                asset = message['asset']
-                if asset is None:
-                    continue
+            for attachment in reply_attachments(context = context):
+                asset = attachment.asset
                 kind = asset['kind']
                 if kind == 'image':
                     extra = [text_block('[图片]')]
@@ -422,7 +415,7 @@ class MediaProcessor:
                         except (OSError, ValueError):
                             extra = [text_block('[图片：读取失败]')]
                         else:
-                            if preparing and message['id'] in readable:
+                            if preparing and attachment.requested:
                                 await self.describe_picture(
                                     task_id = task_id, account_id = account_id,
                                     asset_id = asset['id'], model = model, image = image,
@@ -430,10 +423,8 @@ class MediaProcessor:
                 elif kind == 'file':
                     extra = [text_block(f'[文件：{asset["name"]}，未解析]')]
                     if (
-                        preparing
-                        and role.get('file_reading')
-                        and 'files' in model.capabilities
-                        and message['id'] in readable
+                        parse_files
+                        and attachment.requested
                         and file_count < self.options.files_per_round
                     ):
                         file_count += 1
@@ -448,7 +439,7 @@ class MediaProcessor:
                             extra.insert(0, text_block(f'[文件：{asset["name"]}]'))
                 elif kind == 'voice':
                     value = '[语音]'
-                    if message['sender_kind'] == 'user' and role.get('stt_service'):
+                    if attachment.sender_kind == 'user' and role.get('stt_service'):
                         value = transcripts.get(asset['id'])
                         if value is None:
                             value, resolved = await self.transcript(
@@ -456,7 +447,7 @@ class MediaProcessor:
                                 account_id = account_id,
                                 asset = asset,
                                 service_id = role['stt_service'],
-                                requested = asset['id'] in requested_voices,
+                                requested = attachment.requested,
                             )
                             if resolved:
                                 transcripts[asset['id']] = value
@@ -466,7 +457,7 @@ class MediaProcessor:
                         part for part in (asset['description'], '、'.join(asset['tags'])) if part
                     )
                     extra = [text_block(f'[表情：{detail}]' if detail else '[表情]')]
-                blocks[message['id']] = extra
+                blocks.setdefault(attachment.message_id, []).extend(extra)
             yield blocks, transcripts
 
     async def describe_picture(

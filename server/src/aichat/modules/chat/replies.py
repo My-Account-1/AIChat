@@ -11,7 +11,8 @@ from pydantic import ValidationError
 from aichat.adapters.chat_completions import CompletionGateway, ModelFailure, preparation_tools
 from aichat.config import ModelService, Settings
 from aichat.modules.chat.recall import MEMORY_TOOLS, Recall
-from aichat.modules.media.processing import MediaProcessor, text_block
+from aichat.modules.chat.reply_history import reference_target
+from aichat.modules.media.processing import MediaProcessor, reads_documents, text_block
 from aichat.modules.memory.search import Memory, MemoryScope
 from aichat.modules.model_selection import select_role_model
 from aichat.modules.schemas import DirectedBubble, NextAction, ReplyMessages, ReplyResult
@@ -33,29 +34,45 @@ continue 要有 delay_seconds 和 intent，表示之后重新判断是否继续�
 
 @dataclass(frozen = True)
 class Preparation:
-    """本轮资料与可原样续接的供应商消息。"""
+    """续接准备所需的资料、已完成工具结果和转写。"""
 
     text: str
-    messages: list[dict]
     recall: Recall
+    tool_messages: list[dict]
     transcripts: dict | None = None
 
 
 def history_messages(*, context: dict, media: dict) -> list[dict]:
+    """保留正式消息时序，旧引用随它对应的发言进入模型。"""
     group = context.get('group')
     own = context['snapshot']['role_id']
+    recent_ids = {message['id'] for message in context['messages']}
+    referenced = context['reference_targets']
+    quoted = set()
     values = []
     for message in context['messages']:
+        target = reference_target(context = context, message = message)
         content = f"[{message['created_at']}] {message['sender_name']}：{message['text']}"
         if group:
             details = {
                 'id': message['id'],
                 'sender_id': message['sender_id'],
                 '提及': message['mentioned_ids'],
-                '引用': message['reference_id'],
+                '引用': target['id'] if target else None,
                 '拍一拍': message['nudge_target_id'],
             }
             content += '\n' + json.dumps(obj = details, ensure_ascii = False)
+        elif message['id'] in referenced:
+            content += f"\n消息 ID：{message['id']}"
+        if target:
+            quote = {'id': target['id'], '发送者': target['sender_name']}
+            if target['id'] not in recent_ids and target['id'] not in quoted:
+                quote['时间'] = target['created_at']
+                quote['原文摘录'] = target['excerpt']
+                if asset := target['asset']:
+                    quote['附件'] = asset['name']
+                quoted.add(target['id'])
+            content += '\n引用：' + json.dumps(obj = quote, ensure_ascii = False)
         extra = media.get(message['id'], [])
         if any(block['type'] != 'text' for block in extra):
             body = [text_block(content), *extra]
@@ -120,35 +137,12 @@ class ReplyEngine:
     def model(self, *, context: dict, stage: Literal['prepare', 'reply']) -> ModelService:
         return select_role_model(snapshot = context['snapshot'], stage = stage)
 
-    def reply_context(self, *, prepared: dict, latest: dict) -> dict:
-        """准备阶段之后新增的待解析输入留在队列，文本可直接合入回复。"""
-        model = self.model(context = latest, stage = 'prepare')
-        if not (latest['snapshot']['role'].get('file_reading') and 'files' in model.capabilities):
-            return latest
-        files = {
-            message['id'] for message in latest['messages']
-            if message['asset'] and message['asset']['kind'] == 'file'
-        }
-        prepared_inputs = set(prepared['input_ids'])
-        pending = set(latest['input_ids']) - prepared_inputs
-        deferred = {
-            message['id'] for message in latest['messages']
-            if message['id'] in pending
-            and (message['id'] in files or message['reference_id'] in files)
-        }
-        if not deferred:
-            return latest
-        messages = [message for message in latest['messages'] if message['id'] not in deferred]
-        input_ids = [message_id for message_id in latest['input_ids'] if message_id not in deferred]
-        included = set(input_ids)
-        return latest | {
-            'messages': messages,
-            'input_ids': input_ids,
-            'input_until': max(
-                (message['seq'] for message in messages if message['id'] in included),
-                default = prepared['input_until'],
-            ),
-        }
+    def prepared_file_inputs(self, *, context: dict) -> list[str] | None:
+        """提供最后一次准备可读取的输入，供回复取窗时保留文件解析机会。"""
+        model = self.model(context = context, stage = 'prepare')
+        if reads_documents(role = context['snapshot']['role'], model = model):
+            return context['input_ids']
+        return None
 
     async def prepare(
         self, *, task_id: str, account_id: str, context: dict, previous: Preparation | None = None
@@ -175,7 +169,12 @@ class ReplyEngine:
                     task_id = task_id, account_id = account_id, context = context, previous = previous,
                     model = model, media = without_files,
                 )
-        return Preparation(text = prepared.text, messages = prepared.messages, recall = prepared.recall, transcripts = transcripts)
+        return Preparation(
+            text = prepared.text,
+            recall = prepared.recall,
+            tool_messages = prepared.tool_messages,
+            transcripts = transcripts,
+        )
 
     async def _prepare(
         self, *, task_id: str, account_id: str, context: dict, previous: Preparation | None,
@@ -241,31 +240,27 @@ class ReplyEngine:
         system = PREPARE_PROMPT + '\n' + character_context(context = context) + '\n当前时间：' + now
         if recall.records:
             system += '\n有来源的聊天记录：' + recall.evidence()
-        if previous is None or media or any(isinstance(message.get('content'), list) for message in previous.messages):
-            messages = [
-                {'role': 'system', 'content': system},
-                *history_messages(context = context, media = media),
+        prior_tools = []
+        if previous and previous.tool_messages:
+            prior_tools = [
+                {'role': 'user', 'content': '以下是本轮已经完成的工具查询。'},
+                *previous.tool_messages,
             ]
-            # 原生网址工具从最后一条用户消息识别链接。
-            instruction = '\n请准备本轮交流资料，按需核实。'
-            if previous is not None:
-                instruction += '\n前次准备材料：' + previous.text
-            if messages[-1]['role'] == 'user' and isinstance(messages[-1]['content'], list):
-                messages[-1]['content'].append(text_block(instruction))
-            elif messages[-1]['role'] == 'user':
-                messages[-1]['content'] += instruction
-            else:
-                messages.append({'role': 'user', 'content': instruction})
+        messages = [
+            {'role': 'system', 'content': system},
+            *(prior_tools if tools is local_tools else []),
+            *history_messages(context = context, media = media),
+        ]
+        # 原生网址工具从最后一条用户消息识别链接。
+        instruction = '\n请准备本轮交流资料，按需核实。'
+        if previous is not None:
+            instruction += '\n前次准备材料：' + previous.text
+        if messages[-1]['role'] == 'user' and isinstance(messages[-1]['content'], list):
+            messages[-1]['content'].append(text_block(instruction))
+        elif messages[-1]['role'] == 'user':
+            messages[-1]['content'] += instruction
         else:
-            messages = [
-                {'role': 'system', 'content': system},
-                *previous.messages[1:],
-                {
-                    'role': 'user',
-                    'content': '交流有新内容，请补充准备资料：\n'
-                    + json.dumps(obj = context['messages'], ensure_ascii = False),
-                },
-            ]
+            messages.append({'role': 'user', 'content': instruction})
         prepared = await self._prepare_round(
             task_id = task_id,
             account_id = account_id,
@@ -281,6 +276,7 @@ class ReplyEngine:
         # 关闭原生思考时，供应商原生工具与本地函数分成独立请求。
         supplemental = [
             {'role': 'system', 'content': system},
+            *prior_tools,
             *history_messages(context = context, media = {}),
             {
                 'role': 'user',
@@ -299,7 +295,7 @@ class ReplyEngine:
             tools = local_tools,
             recall = recall,
         )
-        return Preparation(text = local.text, messages = prepared.messages, recall = recall)
+        return local
 
     async def _prepare_round(
         self,
@@ -314,6 +310,7 @@ class ReplyEngine:
         recall: Recall,
     ) -> Preparation:
         tool_rounds = self.settings.chat.tool_round_limit
+        tool_messages = []
         for turn in range(tool_rounds + 1):
             tools_available = turn < tool_rounds
             if not tools_available:
@@ -329,6 +326,7 @@ class ReplyEngine:
                 messages = messages,
                 tools = tools if tools_available else None,
             )
+            tool_start = len(messages)
             messages.append(message)
             calls = message.get('tool_calls', [])
             if not calls:
@@ -337,7 +335,7 @@ class ReplyEngine:
                     raise ModelFailure('准备材料为空')
                 if message.get('annotations'):
                     text += '\n来源：' + json.dumps(obj = message['annotations'], ensure_ascii = False)
-                return Preparation(text = text, messages = messages, recall = recall)
+                return Preparation(text = text, recall = recall, tool_messages = tool_messages)
             if not tools_available:
                 break
             for call in calls:
@@ -366,6 +364,7 @@ class ReplyEngine:
                         'content': json.dumps(obj = result, ensure_ascii = False),
                     }
                 )
+            tool_messages.extend(messages[tool_start:])
         raise ModelFailure('准备模型未生成最终材料')
 
     async def reply(

@@ -1,6 +1,5 @@
 """回复任务认领、生成轮次与幂等发布。"""
 
-import math
 import time
 from uuid import UUID, uuid5
 
@@ -14,7 +13,8 @@ from aichat.modules.chat.conversations import (
     ChatStore,
     now_text,
 )
-from aichat.modules.chat.messages import Links, message_payloads, pending_messages
+from aichat.modules.chat.messages import Links, pending_messages
+from aichat.modules.chat.reply_history import ReplyHistory, estimate_tokens, ready_inputs
 from aichat.modules.groups.inputs import (
     CONTINUATION,
     DEFAULT_ACTIVITY,
@@ -26,6 +26,7 @@ from aichat.modules.groups.inputs import (
 from aichat.modules.groups.relations import model_roster, shared_groups
 from aichat.modules.groups.routing import GroupRouter, ensure_group_task
 from aichat.modules.media.assets import resolve_asset
+from aichat.modules.memory.scope import Access
 from aichat.modules.schemas import DirectedBubble
 from aichat.storage.activity import RetrievalCall
 from aichat.storage.groups import GroupInput, GroupMember, GroupRoom
@@ -55,11 +56,6 @@ def autonomous_scene(*, task: ReplyTask, context: dict) -> str | None:
         for message in context['messages']
     )
     return task.scene if task.autonomous and not human_input else None
-
-
-def estimate_tokens(*, text: str) -> int:
-    """近期窗口采用中英文估算，实际计费使用供应商用量。"""
-    return math.ceil(sum(1 if ord(character) > 127 else 0.35 for character in text))
 
 
 class ReplyStore:
@@ -256,12 +252,24 @@ class ReplyStore:
             task.status = 'preparing'
             return True
 
-    def context(self, *, task_id: str, priority_after: int | None = None) -> dict:
+    def context(
+        self,
+        *,
+        task_id: str,
+        priority_after: int | None = None,
+        prepared_file_inputs: list[str] | None = None,
+    ) -> dict:
         """完整输入优先占窗口，超出单轮的消息保留到下一任务。"""
         with self.database.session() as session:
             task = session.get(entity = ReplyTask, ident = task_id)
             room = session.get(entity = GroupRoom, ident = task.conversation_id)
             role = session.get(entity = Role, ident = task.role_id)
+            member = session.get(entity = GroupMember, ident = (room.id, role.id)) if room else None
+            scope = Access(
+                role = role,
+                conversation_id = task.conversation_id,
+                cutoff = member.history_until if member else None,
+            ).messages()
             incoming = (
                 inbox(group_id = room.id, role_id = task.role_id)
                 if room
@@ -269,9 +277,13 @@ class ReplyStore:
             )
             if room:
                 incoming = incoming.order_by(*reply_order(priority_after = priority_after))
+            ready = (
+                incoming if prepared_file_inputs is None
+                else ready_inputs(incoming = incoming, scope = scope, prepared = prepared_file_inputs)
+            )
             pending = list(
                 session.scalars(
-                    statement = incoming.order_by(Message.seq).limit(self.options.recent_token_budget)
+                    statement = ready.order_by(Message.seq).limit(self.options.recent_token_budget)
                 )
             )
             selected = []
@@ -287,7 +299,7 @@ class ReplyStore:
             selected_ids = {row.id for row in selected}
             published = list(
                 session.scalars(
-                    statement = select(Message)
+                    statement = scope
                     .where(Message.task_id == task_id)
                     .order_by(Message.seq)
                 )
@@ -301,11 +313,17 @@ class ReplyStore:
             selected_ids.update(row.id for row in published)
             used += sum(estimate_tokens(text = row.text) for row in published)
             recent = list(session.scalars(
-                statement = select(Message)
-                .where(Message.conversation_id == task.conversation_id)
+                statement = scope
                 .order_by(Message.seq.desc())
                 .limit(self.options.recent_token_budget)
             ))
+            history = ReplyHistory(session = session, scope = scope, candidates = selected + recent)
+            for row in selected:
+                used += history.reserve_quote(
+                    message = row,
+                    remaining = self.options.recent_token_budget - used,
+                    selected_ids = selected_ids,
+                )
             waiting = set(session.scalars(statement = incoming.order_by(None).where(
                 Message.id.in_(row.id for row in recent),
             ).with_only_columns(Message.id)))
@@ -318,7 +336,13 @@ class ReplyStore:
                 if used + size > self.options.recent_token_budget:
                     break
                 selected.append(row)
+                selected_ids.add(row.id)
                 used += size
+                used += history.reserve_quote(
+                    message = row,
+                    remaining = self.options.recent_token_budget - used,
+                    selected_ids = selected_ids,
+                )
             selected.sort(key = lambda row: row.seq)
             previous = session.scalar(
                 statement = select(ReplyRound)
@@ -348,7 +372,7 @@ class ReplyStore:
                 'wake': self.activity.input_context(
                     session = session, task = task, memory_revision = role.memory_revision,
                 ),
-                'messages': message_payloads(session = session, rows = selected),
+                **history.snapshot(rows = selected, include_notes = not (room and room.shared)),
                 'group': group,
                 'input_ids': input_ids,
                 'input_until': cutoff,

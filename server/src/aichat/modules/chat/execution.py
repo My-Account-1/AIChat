@@ -151,10 +151,14 @@ class ReplyWorker:
                         )
                     if not self.store.permitted(task_id = task_id):
                         return
-                    latest = self.store.context(task_id = task_id, priority_after = priority_after)
-                    if latest['memory_revision'] != context['memory_revision']:
+                    reply_context = self.store.context(
+                        task_id = task_id,
+                        priority_after = priority_after,
+                        prepared_file_inputs = self.engine.prepared_file_inputs(context = prepared),
+                    )
+                    if reply_context['memory_revision'] != context['memory_revision']:
                         continue
-                    context = self.engine.reply_context(prepared = prepared, latest = latest)
+                    context = reply_context
                     billing_context = context
                     self.store.save_preparation(
                         task_id = task_id, generation = generation, preparation = preparation.text
