@@ -47,14 +47,13 @@ class ServiceEntry(BaseModel):
 
 
 class TextLimits(BaseModel):
-    """聊天和朋友圈编辑器使用与服务器相同的码点上限。"""
+    """聊天编辑器使用与服务器相同的码点上限。"""
 
     message: int = CHAT_TEXT_LIMIT
-    moment: int = MOMENT_TEXT_LIMIT
 
 
 class MomentPublishLimits(BaseModel):
-    """客户端发布页所用的正文、图片和指定好友上限。"""
+    """朋友圈发帖和评论的正文上限，以及发帖的图片和指定好友上限。"""
 
     text: int = MOMENT_TEXT_LIMIT
     images: int = MOMENT_IMAGE_LIMIT

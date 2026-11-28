@@ -157,7 +157,6 @@ data class ChatData(
     fun displayName(id: String, fallback: String): String = remarks[id].orEmpty().ifBlank { fallback }
 
     val messageTextLimit get() = catalog.optJSONObject("text_limits")?.getInt("message") ?: Int.MAX_VALUE
-    val momentTextLimit: Int? get() = catalog.optJSONObject("text_limits")?.getInt("moment")
     internal val momentPublishLimits by lazy {
         catalog.optJSONObject("moment_publish_limits")?.let(MomentPublishLimits::from)
     }
