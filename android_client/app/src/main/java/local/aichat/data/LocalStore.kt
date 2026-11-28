@@ -2,64 +2,79 @@ package local.aichat.data
 
 import android.content.ContentValues
 import android.content.Context
-import android.content.SharedPreferences
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
-import android.database.sqlite.SQLiteOpenHelper
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.sqlite.db.SupportSQLiteDatabase
+import java.io.Closeable
 import java.io.IOException
 import java.util.UUID
-import java.util.WeakHashMap
+import java.util.concurrent.Callable
 import org.json.JSONObject
 
-private const val SchemaVersion = 1
+/** 本机登录状态未保存时保留原会话，由上层提示重试。 */
+internal class LocalPersistenceException(cause: Throwable) : IOException("未能确认保存，请重试", cause)
 
-/** 本机连接指针持久化未获确认时抛出，由上层保留原运行态并提示重试。 */
-internal class LocalPersistenceException(message: String) : IOException(message)
-
-internal class LocalSchemaMismatch(message: String) : SQLiteException(message)
-
-private data class ConnectionPointer(
-    val address: String,
-    val activeServer: String?,
-    val activeAccount: String?,
-)
-
-private class ConnectionPointerState(initial: ConnectionPointer) {
-    @Volatile
-    var pointer: ConnectionPointer = initial
+/** 开发期已有数据库采用另一套结构，提示重新初始化应用数据。 */
+internal class LocalSchemaMismatch(cause: Throwable) : SQLiteException("本机数据库结构已变化，请清除应用数据后重新登录") {
+    init {
+        initCause(cause)
+    }
 }
 
 /** 缓存按服务器和账号分区，整页投影与游标原子提交。 */
-class LocalStore(context: Context, databaseName: String = "aichat.db") :
-    SQLiteOpenHelper(context, databaseName, null, SchemaVersion) {
+class LocalStore(context: Context, databaseName: String = "aichat.db") : Closeable {
     private val preferences = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
-    private val pointerState = pointerStateFor(preferences)
+    private val room = Room.databaseBuilder(
+        context = context.applicationContext,
+        klass = AppDatabase::class.java,
+        name = databaseName,
+    ).addCallback(object : RoomDatabase.Callback() {
+        override fun onCreate(db: SupportSQLiteDatabase) {
+            createLegacyTables(db)
+        }
+    }).build()
+    private val database by lazy {
+        try {
+            room.openHelper.writableDatabase
+            room
+        } catch (error: IllegalStateException) {
+            val message = error.message.orEmpty()
+            if (message.startsWith("Pre-packaged database has an invalid schema") ||
+                message.startsWith("Room cannot verify the data integrity") ||
+                message.startsWith("A migration from ")
+            ) {
+                throw LocalSchemaMismatch(error)
+            }
+            throw error
+        }
+    }
+    internal val readableDatabase: SupportSQLiteDatabase
+        get() = database.openHelper.readableDatabase
+    internal val writableDatabase: SupportSQLiteDatabase
+        get() = database.openHelper.writableDatabase
+    private val connections: ConnectionDao
+        get() = database.connections()
+
     internal val chatSubmissions = ChatSubmissionStore(database = this)
     internal val momentEditor = MomentEditorStore(store = this)
     internal val momentFeed = MomentFeedStore(store = this)
     internal val messages = LocalMessageStore(store = this)
     internal val characterAvatars = CharacterAvatarStore(local = this)
 
-    val deviceId: String =
-        preferences.getString("device", null)
-            ?: synchronized(pointerState) {
-                preferences.getString("device", null)
-                    ?: UUID.randomUUID().toString().also { id ->
-                        applyPointer(
-                            editor = preferences.edit().putString("device", id),
-                            next = pointerState.pointer,
-                        ).commit()
-                    }
+    val deviceId: String by lazy {
+        synchronized(preferences) {
+            preferences.getString("device", null) ?: UUID.randomUUID().toString().also { id ->
+                preferences.edit().putString("device", id).commit()
             }
-    val address: String
-        get() = pointerState.pointer.address
+        }
+    }
 
-    override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL(
-            """CREATE TABLE sessions(server_id TEXT, account_id TEXT, address TEXT NOT NULL,
-               session_id TEXT NOT NULL, key_alias TEXT NOT NULL, used_at INTEGER NOT NULL,
-               PRIMARY KEY(server_id, account_id))"""
-        )
+    val address: String
+        get() = connections.address().orEmpty()
+
+    private fun createLegacyTables(db: SupportSQLiteDatabase) {
         db.execSQL(
             """CREATE TABLE accounts(server_id TEXT, account_id TEXT, profile TEXT, catalog TEXT,
                cursor INTEGER NOT NULL DEFAULT 0, snapshot INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(server_id, account_id))"""
@@ -86,141 +101,44 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        throw LocalSchemaMismatch(
-            "本机数据库结构号为 $oldVersion，当前版本要求 $newVersion。请清除应用数据后重新登录",
+    /** 地址和可恢复的会话从同一笔数据库提交生效。 */
+    internal fun selectConnection(address: String, serverId: String): Session? = persistConnection {
+        val session = lastSession(serverId)?.takeIf { it.address == address }
+        select(
+            ActiveConnection(
+                address = address,
+                serverId = session?.serverId,
+                accountId = session?.accountId,
+            ),
         )
+        session?.session()
     }
 
-    override fun onOpen(db: SQLiteDatabase) {
-        super.onOpen(db)
-        val current = db.rawQuery(
-            """SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
-               AND name IN ('moment_comments', 'chat_history_items')""",
-            null,
-        ).use { row ->
-            row.moveToFirst()
-            row.getInt(0) == 2
-        }
-        if (!current) throw LocalSchemaMismatch("请清除应用数据后重新登录")
+    /** 登录凭据、所选账号和登录回执中的资料一起写入，返回被替换的会话。 */
+    internal fun saveSession(session: Session, profile: JSONObject): Session? = persistConnection {
+        val previous = findSession(serverId = session.serverId, accountId = session.accountId)
+        saveConfirmedProjection(session, SyncKind.Profile, profile, replace = true)
+        save(
+            StoredSession(
+                serverId = session.serverId,
+                accountId = session.accountId,
+                address = session.address,
+                sessionId = session.id,
+                keyAlias = session.keyAlias,
+                usedAt = System.currentTimeMillis(),
+            ),
+        )
+        select(
+            ActiveConnection(
+                address = session.address,
+                serverId = session.serverId,
+                accountId = session.accountId,
+            ),
+        )
+        previous?.session()
     }
 
-    fun session(serverId: String, accountId: String? = null): Session? {
-        val where = if (accountId == null) "server_id = ?" else "server_id = ? AND account_id = ?"
-        val args = if (accountId == null) arrayOf(serverId) else arrayOf(serverId, accountId)
-        readableDatabase.query("sessions", null, where, args, null, null, "used_at DESC", "1").use {
-            if (!it.moveToFirst()) return null
-            return Session(
-                serverId = it.getString(it.getColumnIndexOrThrow("server_id")),
-                accountId = it.getString(it.getColumnIndexOrThrow("account_id")),
-                address = it.getString(it.getColumnIndexOrThrow("address")),
-                id = it.getString(it.getColumnIndexOrThrow("session_id")),
-                keyAlias = it.getString(it.getColumnIndexOrThrow("key_alias")),
-            )
-        }
-    }
-
-    private fun applyPointer(
-        editor: SharedPreferences.Editor,
-        next: ConnectionPointer,
-    ): SharedPreferences.Editor {
-        editor.putString("address", next.address)
-        if (next.activeServer != null && next.activeAccount != null) {
-            editor.putString("active_server", next.activeServer)
-            editor.putString("active_account", next.activeAccount)
-        } else {
-            editor.remove("active_server").remove("active_account")
-        }
-        return editor
-    }
-
-    private fun writePointer(next: ConnectionPointer): Boolean =
-        applyPointer(editor = preferences.edit(), next = next).commit()
-
-    private inline fun updatePointer(
-        onlyIfChanged: Boolean = false,
-        transform: (ConnectionPointer) -> ConnectionPointer,
-    ) {
-        synchronized(pointerState) {
-            val current = pointerState.pointer
-            val next = transform(current)
-            if (onlyIfChanged && next == current) return
-            if (!writePointer(next)) {
-                throw LocalPersistenceException("未能确认保存，请重试")
-            }
-            pointerState.pointer = next
-        }
-    }
-
-    /** 成组提交目标服务器地址及活动会话指针，未获确认时不更新已确认快照。 */
-    fun selectConnection(address: String, session: Session?) {
-        updatePointer {
-            ConnectionPointer(
-                address = session?.address ?: address,
-                activeServer = session?.serverId,
-                activeAccount = session?.accountId,
-            )
-        }
-    }
-
-    fun saveSession(session: Session) {
-        val db = writableDatabase
-        db.beginTransaction()
-        try {
-            db.insertWithOnConflict(
-                "sessions",
-                null,
-                ContentValues().apply {
-                    put("server_id", session.serverId)
-                    put("account_id", session.accountId)
-                    put("address", session.address)
-                    put("session_id", session.id)
-                    put("key_alias", session.keyAlias)
-                    put("used_at", System.currentTimeMillis())
-                },
-                SQLiteDatabase.CONFLICT_REPLACE,
-            )
-            updatePointer {
-                ConnectionPointer(
-                    address = session.address,
-                    activeServer = session.serverId,
-                    activeAccount = session.accountId,
-                )
-            }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
-        }
-    }
-
-    fun activeSession(): Session? {
-        val current = pointerState.pointer
-        val server = current.activeServer ?: return null
-        val account = current.activeAccount ?: return null
-        return session(server, account)
-    }
-
-    companion object {
-        private val pointerStates = WeakHashMap<SharedPreferences, ConnectionPointerState>()
-
-        private fun pointerStateFor(preferences: SharedPreferences): ConnectionPointerState =
-            synchronized(pointerStates) {
-                pointerStates.getOrPut(preferences) {
-                    ConnectionPointerState(readPointer(preferences))
-                }
-            }
-
-        private fun readPointer(preferences: SharedPreferences): ConnectionPointer {
-            val server = preferences.getString("active_server", null)
-            val account = preferences.getString("active_account", null)
-            val active = server != null && account != null
-            return ConnectionPointer(
-                address = preferences.getString("address", "") ?: "",
-                activeServer = if (active) server else null,
-                activeAccount = if (active) account else null,
-            )
-        }
-    }
+    fun activeSession(): Session? = connections.activeSession()?.session()
 
     /** 正式消息和待发送记录共享同一快照，发送确认前后各只显示一条。 */
     internal fun <T> readProjection(read: () -> T): T {
@@ -235,33 +153,31 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         }
     }
 
+    private fun <T> persistConnection(block: ConnectionDao.() -> T): T {
+        val dao = connections
+        return try {
+            database.runInTransaction(Callable { dao.block() })
+        } catch (error: SQLiteException) {
+            throw LocalPersistenceException(error)
+        }
+    }
+
+    /** 只有仍登记在库里的会话能清除当前指针，提交后释放对应设备密钥。 */
     fun forget(session: Session) {
-        val db = writableDatabase
-        db.beginTransaction()
-        try {
-            db.delete(
-                "sessions",
-                "server_id = ? AND account_id = ? AND session_id = ?",
-                arrayOf(session.serverId, session.accountId, session.id),
-            )
-            // 仅当被遗忘会话仍为当前活跃指针时才清空，并在指针写入失败时回滚数据库删除。
-            updatePointer(onlyIfChanged = true) { current ->
-                if (current.activeServer == session.serverId && current.activeAccount == session.accountId) {
-                    current.copy(activeServer = null, activeAccount = null)
-                } else {
-                    current
-                }
+        persistConnection {
+            val removed = delete(serverId = session.serverId, accountId = session.accountId, sessionId = session.id)
+            if (removed > 0) {
+                clearSelection(serverId = session.serverId, accountId = session.accountId)
             }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
         DeviceKeys.delete(session.keyAlias)
     }
 
+    override fun close() = room.close()
+
     fun cache(session: Session): CachedAccount {
         readableDatabase
-            .rawQuery(
+            .query(
                 "SELECT profile, catalog, cursor FROM accounts WHERE server_id = ? AND account_id = ?",
                 arrayOf(session.serverId, session.accountId),
             )
@@ -277,14 +193,14 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
 
     fun cursor(session: Session): Long =
         readableDatabase
-            .rawQuery(
+            .query(
                 "SELECT cursor FROM accounts WHERE server_id = ? AND account_id = ?",
                 arrayOf(session.serverId, session.accountId),
             )
             .use { if (it.moveToFirst()) it.getLong(0) else 0L }
 
     internal fun snapshotVersion(session: Session): Long =
-        readableDatabase.rawQuery(
+        readableDatabase.query(
             "SELECT snapshot FROM accounts WHERE server_id = ? AND account_id = ?",
             arrayOf(session.serverId, session.accountId),
         ).use { if (it.moveToFirst()) it.getLong(0) else 0L }
@@ -293,6 +209,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         ensureAccount(session)
         writableDatabase.update(
             "accounts",
+            SQLiteDatabase.CONFLICT_NONE,
             ContentValues().apply { put("catalog", catalog.toString()) },
             "server_id = ? AND account_id = ?",
             arrayOf(session.serverId, session.accountId),
@@ -319,7 +236,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         val isProfile = kind == SyncKind.Profile
         val account = arrayOf(session.serverId, session.accountId)
         val current = if (isProfile) {
-            readableDatabase.rawQuery(
+            readableDatabase.query(
                 "SELECT profile FROM accounts WHERE server_id = ? AND account_id = ?", account,
             ).use { row -> if (row.moveToFirst()) row.getString(0)?.let(::JSONObject) else null }
         } else {
@@ -334,6 +251,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             ensureAccount(session)
             writableDatabase.update(
                 "accounts",
+                SQLiteDatabase.CONFLICT_NONE,
                 ContentValues().apply { put("profile", value.toString()) },
                 "server_id = ? AND account_id = ?",
                 account,
@@ -351,9 +269,9 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
     }
 
     fun saveEntity(session: Session, kind: String, id: String, value: JSONObject?) {
-        writableDatabase.insertWithOnConflict(
+        writableDatabase.insert(
             "entities",
-            null,
+            SQLiteDatabase.CONFLICT_REPLACE,
             ContentValues().apply {
                 put("server_id", session.serverId)
                 put("account_id", session.accountId)
@@ -361,12 +279,11 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
                 put("id", id)
                 put("payload", value?.toString())
             },
-            SQLiteDatabase.CONFLICT_REPLACE,
         )
     }
 
     internal fun entity(session: Session, kind: String, id: String): JSONObject? =
-        readableDatabase.rawQuery(
+        readableDatabase.query(
             "SELECT payload FROM entities WHERE server_id = ? AND account_id = ? AND kind = ? AND id = ?",
             arrayOf(session.serverId, session.accountId, kind, id),
         ).use { row -> if (row.moveToFirst()) row.getString(0)?.let(::JSONObject) else null }
@@ -395,7 +312,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
     internal fun changes(session: Session, after: Long, through: Long): List<EntityChange> {
         val result = mutableListOf<EntityChange>()
         readableDatabase
-            .rawQuery(
+            .query(
                 """SELECT kind, id, payload FROM entities
                    WHERE server_id = ? AND account_id = ? AND revision > ? AND revision <= ?
                      AND kind NOT IN ('message', 'shared_avatar', '$CharacterAvatarEntity') ORDER BY revision""",
@@ -413,7 +330,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
         return result
     }
 
-    internal fun lastRevision(session: Session): Long = readableDatabase.rawQuery(
+    internal fun lastRevision(session: Session): Long = readableDatabase.query(
         "SELECT coalesce(max(revision), 0) FROM entities WHERE server_id = ? AND account_id = ?",
         arrayOf(session.serverId, session.accountId),
     ).use { row ->
@@ -530,6 +447,7 @@ class LocalStore(context: Context, databaseName: String = "aichat.db") :
             for (conversationId in timelines) messages.trimTimeline(session, conversationId)
             db.update(
                 "accounts",
+                SQLiteDatabase.CONFLICT_NONE,
                 ContentValues().apply {
                     put("cursor", maxOf(appliedThrough, page.cursor))
                 },

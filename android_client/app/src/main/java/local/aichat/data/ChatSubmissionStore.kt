@@ -2,16 +2,16 @@ package local.aichat.data
 
 import android.content.ContentValues
 import android.database.sqlite.SQLiteDatabase
-import android.database.sqlite.SQLiteOpenHelper
+import androidx.sqlite.db.SupportSQLiteDatabase
 import java.time.Instant
 import org.json.JSONObject
 
 /** 草稿与待发消息共用本地事务，发送、恢复和重试沿用同一消息标识。 */
-internal class ChatSubmissionStore(private val database: SQLiteOpenHelper) {
+internal class ChatSubmissionStore(private val database: LocalStore) {
     private val readableDatabase get() = database.readableDatabase
     private val writableDatabase get() = database.writableDatabase
 
-    internal fun createTables(db: SQLiteDatabase) {
+    internal fun createTables(db: SupportSQLiteDatabase) {
         db.execSQL(
             """CREATE TABLE drafts(server_id TEXT, account_id TEXT, conversation_id TEXT,
                text TEXT NOT NULL, links TEXT NOT NULL, PRIMARY KEY(server_id, account_id, conversation_id))"""
@@ -43,9 +43,9 @@ internal class ChatSubmissionStore(private val database: SQLiteOpenHelper) {
                 args,
             )
         } else {
-            writableDatabase.insertWithOnConflict(
+            writableDatabase.insert(
                 "drafts",
-                null,
+                SQLiteDatabase.CONFLICT_REPLACE,
                 ContentValues().apply {
                     put("server_id", session.serverId)
                     put("account_id", session.accountId)
@@ -53,7 +53,6 @@ internal class ChatSubmissionStore(private val database: SQLiteOpenHelper) {
                     put("text", draft.text)
                     put("links", draft.links().toString())
                 },
-                SQLiteDatabase.CONFLICT_REPLACE,
             )
         }
     }
@@ -61,7 +60,7 @@ internal class ChatSubmissionStore(private val database: SQLiteOpenHelper) {
     fun drafts(session: Session): Map<String, ChatDraft> {
         val values = mutableMapOf<String, ChatDraft>()
         readableDatabase
-            .rawQuery(
+            .query(
                 "SELECT conversation_id, text, links FROM drafts WHERE server_id = ? AND account_id = ?",
                 arrayOf(session.serverId, session.accountId),
             )
@@ -91,9 +90,9 @@ internal class ChatSubmissionStore(private val database: SQLiteOpenHelper) {
         val db = writableDatabase
         db.beginTransaction()
         try {
-            db.insertOrThrow(
+            db.insert(
                 "outbox",
-                null,
+                SQLiteDatabase.CONFLICT_NONE,
                 ContentValues().apply {
                     put("server_id", session.serverId)
                     put("account_id", session.accountId)
@@ -141,7 +140,7 @@ internal class ChatSubmissionStore(private val database: SQLiteOpenHelper) {
         val limit = if (pendingConversation == null) "" else " LIMIT 1"
         val result = mutableListOf<ChatMessage>()
         readableDatabase
-            .rawQuery(
+            .query(
                 """SELECT id, conversation_id, text, created_at, status, links, membership_id FROM outbox
                    WHERE server_id = ? AND account_id = ?$pending ORDER BY rowid$limit""",
                 arguments,
@@ -172,6 +171,7 @@ internal class ChatSubmissionStore(private val database: SQLiteOpenHelper) {
     fun markFailed(session: Session, id: String) {
         writableDatabase.update(
             "outbox",
+            SQLiteDatabase.CONFLICT_NONE,
             ContentValues().apply { put("status", "failed") },
             "server_id = ? AND account_id = ? AND id = ?",
             arrayOf(session.serverId, session.accountId, id),
@@ -186,6 +186,7 @@ internal class ChatSubmissionStore(private val database: SQLiteOpenHelper) {
     ): Boolean =
         writableDatabase.update(
             "outbox",
+            SQLiteDatabase.CONFLICT_NONE,
             ContentValues().apply {
                 put("status", "pending")
                 put("membership_id", membershipId)
@@ -197,6 +198,7 @@ internal class ChatSubmissionStore(private val database: SQLiteOpenHelper) {
     internal fun confirmUpload(session: Session, id: String, links: MessageLinks) {
         writableDatabase.update(
             "outbox",
+            SQLiteDatabase.CONFLICT_NONE,
             ContentValues().apply { put("links", links.cached().toString()) },
             "server_id = ? AND account_id = ? AND id = ? AND status = 'pending'",
             arrayOf(session.serverId, session.accountId, id),
@@ -204,7 +206,7 @@ internal class ChatSubmissionStore(private val database: SQLiteOpenHelper) {
     }
 
     internal fun draftVersion(session: Session, conversationId: String): Long? =
-        readableDatabase.rawQuery(
+        readableDatabase.query(
             "SELECT links FROM drafts WHERE server_id = ? AND account_id = ? AND conversation_id = ?",
             arrayOf(session.serverId, session.accountId, conversationId),
         ).use { row -> if (row.moveToFirst()) JSONObject(row.getString(0)).getLong("updated_at") else null }
@@ -255,6 +257,7 @@ internal class ChatSubmissionStore(private val database: SQLiteOpenHelper) {
             val staged = asset.copy(status = "staged")
             writableDatabase.update(
                 "outbox",
+                SQLiteDatabase.CONFLICT_NONE,
                 ContentValues().apply {
                     put("links", message.links.copy(asset = staged).cached().toString())
                 },

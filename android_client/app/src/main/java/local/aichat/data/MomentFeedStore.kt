@@ -2,6 +2,7 @@ package local.aichat.data
 
 import android.content.ContentValues
 import android.database.sqlite.SQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteDatabase
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -45,7 +46,7 @@ internal class MomentFeedStore(private val store: LocalStore) {
             fill()
         }
 
-    fun createTable(db: SQLiteDatabase) {
+    fun createTable(db: SupportSQLiteDatabase) {
         db.execSQL(
             """CREATE TABLE moment_feed_windows(
                server_id TEXT NOT NULL, account_id TEXT NOT NULL,
@@ -93,7 +94,7 @@ internal class MomentFeedStore(private val store: LocalStore) {
     }
 
     /** 空的最后一页也覆盖此前不可见的旧帖。 */
-    fun tail(session: Session): Long? = store.readableDatabase.rawQuery(
+    fun tail(session: Session): Long? = store.readableDatabase.query(
         "SELECT MIN(lower_seq) FROM moment_feed_windows WHERE $accountWhere",
         key(session),
     ).use { row ->
@@ -101,7 +102,7 @@ internal class MomentFeedStore(private val store: LocalStore) {
         if (row.isNull(0)) null else row.getLong(0)
     }
 
-    private fun coveringCursor(session: Session, seq: Long): Long? = store.readableDatabase.rawQuery(
+    private fun coveringCursor(session: Session, seq: Long): Long? = store.readableDatabase.query(
         """SELECT sync_cursor FROM moment_feed_windows WHERE $accountWhere
            AND lower_seq <= ? AND (before_seq IS NULL OR before_seq > ?)""",
         key(session) + arrayOf(seq.toString(), seq.toString()),
@@ -114,7 +115,7 @@ internal class MomentFeedStore(private val store: LocalStore) {
         val commentsAfter: Long?,
     )
 
-    private fun postState(session: Session, id: String) = store.readableDatabase.rawQuery(
+    private fun postState(session: Session, id: String) = store.readableDatabase.query(
         "SELECT access_cursor, payload IS NOT NULL, comments_cursor, comments_after FROM moment_posts WHERE $postWhere",
         key(session, id),
     ).use { row ->
@@ -133,7 +134,7 @@ internal class MomentFeedStore(private val store: LocalStore) {
         val tail = tail(session)
         val posts = mutableListOf<MomentPost>()
         val refresh = mutableMapOf<String, Long>()
-        store.readableDatabase.rawQuery(
+        store.readableDatabase.query(
             """SELECT p.post_id, p.access_cursor, p.payload, s.liked, s.total, s.preview, p.has_comments
                FROM moment_posts p LEFT JOIN moment_like_summary s USING(server_id, account_id, post_id)
                WHERE p.server_id = ? AND p.account_id = ? ORDER BY p.post_seq DESC""",
@@ -168,9 +169,9 @@ internal class MomentFeedStore(private val store: LocalStore) {
             store.momentEditor.applyPublication(session, post)
             savePost(session = session, value = post, cursor = cursor)
         }
-        store.writableDatabase.insertOrThrow(
+        store.writableDatabase.insert(
             "moment_feed_windows",
-            null,
+            SQLiteDatabase.CONFLICT_NONE,
             values(session) {
                 put("lower_seq", if (value.isNull("next_before")) 0 else value.getLong("next_before"))
                 put("before_seq", before)
@@ -206,9 +207,9 @@ internal class MomentFeedStore(private val store: LocalStore) {
         val head = JSONObject(value.toString()).apply {
             for (field in listOf("has_comments", "liked", "like_count", "likes", "like_cursor")) remove(field)
         }
-        store.writableDatabase.replaceOrThrow(
+        store.writableDatabase.insert(
             "moment_posts",
-            null,
+            SQLiteDatabase.CONFLICT_REPLACE,
             values(session, id) {
                 put("post_seq", head.getLong("seq"))
                 put("access_cursor", cursor)
@@ -242,9 +243,9 @@ internal class MomentFeedStore(private val store: LocalStore) {
                 if (event.seq <= maxOf(covered, state?.cursor ?: 0L)) return
                 removePost(session, id)
                 if (value.getBoolean("visible")) {
-                    store.writableDatabase.insertOrThrow(
+                    store.writableDatabase.insert(
                         "moment_posts",
-                        null,
+                        SQLiteDatabase.CONFLICT_NONE,
                         values(session, id) {
                             put("post_seq", sequence)
                             put("access_cursor", event.seq)
@@ -282,7 +283,7 @@ internal class MomentFeedStore(private val store: LocalStore) {
     fun readComments(session: Session, id: String): MomentDiscussion = store.readProjection {
         val state = postState(session, id) ?: return@readProjection MomentDiscussion()
         if (state.commentsCursor == null) return@readProjection MomentDiscussion()
-        val rows = store.readableDatabase.rawQuery(
+        val rows = store.readableDatabase.query(
             "SELECT payload FROM moment_comments WHERE $postWhere AND in_window = 1 ORDER BY comment_seq",
             key(session, id),
         ).use { row ->
@@ -292,7 +293,7 @@ internal class MomentFeedStore(private val store: LocalStore) {
     }
 
     fun confirmedComment(session: Session, id: String, commentId: String, reply: String?): Boolean =
-        store.readableDatabase.rawQuery(
+        store.readableDatabase.query(
             "SELECT payload FROM moment_comments WHERE $postWhere AND comment_id = ?",
             key(session, id) + commentId,
         ).use { row ->
@@ -319,6 +320,7 @@ internal class MomentFeedStore(private val store: LocalStore) {
         }
         store.writableDatabase.update(
             "moment_posts",
+            SQLiteDatabase.CONFLICT_NONE,
             ContentValues().apply {
                 put("comments_cursor", cursor)
                 if (value.isNull("next_after")) putNull("comments_after")
@@ -331,22 +333,21 @@ internal class MomentFeedStore(private val store: LocalStore) {
     }
 
     private fun saveComment(session: Session, id: String, value: JSONObject, inWindow: Boolean) {
-        store.writableDatabase.insertWithOnConflict(
+        store.writableDatabase.insert(
             "moment_comments",
-            null,
+            if (inWindow) SQLiteDatabase.CONFLICT_REPLACE else SQLiteDatabase.CONFLICT_IGNORE,
             values(session, id) {
                 put("comment_id", value.getString("id"))
                 put("comment_seq", value.getLong("seq"))
                 put("payload", value.toString())
                 put("in_window", inWindow)
             },
-            if (inWindow) SQLiteDatabase.CONFLICT_REPLACE else SQLiteDatabase.CONFLICT_IGNORE,
         )
     }
 
     private data class LikeState(val summaryCursor: Long, val listCursor: Long?, val listAfter: String?)
 
-    private fun likeState(session: Session, id: String) = store.readableDatabase.rawQuery(
+    private fun likeState(session: Session, id: String) = store.readableDatabase.query(
         "SELECT like_cursor, list_cursor, list_after FROM moment_like_summary WHERE $postWhere",
         key(session, id),
     ).use { row ->
@@ -370,9 +371,9 @@ internal class MomentFeedStore(private val store: LocalStore) {
         if (state?.listCursor != null && validList == null) {
             store.writableDatabase.delete("moment_likes", postWhere, key(session, id))
         }
-        store.writableDatabase.replaceOrThrow(
+        store.writableDatabase.insert(
             "moment_like_summary",
-            null,
+            SQLiteDatabase.CONFLICT_REPLACE,
             values(session, id) {
                 put("liked", value.getBoolean("liked"))
                 put("total", value.getInt("like_count"))
@@ -387,7 +388,7 @@ internal class MomentFeedStore(private val store: LocalStore) {
     fun readLikers(session: Session, id: String): MomentLikers = store.readProjection {
         val state = likeState(session, id) ?: return@readProjection MomentLikers()
         if (state.listCursor == null) return@readProjection MomentLikers()
-        val people = store.readableDatabase.rawQuery(
+        val people = store.readableDatabase.query(
             "SELECT author_id, author_name FROM moment_likes WHERE $postWhere ORDER BY author_id",
             key(session, id),
         ).use { row ->
@@ -421,9 +422,9 @@ internal class MomentFeedStore(private val store: LocalStore) {
         val people = value.getJSONArray("likes")
         for (index in 0 until people.length()) {
             val person = people.getJSONObject(index)
-            store.writableDatabase.replaceOrThrow(
+            store.writableDatabase.insert(
                 "moment_likes",
-                null,
+                SQLiteDatabase.CONFLICT_REPLACE,
                 values(session, id) {
                     put("author_id", person.getString("id"))
                     put("author_name", person.getString("name"))
@@ -432,6 +433,7 @@ internal class MomentFeedStore(private val store: LocalStore) {
         }
         store.writableDatabase.update(
             "moment_like_summary",
+            SQLiteDatabase.CONFLICT_NONE,
             ContentValues().apply {
                 put("list_cursor", cursor)
                 put("list_after", value.optionalString("next_after"))

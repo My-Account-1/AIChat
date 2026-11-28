@@ -6,7 +6,7 @@ import org.json.JSONObject
 internal class MomentEditorStore(private val store: LocalStore) {
     private fun key(session: Session) = arrayOf(session.serverId, session.accountId)
 
-    fun read(session: Session): MomentEditorState = store.readableDatabase.rawQuery(
+    fun read(session: Session): MomentEditorState = store.readableDatabase.query(
         "SELECT draft, attempt FROM moment_editors WHERE server_id = ? AND account_id = ?",
         key(session),
     ).use { row ->
@@ -17,7 +17,7 @@ internal class MomentEditorStore(private val store: LocalStore) {
         )
     }
 
-    fun confirmed(session: Session, postId: String): Boolean = store.readableDatabase.rawQuery(
+    fun confirmed(session: Session, postId: String): Boolean = store.readableDatabase.query(
         "SELECT 1 FROM moment_publications WHERE server_id = ? AND account_id = ? AND post_id = ?",
         key(session) + postId,
     ).use { it.moveToFirst() }

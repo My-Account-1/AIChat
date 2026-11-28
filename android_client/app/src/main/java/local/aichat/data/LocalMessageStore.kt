@@ -2,6 +2,7 @@ package local.aichat.data
 
 import android.content.ContentValues
 import android.database.sqlite.SQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
@@ -29,7 +30,7 @@ internal class LocalMessageStore(private val store: LocalStore) {
     private fun account(session: Session) = arrayOf(session.serverId, session.accountId)
     private fun conversation(session: Session, id: String) = account(session) + id
 
-    fun createTables(db: SQLiteDatabase) {
+    fun createTables(db: SupportSQLiteDatabase) {
         db.execSQL(
             """CREATE TABLE chat_history_windows(
                window_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -60,9 +61,9 @@ internal class LocalMessageStore(private val store: LocalStore) {
         val db = store.writableDatabase
         val args = conversation(session, conversation)
         deleteWindows("$conversationWhere AND request_key = ?", args + requestKey)
-        val window = db.insertOrThrow(
+        val window = db.insert(
             "chat_history_windows",
-            null,
+            SQLiteDatabase.CONFLICT_NONE,
             ContentValues().apply {
                 put("server_id", session.serverId)
                 put("account_id", session.accountId)
@@ -76,9 +77,9 @@ internal class LocalMessageStore(private val store: LocalStore) {
         for (i in 0 until messages.length()) {
             val row = messages.getJSONObject(i)
             saveMessage(session, row, recent = false)
-            db.insertOrThrow(
+            db.insert(
                 "chat_history_items",
-                null,
+                SQLiteDatabase.CONFLICT_NONE,
                 ContentValues().apply {
                     put("window_id", window)
                     put("message_id", row.getString("id"))
@@ -96,7 +97,7 @@ internal class LocalMessageStore(private val store: LocalStore) {
     private data class WindowMark(val key: String, val older: Boolean, val latest: Long)
 
     fun windows(session: Session, id: String, cutoff: Long?): List<CachedMessagePage> =
-        store.readableDatabase.rawQuery(
+        store.readableDatabase.query(
             """SELECT w.request_key, w.has_older, w.latest_seq, m.payload
                FROM chat_history_windows w JOIN chat_history_items i ON i.window_id = w.window_id
                JOIN entities m ON m.server_id = w.server_id AND m.account_id = w.account_id
@@ -126,14 +127,14 @@ internal class LocalMessageStore(private val store: LocalStore) {
         }
 
     fun changedTimelines(session: Session, after: Long, through: Long): List<String> =
-        store.readableDatabase.rawQuery(
+        store.readableDatabase.query(
             """SELECT DISTINCT conversation_id FROM entities WHERE $messageWhere
                AND in_timeline = 1 AND revision > ? AND revision <= ?""",
             account(session) + arrayOf(after.toString(), through.toString()),
         ).use { rows -> buildList { while (rows.moveToNext()) add(rows.getString(0)) } }
 
     fun recentRows(session: Session, id: String, cutoff: Long?, limit: Int): List<JSONObject> =
-        store.readableDatabase.rawQuery(
+        store.readableDatabase.query(
             """SELECT payload FROM entities WHERE $timelineWhere AND message_seq <= ?
                ORDER BY message_seq DESC LIMIT ?""",
             conversation(session, id) + arrayOf((cutoff ?: Long.MAX_VALUE).toString(), limit.toString()),
@@ -153,7 +154,7 @@ internal class LocalMessageStore(private val store: LocalStore) {
     ): List<ChatMessage> {
         val scope = if (id == null) "" else " AND conversation_id = ?"
         val args = account(session) + listOfNotNull(before.toString(), id)
-        return store.readableDatabase.rawQuery(
+        return store.readableDatabase.query(
             """SELECT conversation_id, message_seq, payload FROM entities
                WHERE $messageWhere AND message_seq < ?$scope ORDER BY message_seq DESC""",
             args,
@@ -172,7 +173,7 @@ internal class LocalMessageStore(private val store: LocalStore) {
 
     /** 先由历史看到的消息收到发送回执后，也要纳入实时记录。 */
     fun confirmSent(session: Session, message: JSONObject) {
-        val existing = store.readableDatabase.rawQuery(
+        val existing = store.readableDatabase.query(
             "SELECT in_timeline, payload FROM entities WHERE $messageWhere AND id = ?",
             account(session) + message.getString("id"),
         ).use { row ->
@@ -202,9 +203,9 @@ internal class LocalMessageStore(private val store: LocalStore) {
     }
 
     private fun saveMessage(session: Session, message: JSONObject, recent: Boolean) {
-        store.writableDatabase.insertWithOnConflict(
+        store.writableDatabase.insert(
             "entities",
-            null,
+            if (recent) SQLiteDatabase.CONFLICT_REPLACE else SQLiteDatabase.CONFLICT_IGNORE,
             ContentValues().apply {
                 put("server_id", session.serverId)
                 put("account_id", session.accountId)
@@ -215,7 +216,6 @@ internal class LocalMessageStore(private val store: LocalStore) {
                 put("message_seq", message.getLong("seq"))
                 put("in_timeline", recent)
             },
-            if (recent) SQLiteDatabase.CONFLICT_REPLACE else SQLiteDatabase.CONFLICT_IGNORE,
         )
     }
 

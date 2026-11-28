@@ -108,8 +108,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
             val server = identify(address)
             synchronized(this) {
                 checkSelection(attempt)
-                val previous = local.session(serverId = server.id)?.takeIf { it.address == address }
-                local.selectConnection(address = address, session = previous)
+                val previous = local.selectConnection(address = address, serverId = server.id)
                 session = previous
                 verified = previous?.let { Verified(it, networkGeneration.get(), server) }
                 ownership = SessionOwnership.TakenOver
@@ -121,8 +120,9 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
 
     suspend fun login(username: String, password: String) {
         val (address, attempt) = synchronized(this) {
+            val address = local.address
             activeSelections++
-            local.address to ++selection
+            address to ++selection
         }
         try {
             val server = identify(address)
@@ -156,9 +156,7 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
                 )
                 synchronized(this) {
                     checkSelection(attempt)
-                    val previous = local.session(server.id, signedIn.accountId)
-                    local.saveConfirmedProjection(signedIn, SyncKind.Profile, account, replace = true)
-                    local.saveSession(signedIn)
+                    val previous = local.saveSession(session = signedIn, profile = account)
                     session = signedIn
                     verified = Verified(signedIn, generation, server)
                     ownership = SessionOwnership.TakenOver
