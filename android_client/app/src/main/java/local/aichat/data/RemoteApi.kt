@@ -15,6 +15,9 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -26,6 +29,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.Buffer
 import okio.BufferedSink
 import org.json.JSONException
 import org.json.JSONObject
@@ -139,6 +143,29 @@ class RemoteApi {
     private val mediaClient = client.newBuilder().callTimeout(180, TimeUnit.SECONDS).build()
     private val logoutClient = client.newBuilder().callTimeout(3, TimeUnit.SECONDS).build()
 
+    internal val http = TypedHttp(
+        calls = Call.Factory { request ->
+            val proof = request.tag(SignedHttpRequest::class.java)
+            if (proof == null) {
+                client.newCall(request)
+            } else {
+                // Retrofit 已完成 URL 编码和 JSON 转换，此处根据实际传输字节生成摘要。
+                val digest = request.body?.let { body ->
+                    Buffer().apply { body.writeTo(this) }.sha256().toByteArray()
+                }
+                client.newCall(
+                    signed(
+                        request = request,
+                        session = proof.session,
+                        server = proof.server,
+                        digest = digest,
+                    ),
+                )
+            }
+        },
+        failure = ::failure,
+    )
+
     internal suspend fun request(
         address: String,
         path: String,
@@ -237,9 +264,15 @@ class RemoteApi {
         }
 
     private fun failure(code: Int, text: String): ApiException {
-        val value = runCatching { JSONObject(text) }.getOrNull()
-        val detail = value?.opt("detail") as? String
-        val message = detail?.takeIf(String::isNotBlank) ?: when (code) {
+        val value = try {
+            wireJson.parseToJsonElement(text) as? JsonObject
+        } catch (_: SerializationException) {
+            null
+        }
+        fun field(name: String) =
+            (value?.get(name) as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+        val message = field("detail")?.takeIf(String::isNotBlank) ?: when (code) {
             401 -> "请重新登录"
             404 -> "未找到请求的内容"
             413 -> "附件超过服务器大小限制"
@@ -247,7 +280,7 @@ class RemoteApi {
             in 500..599 -> "服务器暂时不可用，请稍后再试"
             else -> "提交内容有误"
         }
-        return ApiException(code, message, value?.opt("code") as? String)
+        return ApiException(status = code, message = message, code = field("code"))
     }
 
     internal fun changes(session: Session, server: ServerIdentity) = callbackFlow {

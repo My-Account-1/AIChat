@@ -16,6 +16,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import retrofit2.Response
 
 private const val ProtocolVersion = 1
 private const val SignedSessionCapability = "device-signature-v1"
@@ -176,21 +177,22 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
     }
 
     private suspend fun identify(address: String): ServerIdentity {
-        val identity = remote.request(address = address, path = "/v1/server")
-        val id = identity.optString("server_id")
-        if (id.isBlank()) throw ConnectionConfiguration("该地址未返回 AIChat 服务器信息")
-        val protocol = identity.optInt("protocol_version")
+        val identity = remote.http.request(
+            address = address,
+            api = ServerHttp::class.java,
+            request = { identify() },
+        )
+        val id = identity.id
+        if (id.isNullOrBlank()) throw ConnectionConfiguration("该地址未返回 AIChat 服务器信息")
+        val protocol = identity.protocolVersion ?: 0
         if (protocol != ProtocolVersion) {
             throw ConnectionConfiguration("需要协议 $ProtocolVersion 的服务器，当前为 $protocol")
         }
-        val instance = identity.optString("instance")
-        val capabilities = identity.optJSONArray("capabilities")
-        if (instance.isBlank() || capabilities == null ||
-            (0 until capabilities.length()).none { capabilities.optString(it) == SignedSessionCapability }
-        ) {
+        val instance = identity.instance
+        if (instance.isNullOrBlank() || SignedSessionCapability !in identity.capabilities.orEmpty()) {
             throw ConnectionConfiguration("服务器需要安装与当前客户端配套的版本")
         }
-        return ServerIdentity(id, instance)
+        return ServerIdentity(id = id, instance = instance)
     }
 
     internal suspend fun authenticate(expected: Session, fresh: Boolean = false): ServerIdentity {
@@ -421,4 +423,15 @@ class AccountRepository(val local: LocalStore, private val remote: RemoteApi = R
                 session = session, server = server,
             )
         }
+
+    /** 类型化接口和设备实例更新共用同一次登录会话校验。 */
+    internal suspend fun <Api : Any, T : Any> command(
+        session: Session,
+        api: Class<Api>,
+        request: suspend Api.(SignedHttpRequest) -> Response<T>,
+    ): T = authenticated(session) { server ->
+        remote.http.request(address = session.address, api = api) {
+            request(SignedHttpRequest(session = session, server = server))
+        }
+    }
 }

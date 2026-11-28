@@ -33,6 +33,12 @@ dependencies {
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.okhttp.android)
+    implementation(libs.retrofit.core) {
+        exclude(group = "com.squareup.okhttp3", module = "okhttp")
+    }
+    implementation(libs.retrofit.kotlinx.serialization) {
+        exclude(group = "com.squareup.okhttp3", module = "okhttp")
+    }
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.coil.compose)
     implementation(libs.coil.gif)

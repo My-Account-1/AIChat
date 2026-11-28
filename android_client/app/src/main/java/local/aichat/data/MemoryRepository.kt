@@ -2,8 +2,16 @@ package local.aichat.data
 
 import java.io.IOException
 import java.time.Instant
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import retrofit2.Response
+import retrofit2.http.Body
+import retrofit2.http.GET
+import retrofit2.http.POST
+import retrofit2.http.PUT
+import retrofit2.http.Path
+import retrofit2.http.Query
+import retrofit2.http.Tag
 
 /** 一次记忆查询沿用页面的账号、数据快照和角色记忆修订。 */
 internal data class MemoryReadScope(
@@ -30,18 +38,15 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
         accounts.requireCurrent(session)
     }
 
-    private suspend fun read(
+    private suspend fun <T : Any> read(
         scope: MemoryReadScope,
-        suffix: String,
-        method: String,
-        body: JSONObject? = null,
-    ): JSONObject {
+        request: suspend MemoryHttp.(SignedHttpRequest) -> Response<T>,
+    ): T {
         requireScope(scope)
         val reply = accounts.command(
             session = scope.account.session,
-            path = "/v1/roles/${scope.roleId}/memory$suffix",
-            method = method,
-            body = body,
+            api = MemoryHttp::class.java,
+            request = request,
         )
         requireScope(scope)
         return reply
@@ -57,92 +62,172 @@ internal class MemoryRepository(private val accounts: AccountRepository) {
         end: Instant?,
     ): MemoryPageData {
         val normalized = query.normalizeMemoryQuery()
-        val result =
-            read(
-                scope = scope,
-                suffix = "/search",
-                method = "POST",
-                body =
-                    JSONObject()
-                        .put("query", normalized)
-                        .put("mode", if (keyword) "keyword" else "semantic")
-                        .put("conversation_id", conversationId ?: JSONObject.NULL)
-                        .put("before", before ?: JSONObject.NULL)
-                        .put("start", start?.toString() ?: JSONObject.NULL)
-                        .put("end", end?.toString() ?: JSONObject.NULL)
-                        .put("limit", if (normalized.isEmpty() || keyword) 30 else 8),
-            )
-        val pageRecords = result.optJSONArray("records")
-        if (pageRecords != null) {
-            return MemoryPageData(
-                records = records(pageRecords),
-                nextBefore = if (result.isNull("next_before")) null else result.getLong("next_before"),
-                semanticStatus = result.optionalString("semantic_status"),
-                queryError = result.optionalString("query_error"),
-                keywordFallback = result.optBoolean("keyword_fallback"),
+        val result = read(scope) { proof ->
+            search(
+                proof = proof,
+                roleId = scope.roleId,
+                search = MemorySearchRequest(
+                    query = normalized,
+                    mode = if (keyword) MemorySearchMode.Keyword else MemorySearchMode.Semantic,
+                    conversationId = conversationId,
+                    before = before,
+                    start = start?.toString(),
+                    end = end?.toString(),
+                    limit = if (normalized.isEmpty() || keyword) 30 else 8,
+                ),
             )
         }
-        val hits = result.getJSONArray("hits")
-        val found =
-            (0 until hits.length()).map { index ->
-                val hit = hits.getJSONObject(index)
-                records(hit.getJSONArray("records")).first { it.id == hit.getString("anchor_id") }
-            }
+        val pageRecords = result.records
+        if (pageRecords != null) {
+            return MemoryPageData(
+                records = pageRecords.map { it.record() },
+                nextBefore = result.nextBefore,
+                semanticStatus = result.semanticStatus,
+                queryError = result.queryError,
+                keywordFallback = result.keywordFallback,
+            )
+        }
+        val hits = result.hits ?: throw IOException("服务器响应格式不正确")
         return MemoryPageData(
-            records = found,
-            semanticStatus = result.optionalString("semantic_status"),
-            queryError = result.optionalString("query_error"),
+            records = hits.map { hit -> hit.records.first { it.id == hit.anchorId }.record() },
+            semanticStatus = result.semanticStatus,
+            queryError = result.queryError,
         )
     }
 
     suspend fun nearby(scope: MemoryReadScope, messageId: String, conversationId: String?): List<MemoryRecord> =
-        records(
-            read(
-                scope = scope,
-                suffix = "/$messageId/nearby" + conversationId?.let { "?conversation_id=$it" }.orEmpty(),
-                method = "GET",
-            ).getJSONArray("records")
-        )
-
-    suspend fun sources(scope: MemoryReadScope): List<MemorySource> {
-        val values = read(scope = scope, suffix = "/sources", method = "GET").getJSONArray("sources")
-        return (0 until values.length()).map { index ->
-            val value = values.getJSONObject(index)
-            MemorySource(
-                id = value.getString("id"),
-                title = value.getString("title"),
-                kind = value.getString("source"),
-                state = value.getString("state"),
-                crossAllowed = value.getBoolean("cross_allowed"),
+        read(scope) { proof ->
+            nearby(
+                proof = proof,
+                roleId = scope.roleId,
+                messageId = messageId,
+                conversationId = conversationId,
             )
-        }
-    }
+        }.records.map { it.record() }
+
+    suspend fun sources(scope: MemoryReadScope): List<MemorySource> =
+        read(scope) { proof -> sources(proof = proof, roleId = scope.roleId) }.sources
 
     suspend fun setAccess(scope: MemoryReadScope, sourceId: String, allowed: Boolean) {
         val session = scope.account.session
         requireScope(scope)
-        accounts.command(
-            session = session, path = "/v1/roles/${scope.roleId}/memory/sources/$sourceId", method = "PUT",
-            body = JSONObject().put("cross_allowed", allowed),
-        )
+        accounts.command(session = session, api = MemoryHttp::class.java) { proof ->
+            setAccess(
+                proof = proof,
+                roleId = scope.roleId,
+                sourceId = sourceId,
+                access = MemoryAccessRequest(crossAllowed = allowed),
+            )
+        }
         accounts.pullAfterWrite(session)
         accounts.requireCurrent(session)
     }
+}
 
-    private fun records(values: JSONArray): List<MemoryRecord> =
-        (0 until values.length()).map { index ->
-            val value = values.getJSONObject(index)
-            MemoryRecord(
-                id = value.getString("id"),
-                senderName = value.getString("sender_name"),
-                time = value.getString("created_at"),
-                text = value.getString("text"),
-                excerpt = value.optionalString("excerpt"),
-                revoked = value.optBoolean("sender_revoked"),
-                transcriptSource = value.optJSONObject("asset")?.optString("media_source")
-                    ?.takeIf { it.startsWith("stt:") }?.removePrefix("stt:"),
-            )
-        }
+/** Android 通过这组接口浏览和调整由服务器保存的记忆。 */
+internal interface MemoryHttp {
+    @POST("v1/roles/{roleId}/memory/search")
+    suspend fun search(
+        @Tag proof: SignedHttpRequest,
+        @Path("roleId") roleId: String,
+        @Body search: MemorySearchRequest,
+    ): Response<MemorySearchResponse>
+
+    @GET("v1/roles/{roleId}/memory/{messageId}/nearby")
+    suspend fun nearby(
+        @Tag proof: SignedHttpRequest,
+        @Path("roleId") roleId: String,
+        @Path("messageId") messageId: String,
+        @Query("conversation_id") conversationId: String?,
+    ): Response<MemoryRecordsResponse>
+
+    @GET("v1/roles/{roleId}/memory/sources")
+    suspend fun sources(
+        @Tag proof: SignedHttpRequest,
+        @Path("roleId") roleId: String,
+    ): Response<MemorySourcesResponse>
+
+    @PUT("v1/roles/{roleId}/memory/sources/{sourceId}")
+    suspend fun setAccess(
+        @Tag proof: SignedHttpRequest,
+        @Path("roleId") roleId: String,
+        @Path("sourceId") sourceId: String,
+        @Body access: MemoryAccessRequest,
+    ): Response<MemorySource>
+}
+
+@Serializable
+internal enum class MemorySearchMode {
+    @SerialName("semantic") Semantic,
+    @SerialName("keyword") Keyword,
+}
+
+/** 相同查询条件用于浏览、关键词分页及语义搜索。 */
+@Serializable
+internal data class MemorySearchRequest(
+    val query: String,
+    val mode: MemorySearchMode,
+    @SerialName("conversation_id") val conversationId: String?,
+    val before: Long?,
+    val start: String?,
+    val end: String?,
+    val limit: Int,
+)
+
+/** 浏览和关键词分页返回记录，语义搜索返回以原消息为锚点的命中。 */
+@Serializable
+internal data class MemorySearchResponse(
+    val records: List<MemoryRecordPayload>? = null,
+    val hits: List<MemorySearchHit>? = null,
+    @SerialName("next_before") val nextBefore: Long? = null,
+    @SerialName("semantic_status") val semanticStatus: String? = null,
+    @SerialName("query_error") val queryError: String? = null,
+    @SerialName("keyword_fallback") val keywordFallback: Boolean = false,
+)
+
+/** 命中以锚点标识选择包含上下文的记录中的一条。 */
+@Serializable
+internal data class MemorySearchHit(
+    @SerialName("anchor_id") val anchorId: String,
+    val records: List<MemoryRecordPayload>,
+)
+
+/** 定位返回锚点及其附近可读取的记录。 */
+@Serializable
+internal data class MemoryRecordsResponse(val records: List<MemoryRecordPayload>)
+
+/** 来源列表由服务端汇总访问状态及跨会话使用设置。 */
+@Serializable
+internal data class MemorySourcesResponse(val sources: List<MemorySource>)
+
+/** 跨会话使用设置随来源保存。 */
+@Serializable
+internal data class MemoryAccessRequest(@SerialName("cross_allowed") val crossAllowed: Boolean)
+
+/** 记忆页面从附件元数据识别正文里的语音转写。 */
+@Serializable
+internal data class MemoryAssetPayload(@SerialName("media_source") val mediaSource: String? = null)
+
+/** 记忆记录携带原文，语音转写来源从附件投影中提取。 */
+@Serializable
+internal data class MemoryRecordPayload(
+    val id: String,
+    @SerialName("sender_name") val senderName: String,
+    @SerialName("created_at") val time: String,
+    val text: String,
+    val excerpt: String? = null,
+    @SerialName("sender_revoked") val revoked: Boolean = false,
+    val asset: MemoryAssetPayload? = null,
+) {
+    fun record() = MemoryRecord(
+        id = id,
+        senderName = senderName,
+        time = time,
+        text = text,
+        excerpt = excerpt,
+        revoked = revoked,
+        transcriptSource = asset?.mediaSource?.takeIf { it.startsWith("stt:") }?.removePrefix("stt:"),
+    )
 }
 
 /** 搜索摘录与完整原文可共用来源 ID。 */
@@ -157,8 +242,13 @@ data class MemoryRecord(
 )
 
 /** 已退出的群仍保留可查询的历史。 */
+@Serializable
 data class MemorySource(
-    val id: String, val title: String, val kind: String, val state: String, val crossAllowed: Boolean,
+    val id: String,
+    val title: String,
+    @SerialName("source") val kind: String,
+    val state: String,
+    @SerialName("cross_allowed") val crossAllowed: Boolean,
 ) {
     val conversationId: String? get() = id.takeUnless { kind == "private_chat" }
     val isGroup get() = kind == "group_chat" || kind == "shared_chat"
